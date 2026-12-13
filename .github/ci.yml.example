@@ -1,9 +1,8 @@
+# Inactive example. The full test suite needs a Vulkan-capable runner.
 name: Seedxel CI (Windows & Linux)
 
 on:
-  push:
-    branches: [ main, master ]
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   build-and-test:

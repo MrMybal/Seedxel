@@ -68,7 +68,7 @@ build\windows-release\bin\seedxel-studio.exe
 
 ### Linux x64
 
-Installez les [paquets de développement pour le fenêtrage SDL et Vulkan](.github/workflows/ci.yml) de votre distribution.
+Installez les paquets de développement pour le fenêtrage SDL et Vulkan de votre distribution. La [liste des paquets Ubuntu](.github/ci.yml.example) peut servir de point de départ.
 
 ```sh
 cmake --preset linux-release
@@ -83,7 +83,7 @@ ctest --preset linux-release --output-on-failure
 
 Utilisez `headless-release` dans les trois commandes de préréglage pour omettre Studio. Ajoutez `-DSEEDXEL_BUILD_PYTHON=OFF` à la configuration pour exclure l’extension. CMake recherche CyMCPSDK et CyUI dans les dépôts voisins avant de télécharger les révisions indiquées. Utilisez `FETCHCONTENT_SOURCE_DIR_<NAME>` pour fournir des sources locales.
 
-La [configuration des dépendances](cmake/SeedxelDeps.cmake) détecte les bibliothèques moteur facultatives sous `SEEDXEL_CYNGINE_ROOT`. Le [workflow d’intégration continue](.github/workflows/ci.yml) répertorie les options de compilation autonome.
+La [configuration des dépendances](cmake/SeedxelDeps.cmake) détecte les bibliothèques moteur facultatives sous `SEEDXEL_CYNGINE_ROOT`. L’[exemple de compilation autonome](.github/ci.yml.example) répertorie les options pour les désactiver. Exécutez la suite de tests complète en local sur un appareil compatible Vulkan.
 
 </details>
 
