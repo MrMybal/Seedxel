@@ -1,0 +1,35 @@
+{
+  "schema": "seedxel.asset.v1",
+  "name": "modern_city_district",
+  "category": "Presets",
+  "description": "Complete A-to-Z procedural city district: graded roads, zoned buildings, CGA pitched roofs, CyVekyr navigation, ecological foliage & cm micro-details.",
+  "version": "1.0.0",
+  "exposed_params": [
+    { "asset_param": "city_seed", "label": "City Seed", "target_node": 5, "target_param": "seed", "default": 3030 },
+    { "asset_param": "max_buildings", "label": "Max Buildings", "target_node": 5, "target_param": "max_buildings", "default": 120 }
+  ],
+  "graph": {
+    "output_node": 9,
+    "nodes": [
+      { "id": 1, "type": "terrain.generate_gpu", "name": "Basin", "pos": [40, 120], "params": { "width": 256, "height": 256, "amplitude": 85.0 } },
+      { "id": 2, "type": "terrain.erode_gpu", "name": "Erode", "pos": [240, 120], "params": { "thermal_iterations": 15, "hydraulic_iterations": 20 } },
+      { "id": 3, "type": "roads.generate_network", "name": "Roads", "pos": [440, 120], "params": {} },
+      { "id": 4, "type": "roads.grade_terrain", "name": "Grade", "pos": [640, 120], "params": {} },
+      { "id": 5, "type": "city.generate_buildings", "name": "Buildings", "pos": [840, 120], "params": { "max_buildings": 120 } },
+      { "id": 6, "type": "nav.build_city_graph", "name": "Navigation", "pos": [1040, 120], "params": {} },
+      { "id": 7, "type": "foliage.ecosystem", "name": "Foliage", "pos": [1240, 120], "params": {} },
+      { "id": 8, "type": "details.micro_scatter_cm", "name": "MicroCM", "pos": [1440, 120], "params": {} },
+      { "id": 9, "type": "geo.for_each_building", "name": "CGARoofs", "pos": [1640, 120], "params": {} }
+    ],
+    "links": [
+      { "from_node": 1, "from_port": 0, "to_node": 2, "to_port": 0 },
+      { "from_node": 2, "from_port": 0, "to_node": 3, "to_port": 0 },
+      { "from_node": 3, "from_port": 0, "to_node": 4, "to_port": 0 },
+      { "from_node": 4, "from_port": 0, "to_node": 5, "to_port": 0 },
+      { "from_node": 5, "from_port": 0, "to_node": 6, "to_port": 0 },
+      { "from_node": 6, "from_port": 0, "to_node": 7, "to_port": 0 },
+      { "from_node": 7, "from_port": 0, "to_node": 8, "to_port": 0 },
+      { "from_node": 8, "from_port": 0, "to_node": 9, "to_port": 0 }
+    ]
+  }
+}

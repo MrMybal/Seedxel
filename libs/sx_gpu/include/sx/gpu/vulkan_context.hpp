@@ -1,0 +1,283 @@
+#pragma once
+
+#include "sx/core/geometry.hpp"
+
+#include <volk.h>
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4100 4127 4189 4324 4505)
+#endif
+#include <vk_mem_alloc.h>
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace sx::gpu {
+
+struct GpuDeviceInfo {
+    bool available = false;
+    std::string device_name;
+    uint32_t api_version_major = 0;
+    uint32_t api_version_minor = 0;
+    uint32_t api_version_patch = 0;
+    uint32_t vendor_id = 0;
+    uint64_t device_local_vram_bytes = 0;
+    uint32_t graphics_queue_family = 0;
+    uint32_t compute_queue_family = 0;
+    float timestamp_period_ns = 0.0f;
+    std::string init_error;
+};
+
+struct TerrainGpuParams {
+    uint32_t width = 512;
+    uint32_t height = 512;
+    uint32_t seed = 1337;
+    uint32_t octaves = 6;
+    float frequency = 4.0f;
+    float amplitude = 120.0f;
+    float lacunarity = 2.0f;
+    float gain = 0.5f;
+    float ridge_weight = 0.35f;
+    float warp_strength = 0.35f;
+    float world_size = 1024.0f;
+    float ref_world_size = 1024.0f;
+    float origin_x = 0.0f;
+    float origin_z = 0.0f;
+    float pad0 = 0.0f;
+    float pad1 = 0.0f;
+};
+
+struct ThermalErosionGpuParams {
+    uint32_t width = 512;
+    uint32_t height = 512;
+    float cell_size = 2.0f;
+    float talus_tan = 0.7f; // tan(35 deg)
+    float rate = 0.35f;
+    uint32_t iteration = 0;
+    float pad0 = 0.0f;
+    float pad1 = 0.0f;
+};
+
+struct HydraulicErosionGpuParams {
+    uint32_t width = 512;
+    uint32_t height = 512;
+    float cell_size = 2.0f;
+    float rain_rate = 0.015f;
+    float evaporation = 0.08f;
+    float sediment_capacity = 2.5f;
+    float dissolve_rate = 0.18f;
+    float deposit_rate = 0.18f;
+};
+
+struct TerrainMasksGpuParams {
+    uint32_t width = 512;
+    uint32_t height = 512;
+    float cell_size = 2.0f;
+    float min_height = 0.0f;
+    float max_height = 120.0f;
+    float pad0 = 0.0f;
+    float pad1 = 0.0f;
+    float pad2 = 0.0f;
+};
+
+struct PreviewGpuParams {
+    uint32_t width = 512;
+    uint32_t height = 512;
+    float min_height = 0.0f;
+    float max_height = 120.0f;
+    float cell_size = 2.0f;
+    float sun_azimuth = 0.75f;
+    float sun_elevation = 0.65f;
+    uint32_t viz_mode = 0; // 0=shaded, 1=height, 2=slope, 3=flow, 4=curvature
+};
+
+// Device-local VRAM storage buffer with RAII lifetime.
+class GpuBuffer final : public sx::IGpuBuffer {
+public:
+    GpuBuffer(VmaAllocator allocator, VkBuffer buffer, VmaAllocation allocation, std::size_t bytes, uint64_t id);
+    ~GpuBuffer() override;
+
+    GpuBuffer(const GpuBuffer&) = delete;
+    GpuBuffer& operator=(const GpuBuffer&) = delete;
+
+    std::size_t byte_size() const override { return bytes_; }
+    uint64_t handle_id() const override { return id_; }
+    VkBuffer vk_buffer() const { return buffer_; }
+
+private:
+    VmaAllocator allocator_ = nullptr;
+    VkBuffer buffer_ = VK_NULL_HANDLE;
+    VmaAllocation allocation_ = nullptr;
+    std::size_t bytes_ = 0;
+    uint64_t id_ = 0;
+};
+
+// Headless-capable Vulkan 1.3 context with device-local VRAM HybridBuffer management,
+// cached compute pipelines, and hardware GPU timestamp profiling.
+class VulkanContext {
+public:
+    VulkanContext() = default;
+    ~VulkanContext();
+
+    VulkanContext(const VulkanContext&) = delete;
+    VulkanContext& operator=(const VulkanContext&) = delete;
+
+    bool init(const std::vector<const char*>& extra_instance_extensions = {},
+              bool enable_swapchain_extension = false,
+              std::string* error_out = nullptr);
+    void shutdown();
+
+    bool is_ready() const { return ready_; }
+    const GpuDeviceInfo& info() const { return info_; }
+
+    VkInstance instance() const { return instance_; }
+    VkPhysicalDevice physical_device() const { return physical_device_; }
+    VkDevice device() const { return device_; }
+    VkQueue graphics_queue() const { return graphics_queue_; }
+    uint32_t graphics_queue_family() const { return graphics_queue_family_; }
+    VmaAllocator allocator() const { return allocator_; }
+
+    // Device-local VRAM buffer lifecycle + explicit PCIe staging transfers.
+    std::shared_ptr<GpuBuffer> create_device_buffer(std::size_t bytes, std::string* error_out = nullptr) const;
+    bool upload_buffer(const std::shared_ptr<GpuBuffer>& dst,
+                       const void* src,
+                       std::size_t bytes,
+                       uint64_t* pcie_upload_bytes_out = nullptr,
+                       std::string* error_out = nullptr) const;
+    bool download_buffer(const std::shared_ptr<GpuBuffer>& src,
+                         void* dst,
+                         std::size_t bytes,
+                         uint64_t* pcie_download_bytes_out = nullptr,
+                         std::string* error_out = nullptr) const;
+    bool copy_buffer_gpu(const std::shared_ptr<GpuBuffer>& src,
+                         const std::shared_ptr<GpuBuffer>& dst,
+                         std::size_t bytes,
+                         std::string* error_out = nullptr) const;
+    bool fill_buffer_gpu(const std::shared_ptr<GpuBuffer>& dst,
+                         uint32_t value = 0,
+                         std::string* error_out = nullptr) const;
+
+    // Lazy CPU <-> GPU residency helpers for Heightfield layers (tracks PCIe bytes!).
+    std::shared_ptr<GpuBuffer> ensure_layer_on_gpu(const Heightfield& hf,
+                                                   const std::string& layer_name,
+                                                   uint64_t* pcie_upload_bytes_out = nullptr,
+                                                   std::string* error_out = nullptr) const;
+    FloatColumnPtr ensure_layer_on_cpu(const Heightfield& hf,
+                                       const std::string& layer_name,
+                                       uint64_t* pcie_download_bytes_out = nullptr,
+                                       std::string* error_out = nullptr) const;
+
+    // Zero-PCIe compute dispatch over already GPU-resident device-local SSBOs (with cached pipelines & timestamps).
+    bool dispatch_compute_buffers(const std::vector<uint32_t>& spirv,
+                                  const std::string& entry_point,
+                                  uint32_t group_x,
+                                  uint32_t group_y,
+                                  uint32_t group_z,
+                                  const void* push_constants,
+                                  std::size_t push_constants_size,
+                                  const std::vector<std::shared_ptr<GpuBuffer>>& buffers,
+                                  double* gpu_ms_out = nullptr,
+                                  std::string* error_out = nullptr) const;
+
+    // Multi-iteration ping-pong dispatch inside a single command buffer (for iterative erosion / PDE solvers).
+    bool dispatch_ping_pong_2d(const std::vector<uint32_t>& spirv,
+                               const std::string& entry_point,
+                               uint32_t width,
+                               uint32_t height,
+                               uint32_t iterations,
+                               const void* push_constants,
+                               std::size_t push_constants_size,
+                               const std::shared_ptr<GpuBuffer>& buf_a,
+                               const std::shared_ptr<GpuBuffer>& buf_b,
+                               const std::vector<std::shared_ptr<GpuBuffer>>& extra_buffers,
+                               double* gpu_ms_out = nullptr,
+                               std::string* error_out = nullptr) const;
+
+    // Convenience host-buffer wrapper (Phase 0 API compatibility).
+    bool dispatch_compute_2d(const std::vector<uint32_t>& spirv,
+                             const std::string& entry_point,
+                             uint32_t width,
+                             uint32_t height,
+                             const void* push_constants,
+                             std::size_t push_constants_size,
+                             const void* input_data,
+                             std::size_t input_bytes,
+                             void* output_data,
+                             std::size_t output_bytes,
+                             double* gpu_ms_out = nullptr,
+                             std::string* error_out = nullptr) const;
+
+    // High-level GPU-resident terrain pipelines (0 PCIe copies between chained GPU nodes!).
+    bool run_terrain_height_gpu_resident(const TerrainGpuParams& params,
+                                         std::shared_ptr<GpuBuffer>& out_height_gpu,
+                                         double* gpu_ms_out = nullptr,
+                                         std::string* error_out = nullptr) const;
+
+    bool run_terrain_erosion_gpu_resident(uint32_t width,
+                                          uint32_t height,
+                                          float cell_size,
+                                          uint32_t thermal_iterations,
+                                          float talus_angle_deg,
+                                          float thermal_rate,
+                                          uint32_t hydraulic_iterations,
+                                          float rain_rate,
+                                          float sediment_capacity,
+                                          const std::shared_ptr<GpuBuffer>& in_height_gpu,
+                                          std::shared_ptr<GpuBuffer>& out_height_gpu,
+                                          std::shared_ptr<GpuBuffer>& out_flow_gpu,
+                                          double* gpu_ms_out = nullptr,
+                                          std::string* error_out = nullptr) const;
+
+    bool run_terrain_masks_gpu_resident(const TerrainMasksGpuParams& params,
+                                        const std::shared_ptr<GpuBuffer>& in_height_gpu,
+                                        std::shared_ptr<GpuBuffer>& out_slope_gpu,
+                                        std::shared_ptr<GpuBuffer>& out_curvature_gpu,
+                                        double* gpu_ms_out = nullptr,
+                                        std::string* error_out = nullptr) const;
+
+    bool run_heightfield_preview_gpu_resident(const PreviewGpuParams& params,
+                                              const std::shared_ptr<GpuBuffer>& primary_gpu,
+                                              std::vector<uint8_t>& out_rgba8,
+                                              uint64_t* pcie_download_bytes_out = nullptr,
+                                              double* gpu_ms_out = nullptr,
+                                              std::string* error_out = nullptr) const;
+
+private:
+    struct CachedPipeline {
+        VkShaderModule shader = VK_NULL_HANDLE;
+        VkDescriptorSetLayout ds_layout = VK_NULL_HANDLE;
+        VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+    };
+
+    const CachedPipeline* get_or_create_pipeline(const std::vector<uint32_t>& spirv,
+                                                 const std::string& entry_point,
+                                                 uint32_t binding_count,
+                                                 uint32_t push_constant_size,
+                                                 std::string* error_out) const;
+
+    bool ready_ = false;
+    GpuDeviceInfo info_;
+    VkInstance instance_ = VK_NULL_HANDLE;
+    VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
+    VkDevice device_ = VK_NULL_HANDLE;
+    VkQueue graphics_queue_ = VK_NULL_HANDLE;
+    uint32_t graphics_queue_family_ = 0;
+    VkCommandPool command_pool_ = VK_NULL_HANDLE;
+    VkQueryPool timestamp_pool_ = VK_NULL_HANDLE;
+    VmaAllocator allocator_ = nullptr;
+
+    mutable std::mutex mutex_;
+    mutable uint64_t next_buffer_id_ = 1;
+    mutable std::unordered_map<std::string, CachedPipeline> pipeline_cache_;
+};
+
+} // namespace sx::gpu

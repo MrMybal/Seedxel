@@ -1,0 +1,58 @@
+name: Seedxel CI (Windows & Linux)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            preset: windows-release
+          - os: ubuntu-24.04
+            preset: linux-release
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build & SDL3/Vulkan dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake g++ python3-dev libx11-dev libxext-dev \
+            libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libwayland-dev libxkbcommon-dev \
+            libgl1-mesa-dev libvulkan-dev
+
+      - name: Setup MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure Seedxel (portable standalone mode)
+        run: >
+          cmake --preset ${{ matrix.preset }}
+          -DSEEDXEL_BUILD_TESTS=ON
+          -DSEEDXEL_WITH_CYSKALYR=OFF
+          -DSEEDXEL_WITH_CYPHYS=OFF
+          -DSEEDXEL_WITH_CYPRISM=OFF
+          -DSEEDXEL_WITH_CYVEKYR=OFF
+          -DSEEDXEL_WITH_CYKINE=OFF
+          -DSEEDXEL_WITH_CYNNL=OFF
+          -DSEEDXEL_WITH_CYNSD=OFF
+          -DSEEDXEL_WITH_CYNCH=OFF
+          -DSEEDXEL_WITH_CYNFS=OFF
+          -DSEEDXEL_WITH_CYNSB=OFF
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Run CTest Suite (All Phases)
+        run: ctest --preset ${{ matrix.preset }} --output-on-failure
+
+      - name: Verify MIT License Isolation on SeedxelUE Plugin
+        run: python3 scripts/package_release.py --build-dir build/${{ matrix.preset }} --out-dir dist --verify-only

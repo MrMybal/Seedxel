@@ -1,0 +1,7 @@
+* text=auto
+*.png binary
+*.sxa text eol=lf
+*.slang text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+Documentation/DocData/** linguist-generated=true

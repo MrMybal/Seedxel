@@ -1,0 +1,1499 @@
+#include "sx/graph/graph.hpp"
+#include "sx/core/image_io.hpp"
+#include "sx/io/exchange.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <cstdint>
+
+namespace sx::graph {
+
+namespace {
+
+float cpu_hash_2d(int32_t x, int32_t y, uint32_t seed) {
+    const uint32_t h = hash_u32(static_cast<uint32_t>(x) * 374761393u ^
+                                static_cast<uint32_t>(y) * 668265263u ^
+                                seed * 2246822519u);
+    return static_cast<float>(h & 0x00FFFFFFu) / 16777216.0f;
+}
+
+float cpu_value_noise(float px, float py, uint32_t seed) {
+    const int32_t ix = static_cast<int32_t>(std::floor(px));
+    const int32_t iy = static_cast<int32_t>(std::floor(py));
+    const float fx = px - static_cast<float>(ix);
+    const float fy = py - static_cast<float>(iy);
+    const float ux = fx * fx * fx * (fx * (fx * 6.0f - 15.0f) + 10.0f);
+    const float uy = fy * fy * fy * (fy * (fy * 6.0f - 15.0f) + 10.0f);
+
+    const float a = cpu_hash_2d(ix, iy, seed);
+    const float b = cpu_hash_2d(ix + 1, iy, seed);
+    const float c = cpu_hash_2d(ix, iy + 1, seed);
+    const float d = cpu_hash_2d(ix + 1, iy + 1, seed);
+
+    const float top = a + (b - a) * ux;
+    const float bot = c + (d - c) * ux;
+    return top + (bot - top) * uy;
+}
+
+void generate_terrain_cpu(const gpu::TerrainGpuParams& p, std::vector<float>& out) {
+    out.resize(static_cast<std::size_t>(p.width) * p.height);
+    const uint32_t octs = std::clamp(p.octaves, 1u, 12u);
+    const float rw = std::clamp(p.ridge_weight, 0.0f, 1.0f);
+    for (uint32_t y = 0; y < p.height; ++y) {
+        const float v = static_cast<float>(y) / std::max(1.0f, static_cast<float>(p.height - 1));
+        for (uint32_t x = 0; x < p.width; ++x) {
+            const float u = static_cast<float>(x) / std::max(1.0f, static_cast<float>(p.width - 1));
+            float px = u * p.frequency;
+            float py = v * p.frequency;
+            float sum = 0.0f;
+            float amp = 1.0f;
+            float norm = 0.0f;
+            for (uint32_t o = 0; o < octs; ++o) {
+                const float n = cpu_value_noise(px, py, p.seed + o * 1013u);
+                float ridge = 1.0f - std::abs(n * 2.0f - 1.0f);
+                ridge *= ridge;
+                const float s = n + (ridge - n) * rw;
+                sum += s * amp;
+                norm += amp;
+                const float nx = (0.80f * px - 0.60f * py) * p.lacunarity + 13.1f;
+                const float ny = (0.60f * px + 0.80f * py) * p.lacunarity + 7.9f;
+                px = nx;
+                py = ny;
+                amp *= p.gain;
+            }
+            out[static_cast<std::size_t>(y) * p.width + x] = (norm > 0.0f ? (sum / norm) : 0.0f) * p.amplitude;
+        }
+    }
+}
+
+Vec3f elevation_palette_cpu(float t) {
+    auto lerp3 = [](const Vec3f& a, const Vec3f& b, float k) -> Vec3f {
+        return {a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k, a.z + (b.z - a.z) * k};
+    };
+    const Vec3f water{0.09f, 0.24f, 0.42f};
+    const Vec3f valley{0.20f, 0.42f, 0.22f};
+    const Vec3f highland{0.45f, 0.43f, 0.32f};
+    const Vec3f rock{0.52f, 0.50f, 0.49f};
+    const Vec3f snow{0.93f, 0.95f, 0.98f};
+
+    if (t < 0.15f) return lerp3(water, valley, t / 0.15f);
+    if (t < 0.45f) return lerp3(valley, highland, (t - 0.15f) / 0.30f);
+    if (t < 0.78f) return lerp3(highland, rock, (t - 0.45f) / 0.33f);
+    return lerp3(rock, snow, std::clamp((t - 0.78f) / 0.22f, 0.0f, 1.0f));
+}
+
+void render_preview_cpu(const gpu::PreviewGpuParams& p,
+                        const std::vector<float>& values,
+                        std::vector<uint8_t>& out_rgba) {
+    out_rgba.resize(static_cast<std::size_t>(p.width) * p.height * 4u);
+    auto sample = [&](int32_t x, int32_t y) -> float {
+        const int32_t cx = std::clamp(x, 0, static_cast<int32_t>(p.width) - 1);
+        const int32_t cy = std::clamp(y, 0, static_cast<int32_t>(p.height) - 1);
+        return values[static_cast<std::size_t>(cy) * p.width + static_cast<std::size_t>(cx)];
+    };
+
+    const Vec3f sun_dir = normalize({
+        std::cos(p.sun_azimuth) * std::cos(p.sun_elevation),
+        std::sin(p.sun_elevation),
+        std::sin(p.sun_azimuth) * std::cos(p.sun_elevation),
+    });
+    const float range = std::max(1e-4f, p.max_height - p.min_height);
+
+    for (uint32_t y = 0; y < p.height; ++y) {
+        for (uint32_t x = 0; x < p.width; ++x) {
+            const int32_t ix = static_cast<int32_t>(x);
+            const int32_t iy = static_cast<int32_t>(y);
+            const float vc = sample(ix, iy);
+            const float norm_v = std::clamp((vc - p.min_height) / range, 0.0f, 1.0f);
+            Vec3f col{norm_v, norm_v, norm_v};
+            if (p.viz_mode == 0u) {
+                const float dx = (sample(ix + 1, iy) - sample(ix - 1, iy)) / std::max(1e-4f, 2.0f * p.cell_size);
+                const float dy = (sample(ix, iy + 1) - sample(ix, iy - 1)) / std::max(1e-4f, 2.0f * p.cell_size);
+                const Vec3f n = normalize({-dx, 1.0f, -dy});
+                const float ndl = std::clamp(n.x * sun_dir.x + n.y * sun_dir.y + n.z * sun_dir.z, 0.0f, 1.0f);
+                const float light = 0.22f + 0.78f * ndl;
+                col = elevation_palette_cpu(norm_v) * light;
+            }
+            const std::size_t idx = (static_cast<std::size_t>(y) * p.width + x) * 4u;
+            out_rgba[idx + 0] = static_cast<uint8_t>(std::clamp(col.x, 0.0f, 1.0f) * 255.0f + 0.5f);
+            out_rgba[idx + 1] = static_cast<uint8_t>(std::clamp(col.y, 0.0f, 1.0f) * 255.0f + 0.5f);
+            out_rgba[idx + 2] = static_cast<uint8_t>(std::clamp(col.z, 0.0f, 1.0f) * 255.0f + 0.5f);
+            out_rgba[idx + 3] = 255u;
+        }
+    }
+}
+
+void draw_disk_rgba8(std::vector<uint8_t>& rgba,
+                     uint32_t width,
+                     uint32_t height,
+                     int32_t cx,
+                     int32_t cy,
+                     int32_t radius,
+                     uint8_t r,
+                     uint8_t g,
+                     uint8_t b) {
+    for (int32_t dy = -radius; dy <= radius; ++dy) {
+        for (int32_t dx = -radius; dx <= radius; ++dx) {
+            if (dx * dx + dy * dy > radius * radius + 1) continue;
+            const int32_t x = cx + dx;
+            const int32_t y = cy + dy;
+            if (x >= 0 && x < static_cast<int32_t>(width) && y >= 0 && y < static_cast<int32_t>(height)) {
+                const std::size_t idx = (static_cast<std::size_t>(y) * width + static_cast<std::size_t>(x)) * 4u;
+                rgba[idx + 0] = r;
+                rgba[idx + 1] = g;
+                rgba[idx + 2] = b;
+                rgba[idx + 3] = 255u;
+            }
+        }
+    }
+}
+
+void draw_line_rgba8(std::vector<uint8_t>& rgba,
+                     uint32_t width,
+                     uint32_t height,
+                     int32_t x0,
+                     int32_t y0,
+                     int32_t x1,
+                     int32_t y1,
+                     int32_t thickness,
+                     uint8_t r,
+                     uint8_t g,
+                     uint8_t b) {
+    const int32_t dx = x1 - x0;
+    const int32_t dy = y1 - y0;
+    const int32_t steps = std::max(1, std::max(std::abs(dx), std::abs(dy)));
+    for (int32_t i = 0; i <= steps; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(steps);
+        const int32_t x = static_cast<int32_t>(std::round(static_cast<float>(x0) + static_cast<float>(dx) * t));
+        const int32_t y = static_cast<int32_t>(std::round(static_cast<float>(y0) + static_cast<float>(dy) * t));
+        draw_disk_rgba8(rgba, width, height, x, y, thickness, r, g, b);
+    }
+}
+
+void overlay_points_rgba8(const GeometryContainer& geo,
+                          uint32_t width,
+                          uint32_t height,
+                          std::vector<uint8_t>& rgba) {
+    if (!geo.heightfield) return;
+    const auto& hf = *geo.heightfield;
+    const float inv_wx = 1.0f / std::max(1e-4f, hf.world_size_x);
+    const float inv_wz = 1.0f / std::max(1e-4f, hf.world_size_z);
+
+    // 1. Render multi-strata foliage instances (if present) or fallback to raw point cloud.
+    if (geo.instances && !geo.instances->empty()) {
+        const auto& inst = *geo.instances;
+        for (std::size_t i = 0; i < inst.count(); ++i) {
+            const auto& pt = inst.positions[i];
+            const int32_t px = static_cast<int32_t>(pt.x * inv_wx * static_cast<float>(width - 1));
+            const int32_t py = static_cast<int32_t>(pt.z * inv_wz * static_cast<float>(height - 1));
+            const uint32_t pid = inst.prototype_ids[i];
+            if (pid == 0u) draw_disk_rgba8(rgba, width, height, px, py, 1, 24u, 118u, 52u);       // AlpinePine
+            else if (pid == 1u) draw_disk_rgba8(rgba, width, height, px, py, 1, 56u, 152u, 48u);  // ValleyOak
+            else if (pid == 2u) draw_disk_rgba8(rgba, width, height, px, py, 0, 128u, 198u, 62u); // Shrub
+            else if (pid == 4u) draw_disk_rgba8(rgba, width, height, px, py, 0, 185u, 175u, 165u);// ScreeBoulder
+        }
+    } else if (geo.points && geo.points->positions) {
+        for (const auto& pt : *geo.points->positions) {
+            const int32_t px = static_cast<int32_t>(pt.x * inv_wx * static_cast<float>(width - 1));
+            const int32_t py = static_cast<int32_t>(pt.z * inv_wz * static_cast<float>(height - 1));
+            draw_disk_rgba8(rgba, width, height, px, py, 1, 245u, 85u, 40u);
+        }
+    }
+
+    // 2. Render CurveNetwork roads & bridges on top for clear topological visibility.
+    if (geo.curves && !geo.curves->empty()) {
+        for (const auto& edge : geo.curves->edges) {
+            uint8_t r = 215u, g = 215u, b = 220u;
+            int32_t thick = 1;
+            if (edge.is_bridge) {
+                r = 60u; g = 225u; b = 250u; thick = 2;
+            } else if (edge.road_class == RoadClass::Highway) {
+                r = 255u; g = 205u; b = 65u; thick = 2;
+            } else if (edge.road_class == RoadClass::Avenue) {
+                r = 240u; g = 236u; b = 220u; thick = 1;
+            } else {
+                r = 185u; g = 185u; b = 195u; thick = 1;
+            }
+            for (std::size_t s = 1; s < edge.samples.size(); ++s) {
+                const auto& a = edge.samples[s - 1];
+                const auto& c = edge.samples[s];
+                const int32_t x0 = static_cast<int32_t>(a.x * inv_wx * static_cast<float>(width - 1));
+                const int32_t y0 = static_cast<int32_t>(a.z * inv_wz * static_cast<float>(height - 1));
+                const int32_t x1 = static_cast<int32_t>(c.x * inv_wx * static_cast<float>(width - 1));
+                const int32_t y1 = static_cast<int32_t>(c.z * inv_wz * static_cast<float>(height - 1));
+                draw_line_rgba8(rgba, width, height, x0, y0, x1, y1, thick, r, g, b);
+            }
+        }
+    }
+
+    // 3. Render City Buildings (oriented footprints colored by zone: Downtown, Commercial, Residential)
+    if (geo.city && !geo.city->empty()) {
+        for (const auto& b : geo.city->buildings) {
+            uint8_t r = 215u, g = 125u, bl = 90u; // Residential terracotta
+            if (b.zone == BuildingZone::Downtown) { r = 175u; g = 135u; bl = 235u; }
+            else if (b.zone == BuildingZone::Commercial) { r = 238u; g = 178u; bl = 75u; }
+
+            const float hw = b.width_m * 0.5f;
+            const float hd = b.depth_m * 0.5f;
+            const Vec3f corners[4] = {
+                b.local_to_world({-hw, 0.0f, -hd}),
+                b.local_to_world({hw, 0.0f, -hd}),
+                b.local_to_world({hw, 0.0f, hd}),
+                b.local_to_world({-hw, 0.0f, hd}),
+            };
+            // Draw filled interior via center + perimeter outline
+            const int32_t cx = static_cast<int32_t>(b.center.x * inv_wx * static_cast<float>(width - 1));
+            const int32_t cy = static_cast<int32_t>(b.center.z * inv_wz * static_cast<float>(height - 1));
+            const int32_t approx_r = std::max(2, static_cast<int32_t>(std::min(hw, hd) * inv_wx * static_cast<float>(width)));
+            draw_disk_rgba8(rgba, width, height, cx, cy, approx_r, r, g, bl);
+            for (int c = 0; c < 4; ++c) {
+                const auto& a = corners[c];
+                const auto& d = corners[(c + 1) % 4];
+                const int32_t x0 = static_cast<int32_t>(a.x * inv_wx * static_cast<float>(width - 1));
+                const int32_t y0 = static_cast<int32_t>(a.z * inv_wz * static_cast<float>(height - 1));
+                const int32_t x1 = static_cast<int32_t>(d.x * inv_wx * static_cast<float>(width - 1));
+                const int32_t y1 = static_cast<int32_t>(d.z * inv_wz * static_cast<float>(height - 1));
+                draw_line_rgba8(rgba, width, height, x0, y0, x1, y1, 0, 35u, 30u, 40u);
+            }
+        }
+    }
+
+    // 4. Render high-accumulation cm micro-details (wind-trapped autumn leaves & puddles)
+    if (geo.micro_details && !geo.micro_details->empty()) {
+        const auto& md = *geo.micro_details;
+        for (std::size_t i = 0; i < md.count(); ++i) {
+            const auto k = md.kinds[i];
+            if (k == MicroDetailKind::FallenLeaf && md.accumulation_weight[i] > 0.7f) {
+                const int32_t px = static_cast<int32_t>(md.positions[i].x * inv_wx * static_cast<float>(width - 1));
+                const int32_t py = static_cast<int32_t>(md.positions[i].z * inv_wz * static_cast<float>(height - 1));
+                draw_disk_rgba8(rgba, width, height, px, py, 0, 245u, 140u, 35u);
+            } else if (k == MicroDetailKind::Puddle) {
+                const int32_t px = static_cast<int32_t>(md.positions[i].x * inv_wx * static_cast<float>(width - 1));
+                const int32_t py = static_cast<int32_t>(md.positions[i].z * inv_wz * static_cast<float>(height - 1));
+                draw_disk_rgba8(rgba, width, height, px, py, 0, 45u, 155u, 240u);
+            }
+        }
+    }
+}
+
+std::string layer_name_for_viz(uint32_t viz_mode) {
+    switch (viz_mode) {
+        case 2u: return "slope";
+        case 3u: return "flow";
+        case 4u: return "curvature";
+        default: return "height";
+    }
+}
+
+} // namespace
+
+bool render_geometry_preview_rgba8(const GeometryContainer& geo,
+                                   const EvalContext& ctx,
+                                   uint32_t& out_width,
+                                   uint32_t& out_height,
+                                   std::vector<uint8_t>& out_rgba8,
+                                   bool* used_gpu_out,
+                                   double* gpu_ms_out,
+                                   std::string* error_out,
+                                   uint32_t viz_mode) {
+    if (!geo.heightfield || geo.heightfield->empty()) {
+        if (error_out) *error_out = "No heightfield available to render preview";
+        return false;
+    }
+    const auto& hf = *geo.heightfield;
+    std::string target_layer = layer_name_for_viz(viz_mode);
+    if (!hf.hybrid_layer(target_layer)) {
+        target_layer = "height";
+        viz_mode = 0u;
+    }
+
+    // Compute min/max range (if CPU mirror exists use exact stats; otherwise use sensible layer defaults to avoid PCIe readback!).
+    float min_v = 0.0f;
+    float max_v = 120.0f;
+    if (viz_mode == 2u) {
+        min_v = 0.0f;
+        max_v = 1.0f;
+    } else if (viz_mode == 4u) {
+        min_v = -1.0f;
+        max_v = 1.0f;
+    } else if (auto cpu_col = hf.layer(target_layer)) {
+        const auto st = hf.compute_stats(target_layer);
+        min_v = st.min_value;
+        max_v = st.max_value;
+    } else if (ctx.gpu && ctx.gpu->is_ready()) {
+        // One-time lazy stats check for height/flow framing
+        if (auto dl = ctx.gpu->ensure_layer_on_cpu(hf, target_layer)) {
+            const auto st = hf.compute_stats(target_layer);
+            min_v = st.min_value;
+            max_v = st.max_value;
+        }
+    }
+
+    gpu::PreviewGpuParams p;
+    p.width = hf.width;
+    p.height = hf.height;
+    p.min_height = min_v;
+    p.max_height = max_v;
+    p.cell_size = hf.cell_size_x();
+    p.viz_mode = viz_mode;
+
+    out_width = hf.width;
+    out_height = hf.height;
+
+    bool used_gpu = false;
+    double gpu_ms = 0.0;
+    if (ctx.gpu && ctx.gpu->is_ready()) {
+        std::string gpu_err;
+        if (auto gpu_buf = ctx.gpu->ensure_layer_on_gpu(hf, target_layer, nullptr, &gpu_err)) {
+            if (ctx.gpu->run_heightfield_preview_gpu_resident(p, gpu_buf, out_rgba8, nullptr, &gpu_ms, &gpu_err)) {
+                used_gpu = true;
+            } else if (!ctx.allow_cpu_fallback) {
+                if (error_out) *error_out = gpu_err;
+                return false;
+            }
+        }
+    }
+    if (!used_gpu) {
+        auto col = resolve_heightfield_cpu(hf, target_layer, ctx, nullptr, error_out);
+        if (!col) return false;
+        render_preview_cpu(p, *col, out_rgba8);
+    }
+
+    if (viz_mode == 0u) {
+        overlay_points_rgba8(geo, out_width, out_height, out_rgba8);
+    }
+
+    if (used_gpu_out) *used_gpu_out = used_gpu;
+    if (gpu_ms_out) *gpu_ms_out = gpu_ms;
+    return true;
+}
+
+OperatorRegistry OperatorRegistry::create_default() {
+    OperatorRegistry reg;
+
+    // 1. terrain.generate_gpu (100% GPU-resident VRAM output!)
+    reg.register_op({
+        "terrain.generate_gpu",
+        "Terrain",
+        "Generates an organic domain-warped multi-fractal heightfield directly in VRAM on Vulkan GPU via Slang.",
+        0,
+        1,
+        {
+            {"width", "Width", "Grid width in samples", int64_t{512}},
+            {"height", "Height", "Grid height in samples", int64_t{512}},
+            {"world_size", "World Size (m)", "Physical terrain span in meters", 1024.0},
+            {"seed", "Seed", "Deterministic RNG seed", int64_t{1337}},
+            {"octaves", "Octaves", "Fractal octaves (1-12)", int64_t{7}},
+            {"frequency", "Frequency", "Base spatial frequency", 3.5},
+            {"amplitude", "Amplitude (m)", "Maximum elevation amplitude", 160.0},
+            {"lacunarity", "Lacunarity", "Frequency multiplier per octave", 2.05},
+            {"gain", "Gain", "Amplitude multiplier per octave", 0.5},
+            {"ridge_weight", "Ridge Weight", "Blend between FBM (0) and ridged peaks (1)", 0.45},
+            {"warp_strength", "Domain Warp", "Organic mountain folding strength", 0.35},
+            {"origin_x", "World Origin X (m)", "Tile X origin in meters for seamless tiled worlds", 0.0},
+            {"origin_z", "World Origin Z (m)", "Tile Z origin in meters for seamless tiled worlds", 0.0},
+            {"ref_world_size", "Reference Span (m)", "Noise frequency reference span (0 = use world_size)", 0.0},
+            {"prefer_gpu", "Prefer GPU", "Execute on Vulkan GPU and keep resident in VRAM", true},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>&, const EvalContext& ctx) -> OpResult {
+            OpResult res;
+            gpu::TerrainGpuParams p;
+            p.width = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "width", 512), 16, 4096));
+            p.height = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "height", 512), 16, 4096));
+            p.seed = static_cast<uint32_t>(param_i64(node, "seed", 1337));
+            p.octaves = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "octaves", 7), 1, 12));
+            p.frequency = static_cast<float>(param_f64(node, "frequency", 3.5));
+            p.amplitude = static_cast<float>(param_f64(node, "amplitude", 160.0));
+            p.lacunarity = static_cast<float>(param_f64(node, "lacunarity", 2.05));
+            p.gain = static_cast<float>(param_f64(node, "gain", 0.5));
+            p.ridge_weight = static_cast<float>(param_f64(node, "ridge_weight", 0.45));
+            p.warp_strength = static_cast<float>(param_f64(node, "warp_strength", 0.35));
+            p.world_size = static_cast<float>(param_f64(node, "world_size", 1024.0));
+            const float ref_span = static_cast<float>(param_f64(node, "ref_world_size", 0.0));
+            p.ref_world_size = ref_span > 1e-3f ? ref_span : p.world_size;
+            p.origin_x = static_cast<float>(param_f64(node, "origin_x", 0.0));
+            p.origin_z = static_cast<float>(param_f64(node, "origin_z", 0.0));
+
+            auto hf = std::make_shared<Heightfield>();
+            hf->width = p.width;
+            hf->height = p.height;
+            hf->world_size_x = p.world_size;
+            hf->world_size_z = p.world_size;
+
+            const bool prefer_gpu = param_bool(node, "prefer_gpu", true);
+            if (prefer_gpu && ctx.gpu && ctx.gpu->is_ready()) {
+                std::shared_ptr<gpu::GpuBuffer> gpu_h;
+                std::string gpu_err;
+                if (ctx.gpu->run_terrain_height_gpu_resident(p, gpu_h, &res.gpu_ms, &gpu_err)) {
+                    res.used_gpu = true;
+                    hf->set_gpu_layer("height", std::move(gpu_h), static_cast<std::size_t>(p.width) * p.height);
+                } else if (!ctx.allow_cpu_fallback) {
+                    res.error = gpu_err;
+                    return res;
+                }
+            }
+            if (!res.used_gpu) {
+                std::vector<float> heights;
+                generate_terrain_cpu(p, heights);
+                hf->set_layer("height", std::move(heights));
+            }
+
+            res.output.heightfield = std::move(hf);
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 2. terrain.erode_gpu (VRAM ping-pong thermal + hydraulic erosion, 0 PCIe copies from GPU terrain!)
+    reg.register_op({
+        "terrain.erode_gpu",
+        "Terrain",
+        "Runs iterative GPU thermal & hydraulic erosion in VRAM (ping-pong) and generates a 'flow' channel layer.",
+        1,
+        1,
+        {
+            {"thermal_iterations", "Thermal Iterations", "Talus relaxation passes on GPU", int64_t{30}},
+            {"talus_angle_deg", "Talus Angle (deg)", "Angle of repose for scree slopes", 34.0},
+            {"thermal_rate", "Thermal Rate", "Material transfer speed", 0.35},
+            {"hydraulic_iterations", "Hydraulic Iterations", "Hydraulic channel carving passes on GPU", int64_t{40}},
+            {"rain_rate", "Rain Rate", "Water input per pass", 0.018},
+            {"sediment_capacity", "Sediment Capacity", "Erosion stream power multiplier", 2.4},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
+            OpResult res;
+            if (inputs.empty() || !inputs[0].heightfield || inputs[0].heightfield->empty()) {
+                res.error = "terrain.erode_gpu requires a heightfield on input 0";
+                return res;
+            }
+            if (!ctx.gpu || !ctx.gpu->is_ready()) {
+                res.error = "terrain.erode_gpu requires an active Vulkan GPU";
+                return res;
+            }
+
+            const auto& in_hf = *inputs[0].heightfield;
+            auto in_gpu = ctx.gpu->ensure_layer_on_gpu(in_hf, "height", &res.pcie_upload_bytes, &res.error);
+            if (!in_gpu) return res;
+
+            std::shared_ptr<gpu::GpuBuffer> out_h;
+            std::shared_ptr<gpu::GpuBuffer> out_flow;
+            if (!ctx.gpu->run_terrain_erosion_gpu_resident(
+                    in_hf.width,
+                    in_hf.height,
+                    in_hf.cell_size_x(),
+                    static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "thermal_iterations", 30), 0, 500)),
+                    static_cast<float>(param_f64(node, "talus_angle_deg", 34.0)),
+                    static_cast<float>(param_f64(node, "thermal_rate", 0.35)),
+                    static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "hydraulic_iterations", 40), 0, 500)),
+                    static_cast<float>(param_f64(node, "rain_rate", 0.018)),
+                    static_cast<float>(param_f64(node, "sediment_capacity", 2.4)),
+                    in_gpu,
+                    out_h,
+                    out_flow,
+                    &res.gpu_ms,
+                    &res.error)) {
+                return res;
+            }
+
+            auto hf = std::make_shared<Heightfield>(in_hf);
+            const std::size_t count = static_cast<std::size_t>(in_hf.width) * in_hf.height;
+            hf->set_gpu_layer("height", std::move(out_h), count);
+            hf->set_gpu_layer("flow", std::move(out_flow), count);
+            res.output = inputs[0];
+            res.output.heightfield = std::move(hf);
+            res.used_gpu = true;
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 3. terrain.masks_gpu (0 PCIe copies from GPU terrain/erosion!)
+    reg.register_op({
+        "terrain.masks_gpu",
+        "Terrain",
+        "Extracts 'slope' and 'curvature' mask layers directly in VRAM via Slang compute.",
+        1,
+        1,
+        {},
+        [](const NodeInstance&, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
+            OpResult res;
+            if (inputs.empty() || !inputs[0].heightfield || inputs[0].heightfield->empty()) {
+                res.error = "terrain.masks_gpu requires a heightfield on input 0";
+                return res;
+            }
+            if (!ctx.gpu || !ctx.gpu->is_ready()) {
+                res.error = "terrain.masks_gpu requires an active Vulkan GPU";
+                return res;
+            }
+
+            const auto& in_hf = *inputs[0].heightfield;
+            auto in_gpu = ctx.gpu->ensure_layer_on_gpu(in_hf, "height", &res.pcie_upload_bytes, &res.error);
+            if (!in_gpu) return res;
+
+            gpu::TerrainMasksGpuParams mp{};
+            mp.width = in_hf.width;
+            mp.height = in_hf.height;
+            mp.cell_size = in_hf.cell_size_x();
+
+            std::shared_ptr<gpu::GpuBuffer> slope_gpu;
+            std::shared_ptr<gpu::GpuBuffer> curv_gpu;
+            if (!ctx.gpu->run_terrain_masks_gpu_resident(mp, in_gpu, slope_gpu, curv_gpu, &res.gpu_ms, &res.error)) {
+                return res;
+            }
+
+            auto hf = std::make_shared<Heightfield>(in_hf);
+            const std::size_t count = static_cast<std::size_t>(in_hf.width) * in_hf.height;
+            hf->set_gpu_layer("slope", std::move(slope_gpu), count);
+            hf->set_gpu_layer("curvature", std::move(curv_gpu), count);
+            res.output = inputs[0];
+            res.output.heightfield = std::move(hf);
+            res.used_gpu = true;
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 4. terrain.remap
+    reg.register_op({
+        "terrain.remap",
+        "Terrain",
+        "Remaps heightfield elevation with power shaping, terracing, and sea-level clamping.",
+        1,
+        1,
+        {
+            {"scale", "Scale", "Height multiplier", 1.0},
+            {"bias", "Bias", "Height offset in meters", 0.0},
+            {"power", "Power", "Non-linear shaping exponent", 1.0},
+            {"terrace_steps", "Terrace Steps", "0 disables terracing; >0 quantizes elevation", int64_t{0}},
+            {"min_clamp", "Min Clamp", "Minimum elevation clamp", 0.0},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
+            OpResult res;
+            if (inputs.empty() || !inputs[0].heightfield || inputs[0].heightfield->empty()) {
+                res.error = "terrain.remap requires a heightfield on input 0";
+                return res;
+            }
+            const auto& in_hf = *inputs[0].heightfield;
+            auto in_h = resolve_heightfield_cpu(in_hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            if (!in_h) return res;
+
+            const float scale = static_cast<float>(param_f64(node, "scale", 1.0));
+            const float bias = static_cast<float>(param_f64(node, "bias", 0.0));
+            const float power = static_cast<float>(std::max(0.05, param_f64(node, "power", 1.0)));
+            const int64_t steps = std::max<int64_t>(0, param_i64(node, "terrace_steps", 0));
+            const float min_clamp = static_cast<float>(param_f64(node, "min_clamp", 0.0));
+
+            const auto stats = in_hf.compute_stats("height");
+            const float span = std::max(1e-4f, stats.max_value - stats.min_value);
+
+            std::vector<float> out_h(in_h->size());
+            for (std::size_t i = 0; i < in_h->size(); ++i) {
+                float t = std::clamp(((*in_h)[i] - stats.min_value) / span, 0.0f, 1.0f);
+                t = std::pow(t, power);
+                if (steps > 0) {
+                    const float fs = static_cast<float>(steps);
+                    t = std::floor(t * fs) / fs;
+                }
+                float h = (stats.min_value + t * span) * scale + bias;
+                if (h < min_clamp) h = min_clamp;
+                out_h[i] = h;
+            }
+
+            auto hf = std::make_shared<Heightfield>(in_hf);
+            hf->set_layer("height", std::move(out_h));
+            res.output = inputs[0];
+            res.output.heightfield = std::move(hf);
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 5. slang.wrangle_heightfield (100% VRAM-to-VRAM with ZERO PCIe copies!)
+    reg.register_op({
+        "slang.wrangle_heightfield",
+        "Compute",
+        "Compiles custom Slang compute code at runtime and executes it VRAM-to-VRAM on Vulkan GPU.",
+        1,
+        1,
+        {
+            {"code", "Slang Code", "Slang compute shader body (bindings: 0=gHeightIn, 1=gHeightOut, push constants: width, height, param0, param1)",
+             std::string(
+                 "struct WrangleParams { uint width; uint height; float param0; float param1; };\n"
+                 "[[vk::push_constant]] ConstantBuffer<WrangleParams> gP;\n"
+                 "[[vk::binding(0, 0)]] StructuredBuffer<float> gHeightIn;\n"
+                 "[[vk::binding(1, 0)]] RWStructuredBuffer<float> gHeightOut;\n"
+                 "[shader(\"compute\")] [numthreads(16, 16, 1)]\n"
+                 "void computeMain(uint3 tid : SV_DispatchThreadID) {\n"
+                 "    if (tid.x >= gP.width || tid.y >= gP.height) return;\n"
+                 "    uint idx = tid.y * gP.width + tid.x;\n"
+                 "    gHeightOut[idx] = gHeightIn[idx] * gP.param0 + gP.param1;\n"
+                 "}\n")},
+            {"param0", "Param 0", "Float uniform param0", 1.0},
+            {"param1", "Param 1", "Float uniform param1", 0.0},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
+            OpResult res;
+            if (inputs.empty() || !inputs[0].heightfield || inputs[0].heightfield->empty()) {
+                res.error = "slang.wrangle_heightfield requires a heightfield on input 0";
+                return res;
+            }
+            if (!ctx.gpu || !ctx.gpu->is_ready() || !ctx.slang) {
+                res.error = "slang.wrangle_heightfield requires an active Vulkan GPU and SlangCompiler";
+                return res;
+            }
+
+            const auto& in_hf = *inputs[0].heightfield;
+            auto in_gpu = ctx.gpu->ensure_layer_on_gpu(in_hf, "height", &res.pcie_upload_bytes, &res.error);
+            if (!in_gpu) return res;
+
+            const std::string code = param_str(node, "code");
+            const auto compiled = ctx.slang->compile_source_to_spirv(code, "computeMain", "spirv_1_5");
+            if (!compiled.ok) {
+                res.error = "Slang compile failed: " + compiled.diagnostics;
+                return res;
+            }
+
+            const std::size_t count = static_cast<std::size_t>(in_hf.width) * in_hf.height;
+            auto out_gpu = ctx.gpu->create_device_buffer(count * sizeof(float), &res.error);
+            if (!out_gpu) return res;
+
+            struct WranglePush {
+                uint32_t width;
+                uint32_t height;
+                float param0;
+                float param1;
+            } push{
+                in_hf.width,
+                in_hf.height,
+                static_cast<float>(param_f64(node, "param0", 1.0)),
+                static_cast<float>(param_f64(node, "param1", 0.0)),
+            };
+
+            const uint32_t gx = (in_hf.width + 15u) / 16u;
+            const uint32_t gy = (in_hf.height + 15u) / 16u;
+            if (!ctx.gpu->dispatch_compute_buffers(compiled.spirv, "computeMain", gx, gy, 1u,
+                                                   &push, sizeof(push), {in_gpu, out_gpu},
+                                                   &res.gpu_ms, &res.error)) {
+                return res;
+            }
+
+            auto hf = std::make_shared<Heightfield>(in_hf);
+            hf->set_gpu_layer("height", std::move(out_gpu), count);
+            res.output = inputs[0];
+            res.output.heightfield = std::move(hf);
+            res.used_gpu = true;
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 6. scatter.points
+    reg.register_op({
+        "scatter.points",
+        "Foliage",
+        "Deterministically scatters points on a heightfield filtered by elevation and slope.",
+        1,
+        1,
+        {
+            {"count", "Target Count", "Maximum candidate points", int64_t{3500}},
+            {"seed", "Seed", "Deterministic RNG seed", int64_t{42}},
+            {"min_height", "Min Height (m)", "Minimum valid elevation", 15.0},
+            {"max_height", "Max Height (m)", "Maximum valid elevation", 130.0},
+            {"max_slope_deg", "Max Slope (deg)", "Maximum terrain slope in degrees", 32.0},
+            {"min_scale", "Min Scale", "Minimum point pscale", 0.75},
+            {"max_scale", "Max Scale", "Maximum point pscale", 1.35},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
+            OpResult res;
+            if (inputs.empty() || !inputs[0].heightfield || inputs[0].heightfield->empty()) {
+                res.error = "scatter.points requires a heightfield on input 0";
+                return res;
+            }
+
+            const auto& hf = *inputs[0].heightfield;
+            auto hcol = resolve_heightfield_cpu(hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            if (!hcol) return res;
+
+            const uint32_t target = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "count", 3500), 1, 500000));
+            const uint32_t seed = static_cast<uint32_t>(param_i64(node, "seed", 42));
+            const float min_h = static_cast<float>(param_f64(node, "min_height", 15.0));
+            const float max_h = static_cast<float>(param_f64(node, "max_height", 130.0));
+            const float max_slope_deg = static_cast<float>(param_f64(node, "max_slope_deg", 32.0));
+            const float min_up_y = std::cos(max_slope_deg * 3.14159265f / 180.0f);
+            const float min_s = static_cast<float>(param_f64(node, "min_scale", 0.75));
+            const float max_s = static_cast<float>(param_f64(node, "max_scale", 1.35));
+
+            auto sample_h = [&](int32_t x, int32_t y) -> float {
+                const int32_t cx = std::clamp(x, 0, static_cast<int32_t>(hf.width) - 1);
+                const int32_t cy = std::clamp(y, 0, static_cast<int32_t>(hf.height) - 1);
+                return (*hcol)[static_cast<std::size_t>(cy) * hf.width + static_cast<std::size_t>(cx)];
+            };
+
+            auto pos = std::make_shared<std::vector<Vec3f>>();
+            auto nrm = std::make_shared<std::vector<Vec3f>>();
+            auto scl = std::make_shared<std::vector<float>>();
+            auto ids = std::make_shared<std::vector<uint32_t>>();
+            pos->reserve(target);
+            nrm->reserve(target);
+            scl->reserve(target);
+            ids->reserve(target);
+
+            const float cell_x = hf.cell_size_x();
+            const float cell_z = hf.cell_size_z();
+
+            for (uint32_t i = 0; i < target; ++i) {
+                const float u = hash_unit_f32(seed, i, 1u);
+                const float v = hash_unit_f32(seed, i, 2u);
+                const int32_t gx = static_cast<int32_t>(u * static_cast<float>(hf.width - 1));
+                const int32_t gy = static_cast<int32_t>(v * static_cast<float>(hf.height - 1));
+
+                const float h = sample_h(gx, gy);
+                if (h < min_h || h > max_h) continue;
+
+                const float dx = (sample_h(gx + 1, gy) - sample_h(gx - 1, gy)) / std::max(1e-4f, 2.0f * cell_x);
+                const float dz = (sample_h(gx, gy + 1) - sample_h(gx, gy - 1)) / std::max(1e-4f, 2.0f * cell_z);
+                const Vec3f n = normalize({-dx, 1.0f, -dz});
+                if (n.y < min_up_y) continue;
+
+                const float s = min_s + (max_s - min_s) * hash_unit_f32(seed, i, 3u);
+                pos->push_back({u * hf.world_size_x, h, v * hf.world_size_z});
+                nrm->push_back(n);
+                scl->push_back(s);
+                ids->push_back(i);
+            }
+
+            auto pc = std::make_shared<PointCloud>();
+            pc->positions = pos;
+            pc->normals = nrm;
+            pc->pscale = scl;
+            pc->ids = ids;
+            pc->residency = BufferResidency::CpuOnly;
+
+            res.output = inputs[0];
+            res.output.points = std::move(pc);
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 7. mesh.from_heightfield
+    reg.register_op({
+        "mesh.from_heightfield",
+        "Mesh",
+        "Converts a heightfield into an indexed, smooth-normal, UV-mapped PolyMesh ready for MeshShade GLB export.",
+        1,
+        1,
+        {
+            {"stride", "Grid Stride", "Subsampling stride (1=full res, 2=half, 4=quarter)", int64_t{2}},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
+            OpResult res;
+            if (inputs.empty() || !inputs[0].heightfield || inputs[0].heightfield->empty()) {
+                res.error = "mesh.from_heightfield requires a heightfield on input 0";
+                return res;
+            }
+            const auto& hf = *inputs[0].heightfield;
+            auto hcol = resolve_heightfield_cpu(hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            if (!hcol) return res;
+
+            const uint32_t stride = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "stride", 2), 1, 32));
+            res.output = inputs[0];
+            res.output.mesh = io::heightfield_to_polymesh(hf, *hcol, stride);
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 8. io.import_heightfield (Shaderixel .exr / .pfm with automatic hot-reload via file mtime!)
+    reg.register_op({
+        "io.import_heightfield",
+        "IO",
+        "Imports a 32-bit float heightfield/mask (.exr or .pfm from Shaderixel) with automatic hot-reload.",
+        0,
+        1,
+        {
+            {"path", "File Path", "Path to .exr or .pfm file", std::string{}},
+            {"layer_name", "Layer Name", "Target layer name (default: height)", std::string("height")},
+            {"world_size", "World Size (m)", "Physical span in meters", 1024.0},
+            {"height_scale", "Height Scale", "Scale multiplier applied on load", 1.0},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>&, const EvalContext&) -> OpResult {
+            OpResult res;
+            const std::string path = param_str(node, "path");
+            if (path.empty()) {
+                res.error = "io.import_heightfield requires a non-empty 'path'";
+                return res;
+            }
+            uint32_t w = 0, h = 0;
+            std::vector<float> data;
+            if (!io::read_heightfield_file(path, w, h, data, &res.error)) {
+                return res;
+            }
+            const float hs = static_cast<float>(param_f64(node, "height_scale", 1.0));
+            if (hs != 1.0f) {
+                for (float& v : data) v *= hs;
+            }
+            auto hf = std::make_shared<Heightfield>();
+            hf->width = w;
+            hf->height = h;
+            hf->world_size_x = static_cast<float>(param_f64(node, "world_size", 1024.0));
+            hf->world_size_z = hf->world_size_x;
+            hf->set_layer(param_str(node, "layer_name", "height"), std::move(data));
+            res.output.heightfield = std::move(hf);
+            res.output.metadata["imported_heightfield"] = path;
+            res.ok = true;
+            return res;
+        },
+        [](const NodeInstance& node) { return io::file_mtime_token(param_str(node, "path")); },
+    });
+
+    // 9. io.export_heightfield (Shaderixel .exr 32-bit float / .pfm)
+    reg.register_op({
+        "io.export_heightfield",
+        "IO",
+        "Exports a heightfield layer as lossless 32-bit float OpenEXR (.exr) or PFM (.pfm) for Shaderixel & Unreal.",
+        1,
+        1,
+        {
+            {"path", "Output Path", "Destination .exr or .pfm path", std::string("seedxel_height.exr")},
+            {"layer_name", "Layer Name", "Layer to export (height, slope, flow, curvature)", std::string("height")},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
+            OpResult res;
+            if (inputs.empty() || !inputs[0].heightfield || inputs[0].heightfield->empty()) {
+                res.error = "io.export_heightfield requires a heightfield on input 0";
+                return res;
+            }
+            const auto& hf = *inputs[0].heightfield;
+            const std::string layer = param_str(node, "layer_name", "height");
+            auto col = resolve_heightfield_cpu(hf, layer, ctx, &res.pcie_download_bytes, &res.error);
+            if (!col) return res;
+
+            const std::string path = param_str(node, "path", "seedxel_height.exr");
+            const bool is_pfm = path.size() >= 4 && path.substr(path.size() - 4) == ".pfm";
+            const bool ok = is_pfm
+                                ? write_pfm_f32(path, hf.width, hf.height, col->data(), &res.error)
+                                : io::write_exr_f32(path, hf.width, hf.height, col->data(), &res.error);
+            if (!ok) return res;
+
+            res.output = inputs[0];
+            res.output.metadata["exported_heightfield"] = path;
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 10. io.import_mesh_glb (MeshShade .glb with automatic hot-reload!)
+    reg.register_op({
+        "io.import_mesh_glb",
+        "IO",
+        "Imports a binary glTF 2.0 (.glb) mesh from MeshShade with automatic hot-reload.",
+        0,
+        1,
+        {
+            {"path", "GLB Path", "Path to .glb file", std::string{}},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>&, const EvalContext&) -> OpResult {
+            OpResult res;
+            const std::string path = param_str(node, "path");
+            if (path.empty()) {
+                res.error = "io.import_mesh_glb requires a non-empty 'path'";
+                return res;
+            }
+            auto mesh = std::make_shared<PolyMesh>();
+            if (!io::read_mesh_glb(path, *mesh, &res.error)) {
+                return res;
+            }
+            res.output.mesh = std::move(mesh);
+            res.output.metadata["imported_mesh_glb"] = path;
+            res.ok = true;
+            return res;
+        },
+        [](const NodeInstance& node) { return io::file_mtime_token(param_str(node, "path")); },
+    });
+
+    // 11. io.export_mesh_glb (MeshShade & Unreal GLB 2.0)
+    reg.register_op({
+        "io.export_mesh_glb",
+        "IO",
+        "Exports PolyMesh (or auto-triangulates Heightfield) to binary glTF 2.0 (.glb) for MeshShade & Unreal.",
+        1,
+        1,
+        {
+            {"path", "Output GLB Path", "Destination .glb path", std::string("seedxel_mesh.glb")},
+            {"heightfield_stride", "HF Stride", "Stride if auto-triangulating a heightfield", int64_t{2}},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
+            OpResult res;
+            if (inputs.empty()) {
+                res.error = "io.export_mesh_glb requires an input";
+                return res;
+            }
+            std::shared_ptr<const PolyMesh> mesh = inputs[0].mesh;
+            if (!mesh && inputs[0].heightfield && !inputs[0].heightfield->empty()) {
+                const auto& hf = *inputs[0].heightfield;
+                auto hcol = resolve_heightfield_cpu(hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+                if (!hcol) return res;
+                const uint32_t stride = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "heightfield_stride", 2), 1, 32));
+                mesh = io::heightfield_to_polymesh(hf, *hcol, stride);
+            }
+            if (!mesh || mesh->vertex_count() == 0) {
+                res.error = "No PolyMesh or Heightfield available to export as GLB";
+                return res;
+            }
+            const std::string path = param_str(node, "path", "seedxel_mesh.glb");
+            if (!io::write_mesh_glb(path, *mesh, &res.error)) {
+                return res;
+            }
+            res.output = inputs[0];
+            res.output.mesh = std::move(mesh);
+            res.output.metadata["exported_mesh_glb"] = path;
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 12. io.load_modular_kit (MeshShade modular packs .sxkit.json with hot-reload!)
+    reg.register_op({
+        "io.load_modular_kit",
+        "IO",
+        "Loads a modular asset kit manifest (.sxkit.json) and its MeshShade GLB pieces with automatic hot-reload.",
+        0,
+        1,
+        {
+            {"path", "Kit Manifest Path", "Path to .sxkit.json manifest", std::string{}},
+            {"load_meshes", "Load GLB Meshes", "Immediately load piece GLB meshes", true},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>&, const EvalContext&) -> OpResult {
+            OpResult res;
+            const std::string path = param_str(node, "path");
+            if (path.empty()) {
+                res.error = "io.load_modular_kit requires a non-empty 'path'";
+                return res;
+            }
+            auto kit = std::make_shared<ModularKit>();
+            if (!io::load_modular_kit(path, *kit, param_bool(node, "load_meshes", true), &res.error)) {
+                return res;
+            }
+            res.output.modular_kit = std::move(kit);
+            res.output.metadata["loaded_modular_kit"] = path;
+            res.ok = true;
+            return res;
+        },
+        [](const NodeInstance& node) { return io::file_mtime_token(param_str(node, "path")); },
+    });
+
+    // 13. export.preview_png
+    reg.register_op({
+        "export.preview_png",
+        "Export",
+        "Renders a shaded/attribute preview (GPU Slang or CPU fallback) to PNG.",
+        1,
+        1,
+        {
+            {"path", "Output PNG Path", "Destination PNG file path", std::string("seedxel_preview.png")},
+            {"viz_mode", "Viz Mode", "0=shaded, 1=height, 2=slope, 3=flow, 4=curvature", int64_t{0}},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
+            OpResult res;
+            if (inputs.empty()) {
+                res.error = "export.preview_png requires an input";
+                return res;
+            }
+            const uint32_t viz = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "viz_mode", 0), 0, 4));
+            uint32_t w = 0, h = 0;
+            std::vector<uint8_t> rgba;
+            if (!render_geometry_preview_rgba8(inputs[0], ctx, w, h, rgba, &res.used_gpu, &res.gpu_ms, &res.error, viz)) {
+                return res;
+            }
+            const std::string out_path = param_str(node, "path", "seedxel_preview.png");
+            if (!write_png_rgba8(out_path, w, h, rgba.data(), &res.error)) {
+                return res;
+            }
+            res.output = inputs[0];
+            res.output.metadata["last_preview_png"] = out_path;
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 14. python.wrangle (Embedded Python scripting operator inside any .sxg graph!)
+    reg.register_op({
+        "python.wrangle",
+        "Compute",
+        "Executes custom Python code directly inside the Seedxel DAG with read/write access to heightfield heights (float32 array), metadata, and node parameters.",
+        1,
+        1,
+        {
+            {"code", "Python Code", "Python script body (variables: heights, width, height, world_size_x, world_size_z, param0, param1, metadata, math)",
+             std::string(
+                 "# Example: carve a smooth circular crater or plateau with param0/param1\n"
+                 "cx, cy = width * 0.5, height * 0.5\n"
+                 "rad = max(4.0, width * 0.18)\n"
+                 "for y in range(height):\n"
+                 "    dy = y - cy\n"
+                 "    row = y * width\n"
+                 "    for x in range(width):\n"
+                 "        dx = x - cx\n"
+                 "        d = math.hypot(dx, dy) / rad\n"
+                 "        if d < 1.0:\n"
+                 "            t = 0.5 * (1.0 + math.cos(d * math.pi))\n"
+                 "            heights[row + x] = heights[row + x] * param0 + param1 * t\n"
+                 "metadata['python_wrangle'] = 'ok'\n")},
+            {"param0", "Param 0", "Float parameter passed to Python as param0", 1.0},
+            {"param1", "Param 1", "Float parameter passed to Python as param1", 15.0},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
+            OpResult res;
+            if (inputs.empty() || !inputs[0].heightfield || inputs[0].heightfield->empty()) {
+                res.error = "python.wrangle requires a heightfield on input 0";
+                return res;
+            }
+            const auto& in_hf = *inputs[0].heightfield;
+            auto in_h = resolve_heightfield_cpu(in_hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            if (!in_h) return res;
+
+            const std::string code = param_str(node, "code");
+            const double p0 = param_f64(node, "param0", 1.0);
+            const double p1 = param_f64(node, "param1", 0.0);
+
+            const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+            const auto work_dir = std::filesystem::temp_directory_path() /
+                                  ("seedxel_pyw_" + std::to_string(node.id) + "_" + std::to_string(stamp));
+            std::error_code ec;
+            std::filesystem::create_directories(work_dir, ec);
+
+            const auto h_bin = work_dir / "heights.f32";
+            const auto meta_in = work_dir / "meta_in.json";
+            const auto meta_out = work_dir / "meta_out.json";
+            const auto user_py = work_dir / "user_code.py";
+            const auto runner_py = work_dir / "runner.py";
+            const auto err_txt = work_dir / "stderr.txt";
+            const auto out_txt = work_dir / "stdout.txt";
+
+            {
+                std::ofstream f(h_bin, std::ios::binary);
+                f.write(reinterpret_cast<const char*>(in_h->data()),
+                        static_cast<std::streamsize>(in_h->size() * sizeof(float)));
+            }
+            {
+                nlohmann::json mj{
+                    {"width", in_hf.width},
+                    {"height", in_hf.height},
+                    {"world_size_x", in_hf.world_size_x},
+                    {"world_size_z", in_hf.world_size_z},
+                    {"param0", p0},
+                    {"param1", p1},
+                    {"metadata", inputs[0].metadata},
+                };
+                std::ofstream(meta_in) << mj.dump();
+            }
+            {
+                std::ofstream(user_py) << code << "\n";
+            }
+            {
+                std::ofstream r(runner_py);
+                r << "import array, json, math, os, sys\n"
+                  << "wdir = sys.argv[1]\n"
+                  << "with open(os.path.join(wdir, 'meta_in.json'), 'r', encoding='utf-8') as f:\n"
+                  << "    m = json.load(f)\n"
+                  << "heights = array.array('f')\n"
+                  << "with open(os.path.join(wdir, 'heights.f32'), 'rb') as f:\n"
+                  << "    heights.frombytes(f.read())\n"
+                  << "ns = {\n"
+                  << "    'math': math,\n"
+                  << "    'heights': heights,\n"
+                  << "    'width': int(m['width']),\n"
+                  << "    'height': int(m['height']),\n"
+                  << "    'world_size_x': float(m['world_size_x']),\n"
+                  << "    'world_size_z': float(m['world_size_z']),\n"
+                  << "    'param0': float(m['param0']),\n"
+                  << "    'param1': float(m['param1']),\n"
+                  << "    'metadata': dict(m.get('metadata', {})),\n"
+                  << "}\n"
+                  << "with open(os.path.join(wdir, 'user_code.py'), 'r', encoding='utf-8') as f:\n"
+                  << "    src = f.read()\n"
+                  << "exec(compile(src, 'python.wrangle', 'exec'), ns)\n"
+                  << "out_h = ns['heights']\n"
+                  << "if not isinstance(out_h, array.array) or out_h.typecode != 'f':\n"
+                  << "    out_h = array.array('f', [float(v) for v in out_h])\n"
+                  << "with open(os.path.join(wdir, 'heights.f32'), 'wb') as f:\n"
+                  << "    f.write(out_h.tobytes())\n"
+                  << "clean_meta = {str(k): str(v) for k, v in ns['metadata'].items()}\n"
+                  << "with open(os.path.join(wdir, 'meta_out.json'), 'w', encoding='utf-8') as f:\n"
+                  << "    json.dump(clean_meta, f)\n";
+            }
+
+#ifdef SEEDXEL_PYTHON_EXE
+            const std::string py_exe = SEEDXEL_PYTHON_EXE;
+#elif defined(_WIN32)
+            const std::string py_exe = "python";
+#else
+            const std::string py_exe = "python3";
+#endif
+#ifdef _WIN32
+            const std::string cmd = "cmd /c \"\"" + py_exe + "\" \"" + runner_py.string() + "\" \"" +
+                                    work_dir.string() + "\" > \"" + out_txt.string() + "\" 2> \"" +
+                                    err_txt.string() + "\"\"";
+#else
+            const std::string cmd = "\"" + py_exe + "\" \"" + runner_py.string() + "\" \"" +
+                                    work_dir.string() + "\" > \"" + out_txt.string() + "\" 2> \"" +
+                                    err_txt.string() + "\"";
+#endif
+            const int rc = std::system(cmd.c_str());
+            if (rc != 0) {
+                std::ifstream ef(err_txt);
+                std::ostringstream ess;
+                ess << ef.rdbuf();
+                res.error = "python.wrangle execution failed (exit " + std::to_string(rc) + "): " + ess.str();
+                std::filesystem::remove_all(work_dir, ec);
+                return res;
+            }
+
+            std::vector<float> out_h(in_h->size(), 0.0f);
+            {
+                std::ifstream hf_in(h_bin, std::ios::binary);
+                hf_in.read(reinterpret_cast<char*>(out_h.data()),
+                           static_cast<std::streamsize>(out_h.size() * sizeof(float)));
+                if (!hf_in) {
+                    res.error = "python.wrangle output heightfield size mismatch";
+                    std::filesystem::remove_all(work_dir, ec);
+                    return res;
+                }
+            }
+
+            res.output = inputs[0];
+            auto hf = std::make_shared<Heightfield>(in_hf);
+            hf->set_layer("height", std::move(out_h));
+            res.output.heightfield = std::move(hf);
+
+            if (std::ifstream mf(meta_out); mf) {
+                try {
+                    nlohmann::json mj;
+                    mf >> mj;
+                    if (mj.is_object()) {
+                        for (const auto& [k, v] : mj.items()) {
+                            res.output.metadata[k] = v.is_string() ? v.get<std::string>() : v.dump();
+                        }
+                    }
+                } catch (...) {}
+            }
+            if (std::ifstream of(out_txt); of) {
+                std::ostringstream oss;
+                oss << of.rdbuf();
+                const std::string sout = oss.str();
+                if (!sout.empty()) res.output.metadata["python_stdout"] = sout;
+            }
+
+            std::filesystem::remove_all(work_dir, ec);
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 15. io.import_mesh (Universal .glb, .obj, .fbx via ufbx, .usda, .blend auto-converted!)
+    reg.register_op({
+        "io.import_mesh",
+        "IO",
+        "Imports any 3D mesh (.glb, .obj, .fbx via ufbx, .usda, or .blend via Blender CLI cache) with automatic hot-reload.",
+        0,
+        1,
+        {
+            {"path", "Mesh File Path", "Path to .glb, .obj, .fbx, .usda, or .blend file", std::string{}},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>&, const EvalContext&) -> OpResult {
+            OpResult res;
+            const std::string path = param_str(node, "path");
+            if (path.empty()) {
+                res.error = "io.import_mesh requires a non-empty 'path'";
+                return res;
+            }
+            auto mesh = std::make_shared<PolyMesh>();
+            if (!io::read_mesh_universal(path, *mesh, &res.error)) return res;
+            res.output.mesh = std::move(mesh);
+            res.output.metadata["imported_mesh"] = path;
+            res.ok = true;
+            return res;
+        },
+        [](const NodeInstance& node) { return io::file_mtime_token(param_str(node, "path")); },
+    });
+
+    // 16. io.export_mesh (Universal .glb, .obj, .usda exporter!)
+    reg.register_op({
+        "io.export_mesh",
+        "Export",
+        "Exports a PolyMesh (or heightfield mesh) to .glb, .obj, or .usda (OpenUSD ASCII).",
+        1,
+        1,
+        {
+            {"path", "Output Path (.glb/.obj/.usda)", "Destination 3D mesh file", std::string("seedxel_mesh.obj")},
+            {"stride", "Heightfield Stride", "Triangulation stride when exporting a heightfield", int64_t{2}},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
+            OpResult res;
+            if (inputs.empty()) {
+                res.error = "io.export_mesh requires an input";
+                return res;
+            }
+            std::shared_ptr<const PolyMesh> mesh = inputs[0].mesh;
+            if (!mesh && inputs[0].heightfield && !inputs[0].heightfield->empty()) {
+                auto hcol = resolve_heightfield_cpu(*inputs[0].heightfield, "height", ctx, &res.pcie_download_bytes, &res.error);
+                if (!hcol) return res;
+                const uint32_t stride = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "stride", 2), 1, 16));
+                mesh = io::heightfield_to_polymesh(*inputs[0].heightfield, *hcol, stride);
+            }
+            if (!mesh) {
+                res.error = "io.export_mesh requires a PolyMesh or Heightfield";
+                return res;
+            }
+            const std::string path = param_str(node, "path", "seedxel_mesh.obj");
+            if (!io::write_mesh_universal(path, *mesh, &res.error)) return res;
+            res.output = inputs[0];
+            res.output.mesh = std::move(mesh);
+            res.output.metadata["exported_mesh"] = path;
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 17. io.inspect_uasset (Native Unreal .uasset/.uobject header metadata & SoftObjectPath inspector)
+    reg.register_op({
+        "io.inspect_uasset",
+        "IO",
+        "Inspects an Unreal Engine .uasset/.uobject binary header natively and extracts its /Game/... SoftObjectPath for zero-copy SeedxelUE instancing.",
+        0,
+        1,
+        {
+            {"path", "Unreal Asset Path (.uasset/.uobject)", "Path to .uasset or .uobject file", std::string{}},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>&, const EvalContext&) -> OpResult {
+            OpResult res;
+            const std::string path = param_str(node, "path");
+            if (path.empty()) {
+                res.error = "io.inspect_uasset requires a non-empty 'path'";
+                return res;
+            }
+            io::UAssetHeaderInfo info;
+            if (!io::inspect_uasset_header(path, info, &res.error)) return res;
+            res.output.metadata["uasset_valid"] = info.valid_ue_package ? "true" : "false";
+            res.output.metadata["uasset_is_ue5"] = info.is_ue5 ? "true" : "false";
+            res.output.metadata["uasset_ue5_version"] = std::to_string(info.file_version_ue5);
+            res.output.metadata["uasset_soft_object_path"] = info.soft_object_path;
+            res.output.metadata["uasset_folder"] = info.folder_name;
+            res.output.metadata["uasset_name_count"] = std::to_string(info.name_count);
+            res.ok = true;
+            return res;
+        },
+        [](const NodeInstance& node) { return io::file_mtime_token(param_str(node, "path")); },
+    });
+
+    // 18. override.paint_mask (Non-destructive artist brush strokes preserved across upstream recooks!)
+    reg.register_op({
+        "override.paint_mask",
+        "Override",
+        "Applies non-destructive artist paint/sculpt strokes (stored as strokes_json) onto artist_mask and height, surviving any upstream seed or erosion recook.",
+        1,
+        1,
+        {
+            {"layer_name", "Target Mask Layer", "Mask layer written (e.g. artist_mask, road_mask, water_mask)", std::string("artist_mask")},
+            {"strokes_json", "Brush Strokes JSON", "JSON array of {u, v, radius, value, height_delta}", std::string("[]")},
+            {"height_scale", "Sculpt Strength", "Global multiplier on height_delta sculpting", 1.0},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
+            OpResult res;
+            if (inputs.empty() || !inputs[0].heightfield || inputs[0].heightfield->empty()) {
+                res.error = "override.paint_mask requires a Heightfield on input 0";
+                return res;
+            }
+            const auto& in_hf = *inputs[0].heightfield;
+            auto hcol = resolve_heightfield_cpu(in_hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            if (!hcol) return res;
+
+            const std::string layer_name = param_str(node, "layer_name", "artist_mask");
+            const float h_scale = static_cast<float>(param_f64(node, "height_scale", 1.0));
+            const std::string sjson = param_str(node, "strokes_json", "[]");
+
+            nlohmann::json strokes = nlohmann::json::array();
+            try {
+                strokes = nlohmann::json::parse(sjson);
+            } catch (const std::exception& e) {
+                res.error = std::string("Invalid strokes_json: ") + e.what();
+                return res;
+            }
+
+            const uint32_t W = in_hf.width, H = in_hf.height;
+            std::vector<float> heights = *hcol;
+            std::vector<float> mask(static_cast<std::size_t>(W) * H, 0.0f);
+            if (auto existing = in_hf.layer(layer_name)) {
+                mask = *existing;
+            }
+
+            std::size_t applied = 0;
+            if (strokes.is_array()) {
+                for (const auto& st : strokes) {
+                    if (!st.is_object()) continue;
+                    const float u = std::clamp(st.value("u", 0.5f), 0.0f, 1.0f);
+                    const float v = std::clamp(st.value("v", 0.5f), 0.0f, 1.0f);
+                    const float rad = std::clamp(st.value("radius", 0.08f), 0.005f, 0.5f);
+                    const float val = std::clamp(st.value("value", 1.0f), 0.0f, 1.0f);
+                    const float hd = st.value("height_delta", 0.0f) * h_scale;
+
+                    const int32_t cx = static_cast<int32_t>(u * static_cast<float>(W - 1u));
+                    const int32_t cy = static_cast<int32_t>(v * static_cast<float>(H - 1u));
+                    const int32_t rx = std::max(1, static_cast<int32_t>(std::ceil(rad * static_cast<float>(W))));
+                    const int32_t ry = std::max(1, static_cast<int32_t>(std::ceil(rad * static_cast<float>(H))));
+                    for (int32_t y = std::max(0, cy - ry); y <= std::min(static_cast<int32_t>(H) - 1, cy + ry); ++y) {
+                        for (int32_t x = std::max(0, cx - rx); x <= std::min(static_cast<int32_t>(W) - 1, cx + rx); ++x) {
+                            const float du = (static_cast<float>(x) / static_cast<float>(W - 1u)) - u;
+                            const float dv = (static_cast<float>(y) / static_cast<float>(H - 1u)) - v;
+                            const float d = std::sqrt(du * du + dv * dv) / rad;
+                            if (d >= 1.0f) continue;
+                            const float t = 1.0f - d;
+                            const float falloff = t * t * (3.0f - 2.0f * t);
+                            const std::size_t idx = static_cast<std::size_t>(y) * W + static_cast<std::size_t>(x);
+                            mask[idx] = std::clamp(mask[idx] * (1.0f - falloff) + val * falloff, 0.0f, 1.0f);
+                            heights[idx] += hd * falloff;
+                        }
+                    }
+                    ++applied;
+                }
+            }
+
+            auto out_hf = std::make_shared<Heightfield>(in_hf);
+            out_hf->set_layer("height", std::move(heights));
+            out_hf->set_layer(layer_name, std::move(mask));
+            res.output = inputs[0];
+            res.output.heightfield = std::move(out_hf);
+            res.output.metadata["override_strokes_applied"] = std::to_string(applied);
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 19. override.spline_edit (Non-destructive user-drawn spline overlay for custom roads/rivers/walls!)
+    reg.register_op({
+        "override.spline_edit",
+        "Override",
+        "Appends a non-destructive artist-authored 2D/3D spline (points_json) to the CurveNetwork and optionally stamps it into road_mask or water_mask.",
+        1,
+        1,
+        {
+            {"points_json", "Control Points JSON", "JSON array of [u, v] normalized (0..1) terrain coordinates", std::string("[[0.15,0.5],[0.45,0.42],[0.85,0.62]]")},
+            {"width_m", "Spline Width (m)", "Corridor width stamped onto target mask", 12.0},
+            {"stamp_layer", "Stamp Layer", "Optional mask layer to paint (road_mask, water_mask, artist_mask, or empty)", std::string("road_mask")},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
+            OpResult res;
+            if (inputs.empty() || !inputs[0].heightfield || inputs[0].heightfield->empty()) {
+                res.error = "override.spline_edit requires a Heightfield on input 0";
+                return res;
+            }
+            const auto& in_hf = *inputs[0].heightfield;
+            auto hcol = resolve_heightfield_cpu(in_hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            if (!hcol) return res;
+
+            nlohmann::json jpts;
+            try {
+                jpts = nlohmann::json::parse(param_str(node, "points_json", "[]"));
+            } catch (const std::exception& e) {
+                res.error = std::string("Invalid points_json: ") + e.what();
+                return res;
+            }
+            if (!jpts.is_array() || jpts.size() < 2) {
+                res.error = "override.spline_edit requires at least 2 [u,v] control points";
+                return res;
+            }
+
+            const float width_m = static_cast<float>(std::clamp(param_f64(node, "width_m", 12.0), 1.0, 100.0));
+            const std::string stamp_layer = param_str(node, "stamp_layer", "road_mask");
+            const uint32_t W = in_hf.width, H = in_hf.height;
+
+            auto curves = inputs[0].curves ? std::make_shared<CurveNetwork>(*inputs[0].curves)
+                                           : std::make_shared<CurveNetwork>();
+            CurveEdge ce;
+            ce.id = static_cast<uint32_t>(curves->edges.size());
+            ce.width = width_m;
+
+            std::vector<Vec2f> ctrl;
+            for (const auto& pt : jpts) {
+                if (pt.is_array() && pt.size() >= 2) {
+                    ctrl.push_back({std::clamp(pt[0].get<float>(), 0.0f, 1.0f),
+                                    std::clamp(pt[1].get<float>(), 0.0f, 1.0f)});
+                }
+            }
+            std::vector<float> mask;
+            if (!stamp_layer.empty()) {
+                if (auto ex = in_hf.layer(stamp_layer)) mask = *ex;
+                else mask.assign(static_cast<std::size_t>(W) * H, 0.0f);
+            }
+
+            const int32_t rad = std::max(1, static_cast<int32_t>(std::ceil((width_m * 0.5f) / in_hf.cell_size_x())));
+            for (std::size_t s = 0; s + 1 < ctrl.size(); ++s) {
+                constexpr int kSub = 24;
+                for (int k = 0; k <= kSub; ++k) {
+                    const float t = static_cast<float>(k) / static_cast<float>(kSub);
+                    const float u = ctrl[s].x + (ctrl[s + 1].x - ctrl[s].x) * t;
+                    const float v = ctrl[s].y + (ctrl[s + 1].y - ctrl[s].y) * t;
+                    const int32_t gx = static_cast<int32_t>(u * static_cast<float>(W - 1u));
+                    const int32_t gy = static_cast<int32_t>(v * static_cast<float>(H - 1u));
+                    const float wy = (*hcol)[static_cast<std::size_t>(gy) * W + static_cast<std::size_t>(gx)];
+                    ce.samples.push_back({u * in_hf.world_size_x, wy, v * in_hf.world_size_z});
+
+                    if (!mask.empty()) {
+                        for (int32_t dy = -rad; dy <= rad; ++dy) {
+                            const int32_t ny = gy + dy;
+                            if (ny < 0 || ny >= static_cast<int32_t>(H)) continue;
+                            for (int32_t dx = -rad; dx <= rad; ++dx) {
+                                const int32_t nx = gx + dx;
+                                if (nx < 0 || nx >= static_cast<int32_t>(W)) continue;
+                                if (dx * dx + dy * dy <= rad * rad) {
+                                    mask[static_cast<std::size_t>(ny) * W + static_cast<std::size_t>(nx)] = 1.0f;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            const uint32_t n0 = static_cast<uint32_t>(curves->nodes.size());
+            curves->nodes.push_back({n0, ce.samples.front(), {}});
+            curves->nodes.push_back({n0 + 1, ce.samples.back(), {}});
+            ce.start_node = n0;
+            ce.end_node = n0 + 1;
+            curves->edges.push_back(std::move(ce));
+
+            res.output = inputs[0];
+            if (!mask.empty()) {
+                auto out_hf = std::make_shared<Heightfield>(in_hf);
+                out_hf->set_layer(stamp_layer, std::move(mask));
+                res.output.heightfield = std::move(out_hf);
+            }
+            res.output.curves = std::move(curves);
+            res.output.metadata["override_spline_points"] = std::to_string(ctrl.size());
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    return reg;
+}
+
+} // namespace sx::graph

@@ -1,0 +1,491 @@
+#include "sx/graph/graph.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <unordered_set>
+
+namespace sx::graph {
+
+namespace {
+
+nlohmann::json param_to_json(const ParamValue& v) {
+    return std::visit([](const auto& val) -> nlohmann::json { return val; }, v);
+}
+
+ParamValue json_to_param(const nlohmann::json& j, const ParamValue* hint = nullptr) {
+    if (hint) {
+        if (std::holds_alternative<bool>(*hint) && j.is_boolean()) return j.get<bool>();
+        if (std::holds_alternative<int64_t>(*hint) && j.is_number()) return j.get<int64_t>();
+        if (std::holds_alternative<double>(*hint) && j.is_number()) return j.get<double>();
+        if (std::holds_alternative<std::string>(*hint) && j.is_string()) return j.get<std::string>();
+    }
+    if (j.is_boolean()) return j.get<bool>();
+    if (j.is_number_integer()) return j.get<int64_t>();
+    if (j.is_number_float()) return j.get<double>();
+    if (j.is_string()) return j.get<std::string>();
+    return std::string{};
+}
+
+} // namespace
+
+int64_t param_i64(const NodeInstance& node, const std::string& name, int64_t fallback) {
+    const auto it = node.params.find(name);
+    if (it == node.params.end()) return fallback;
+    if (const auto* v = std::get_if<int64_t>(&it->second)) return *v;
+    if (const auto* d = std::get_if<double>(&it->second)) return static_cast<int64_t>(*d);
+    return fallback;
+}
+
+double param_f64(const NodeInstance& node, const std::string& name, double fallback) {
+    const auto it = node.params.find(name);
+    if (it == node.params.end()) return fallback;
+    if (const auto* d = std::get_if<double>(&it->second)) return *d;
+    if (const auto* v = std::get_if<int64_t>(&it->second)) return static_cast<double>(*v);
+    return fallback;
+}
+
+bool param_bool(const NodeInstance& node, const std::string& name, bool fallback) {
+    const auto it = node.params.find(name);
+    if (it == node.params.end()) return fallback;
+    if (const auto* b = std::get_if<bool>(&it->second)) return *b;
+    return fallback;
+}
+
+std::string param_str(const NodeInstance& node, const std::string& name, const std::string& fallback) {
+    const auto it = node.params.find(name);
+    if (it == node.params.end()) return fallback;
+    if (const auto* s = std::get_if<std::string>(&it->second)) return *s;
+    return fallback;
+}
+
+FloatColumnPtr resolve_heightfield_cpu(const Heightfield& hf,
+                                       const std::string& layer_name,
+                                       const EvalContext& ctx,
+                                       uint64_t* pcie_download_bytes_out,
+                                       std::string* error_out) {
+    if (auto col = hf.layer(layer_name)) {
+        return col;
+    }
+    if (ctx.gpu && ctx.gpu->is_ready()) {
+        return ctx.gpu->ensure_layer_on_cpu(hf, layer_name, pcie_download_bytes_out, error_out);
+    }
+    if (error_out) *error_out = "Layer not available on CPU and no GPU context to download: " + layer_name;
+    return nullptr;
+}
+
+void OperatorRegistry::register_op(OperatorDef def) {
+    const std::string key = def.type;
+    ops_[key] = std::move(def);
+}
+
+const OperatorDef* OperatorRegistry::find(const std::string& type) const {
+    const auto it = ops_.find(type);
+    return it == ops_.end() ? nullptr : &it->second;
+}
+
+std::vector<const OperatorDef*> OperatorRegistry::list() const {
+    std::vector<const OperatorDef*> result;
+    result.reserve(ops_.size());
+    for (const auto& [_, def] : ops_) {
+        result.push_back(&def);
+    }
+    return result;
+}
+
+NodeId Graph::add_node(const std::string& type,
+                       const OperatorRegistry& registry,
+                       std::string name,
+                       float pos_x,
+                       float pos_y) {
+    const OperatorDef* def = registry.find(type);
+    if (!def) {
+        return 0;
+    }
+
+    NodeInstance node;
+    node.id = next_id_++;
+    node.type = type;
+    node.name = name.empty() ? (type + "_" + std::to_string(node.id)) : std::move(name);
+    node.pos_x = pos_x;
+    node.pos_y = pos_y;
+    for (const auto& spec : def->params) {
+        node.params[spec.name] = spec.default_value;
+    }
+
+    const NodeId id = node.id;
+    nodes_[id] = std::move(node);
+    output_node_ = id;
+    return id;
+}
+
+bool Graph::remove_node(NodeId id) {
+    if (nodes_.erase(id) == 0) {
+        return false;
+    }
+    links_.erase(std::remove_if(links_.begin(), links_.end(),
+                                [id](const Link& l) { return l.from_node == id || l.to_node == id; }),
+                 links_.end());
+    cache_.erase(id);
+    if (output_node_ == id) {
+        output_node_ = nodes_.empty() ? 0 : nodes_.rbegin()->first;
+    }
+    return true;
+}
+
+bool Graph::connect(NodeId from_node, uint32_t from_port, NodeId to_node, uint32_t to_port, std::string* error_out) {
+    if (from_node == to_node) {
+        if (error_out) *error_out = "Self-connection is not allowed";
+        return false;
+    }
+    if (!nodes_.contains(from_node) || !nodes_.contains(to_node)) {
+        if (error_out) *error_out = "Source or destination node does not exist";
+        return false;
+    }
+
+    disconnect(to_node, to_port);
+    links_.push_back({from_node, from_port, to_node, to_port});
+
+    std::vector<NodeId> order;
+    if (!topological_order(to_node, order, error_out)) {
+        links_.pop_back();
+        return false;
+    }
+    return true;
+}
+
+bool Graph::disconnect(NodeId to_node, uint32_t to_port) {
+    const auto before = links_.size();
+    links_.erase(std::remove_if(links_.begin(), links_.end(),
+                                [to_node, to_port](const Link& l) {
+                                    return l.to_node == to_node && l.to_port == to_port;
+                                }),
+                 links_.end());
+    return links_.size() != before;
+}
+
+bool Graph::set_param(NodeId id, const std::string& param_name, ParamValue value) {
+    auto* node = find_node(id);
+    if (!node) {
+        return false;
+    }
+    node->params[param_name] = std::move(value);
+    return true;
+}
+
+NodeInstance* Graph::find_node(NodeId id) {
+    const auto it = nodes_.find(id);
+    return it == nodes_.end() ? nullptr : &it->second;
+}
+
+const NodeInstance* Graph::find_node(NodeId id) const {
+    const auto it = nodes_.find(id);
+    return it == nodes_.end() ? nullptr : &it->second;
+}
+
+void Graph::clear_cache() {
+    cache_.clear();
+}
+
+bool Graph::topological_order(NodeId target, std::vector<NodeId>& out_order, std::string* error_out) const {
+    enum class Mark : uint8_t { Unvisited, Visiting, Visited };
+    std::unordered_map<NodeId, Mark> marks;
+    out_order.clear();
+
+    std::function<bool(NodeId)> dfs = [&](NodeId current) -> bool {
+        const auto m = marks[current];
+        if (m == Mark::Visiting) {
+            if (error_out) *error_out = "Cycle detected in graph";
+            return false;
+        }
+        if (m == Mark::Visited) {
+            return true;
+        }
+        if (!nodes_.contains(current)) {
+            if (error_out) *error_out = "Missing node id: " + std::to_string(current);
+            return false;
+        }
+        marks[current] = Mark::Visiting;
+        for (const auto& l : links_) {
+            if (l.to_node == current) {
+                if (!dfs(l.from_node)) {
+                    return false;
+                }
+            }
+        }
+        marks[current] = Mark::Visited;
+        out_order.push_back(current);
+        return true;
+    };
+
+    return dfs(target);
+}
+
+Hash128 Graph::compute_node_hash(const NodeInstance& node,
+                                 const OperatorDef& def,
+                                 const std::vector<Hash128>& input_hashes) const {
+    Hasher h;
+    h.update(node.type);
+    h.update_u64(static_cast<uint64_t>(input_hashes.size()));
+    for (const auto& ih : input_hashes) {
+        h.update_u64(ih.lo);
+        h.update_u64(ih.hi);
+    }
+    for (const auto& [k, v] : node.params) {
+        h.update(k);
+        std::visit(
+            [&](const auto& val) {
+                using T = std::decay_t<decltype(val)>;
+                if constexpr (std::is_same_v<T, int64_t>) {
+                    h.update("i");
+                    h.update_u64(static_cast<uint64_t>(val));
+                } else if constexpr (std::is_same_v<T, double>) {
+                    h.update("f");
+                    h.update_f64(val);
+                } else if constexpr (std::is_same_v<T, bool>) {
+                    h.update("b");
+                    h.update_u64(val ? 1ull : 0ull);
+                } else if constexpr (std::is_same_v<T, std::string>) {
+                    h.update("s");
+                    h.update(val);
+                }
+            },
+            v);
+    }
+    if (def.dynamic_hash) {
+        h.update("dyn");
+        h.update(def.dynamic_hash(node));
+    }
+    return h.finalize();
+}
+
+CookReport Graph::cook(NodeId target_node, const OperatorRegistry& registry, const EvalContext& ctx) {
+    CookReport report;
+    report.target_node = target_node;
+    const auto cook_start = std::chrono::steady_clock::now();
+
+    std::vector<NodeId> order;
+    if (!topological_order(target_node, order, &report.error)) {
+        return report;
+    }
+
+    std::unordered_map<NodeId, Hash128> node_hashes;
+    std::unordered_map<NodeId, GeometryContainer> outputs;
+
+    for (NodeId id : order) {
+        const NodeInstance& node = nodes_.at(id);
+        const OperatorDef* def = registry.find(node.type);
+        if (!def) {
+            report.error = "Unknown operator type: " + node.type;
+            return report;
+        }
+
+        std::vector<GeometryContainer> inputs(def->input_count);
+        std::vector<Hash128> input_hashes(def->input_count);
+        for (const auto& l : links_) {
+            if (l.to_node == id && l.to_port < def->input_count) {
+                inputs[l.to_port] = outputs[l.from_node];
+                input_hashes[l.to_port] = node_hashes[l.from_node];
+            }
+        }
+
+        const Hash128 content_hash = compute_node_hash(node, *def, input_hashes);
+        node_hashes[id] = content_hash;
+
+        NodeExecProfile prof;
+        prof.node_id = id;
+        prof.node_type = node.type;
+        prof.content_hash = content_hash;
+
+        const auto cache_it = cache_.find(id);
+        if (cache_it != cache_.end() && cache_it->second.hash == content_hash) {
+            outputs[id] = cache_it->second.output;
+            prof.cache_hit = true;
+            prof.used_gpu = cache_it->second.used_gpu;
+            report.profiles.push_back(prof);
+            continue;
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        OpResult res = def->execute(node, inputs, ctx);
+        const auto t1 = std::chrono::steady_clock::now();
+        prof.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        prof.used_gpu = res.used_gpu;
+        prof.gpu_ms = res.gpu_ms;
+        prof.pcie_upload_bytes = res.pcie_upload_bytes;
+        prof.pcie_download_bytes = res.pcie_download_bytes;
+
+        report.total_pcie_upload_bytes += res.pcie_upload_bytes;
+        report.total_pcie_download_bytes += res.pcie_download_bytes;
+
+        if (!res.ok) {
+            report.error = "Node " + std::to_string(id) + " (" + node.type + ") failed: " + res.error;
+            return report;
+        }
+
+        cache_[id] = CacheEntry{content_hash, res.output, res.used_gpu};
+        outputs[id] = std::move(res.output);
+        report.profiles.push_back(prof);
+    }
+
+    report.output = outputs[target_node];
+    report.ok = true;
+    const auto cook_end = std::chrono::steady_clock::now();
+    report.total_ms = std::chrono::duration<double, std::milli>(cook_end - cook_start).count();
+    return report;
+}
+
+CookReport Graph::cook_output(const OperatorRegistry& registry, const EvalContext& ctx) {
+    if (output_node_ == 0) {
+        CookReport report;
+        report.error = "Graph has no output node";
+        return report;
+    }
+    return cook(output_node_, registry, ctx);
+}
+
+nlohmann::json Graph::to_json() const {
+    nlohmann::json j;
+    j["version"] = 1;
+    j["output_node"] = output_node_;
+
+    nlohmann::json jnodes = nlohmann::json::array();
+    for (const auto& [_, n] : nodes_) {
+        nlohmann::json jn;
+        jn["id"] = n.id;
+        jn["type"] = n.type;
+        jn["name"] = n.name;
+        jn["pos"] = {n.pos_x, n.pos_y};
+        nlohmann::json jparams = nlohmann::json::object();
+        for (const auto& [k, v] : n.params) {
+            jparams[k] = param_to_json(v);
+        }
+        jn["params"] = std::move(jparams);
+        jnodes.push_back(std::move(jn));
+    }
+    j["nodes"] = std::move(jnodes);
+
+    nlohmann::json jlinks = nlohmann::json::array();
+    for (const auto& l : links_) {
+        jlinks.push_back({
+            {"from_node", l.from_node},
+            {"from_port", l.from_port},
+            {"to_node", l.to_node},
+            {"to_port", l.to_port},
+        });
+    }
+    j["links"] = std::move(jlinks);
+    return j;
+}
+
+bool Graph::from_json(const nlohmann::json& j,
+                      const OperatorRegistry& registry,
+                      Graph& out_graph,
+                      std::string* error_out) {
+    Graph g;
+    if (!j.is_object() || !j.contains("nodes") || !j["nodes"].is_array()) {
+        if (error_out) *error_out = "Graph JSON must contain a 'nodes' array";
+        return false;
+    }
+
+    NodeId max_id = 0;
+    for (const auto& jn : j["nodes"]) {
+        if (!jn.contains("id") || !jn.contains("type")) {
+            if (error_out) *error_out = "Each node requires 'id' and 'type'";
+            return false;
+        }
+        const NodeId id = jn["id"].get<NodeId>();
+        const std::string type = jn["type"].get<std::string>();
+        const OperatorDef* def = registry.find(type);
+        if (!def) {
+            if (error_out) *error_out = "Unknown operator type in JSON: " + type;
+            return false;
+        }
+
+        NodeInstance node;
+        node.id = id;
+        node.type = type;
+        node.name = jn.value("name", type + "_" + std::to_string(id));
+        if (jn.contains("pos") && jn["pos"].is_array() && jn["pos"].size() == 2) {
+            node.pos_x = jn["pos"][0].get<float>();
+            node.pos_y = jn["pos"][1].get<float>();
+        }
+        for (const auto& spec : def->params) {
+            node.params[spec.name] = spec.default_value;
+        }
+        if (jn.contains("params") && jn["params"].is_object()) {
+            for (const auto& [k, v] : jn["params"].items()) {
+                const ParamValue* hint = nullptr;
+                const auto it = node.params.find(k);
+                if (it != node.params.end()) {
+                    hint = &it->second;
+                }
+                node.params[k] = json_to_param(v, hint);
+            }
+        }
+        g.nodes_[id] = std::move(node);
+        if (id > max_id) max_id = id;
+    }
+    g.next_id_ = max_id + 1;
+
+    if (j.contains("links") && j["links"].is_array()) {
+        for (const auto& jl : j["links"]) {
+            if (!g.connect(jl.at("from_node").get<NodeId>(),
+                           jl.value("from_port", 0u),
+                           jl.at("to_node").get<NodeId>(),
+                           jl.value("to_port", 0u),
+                           error_out)) {
+                return false;
+            }
+        }
+    }
+
+    if (j.contains("output_node")) {
+        g.output_node_ = j["output_node"].get<NodeId>();
+    } else if (!g.nodes_.empty()) {
+        g.output_node_ = g.nodes_.rbegin()->first;
+    }
+
+    out_graph = std::move(g);
+    return true;
+}
+
+void GraphHistory::reset(const Graph& initial_state) {
+    states_.clear();
+    states_.push_back(initial_state.to_json());
+    cursor_ = 0;
+}
+
+void GraphHistory::push(const Graph& state) {
+    const nlohmann::json snap = state.to_json();
+    if (!states_.empty() && states_[cursor_] == snap) {
+        return; // No-op duplicate snapshot
+    }
+    if (!states_.empty() && cursor_ + 1 < states_.size()) {
+        states_.erase(states_.begin() + static_cast<std::ptrdiff_t>(cursor_ + 1), states_.end());
+    }
+    states_.push_back(snap);
+    if (states_.size() > max_entries_) {
+        states_.erase(states_.begin());
+    }
+    cursor_ = states_.size() - 1;
+}
+
+bool GraphHistory::undo(Graph& target, const OperatorRegistry& registry, std::string* error_out) {
+    if (!can_undo()) return false;
+    Graph restored;
+    if (!Graph::from_json(states_[cursor_ - 1], registry, restored, error_out)) return false;
+    --cursor_;
+    target = std::move(restored);
+    return true;
+}
+
+bool GraphHistory::redo(Graph& target, const OperatorRegistry& registry, std::string* error_out) {
+    if (!can_redo()) return false;
+    Graph restored;
+    if (!Graph::from_json(states_[cursor_ + 1], registry, restored, error_out)) return false;
+    ++cursor_;
+    target = std::move(restored);
+    return true;
+}
+
+} // namespace sx::graph

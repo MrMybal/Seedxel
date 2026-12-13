@@ -1,0 +1,26 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "0.1.0",
+  "FriendlyName": "SeedxelUE (MIT)",
+  "Description": "MIT-licensed Unreal Engine 5.5+ importer & out-of-process Seedxel bridge (World Partition, HISM cells, Exterior/Interior Data Layers, Simplified Colliders, ZoneGraph Nav, optional PCG).",
+  "Category": "Procedural",
+  "CreatedBy": "MrMybal / Seedxel",
+  "CreatedByURL": "https://github.com/MrMybal",
+  "CanContainContent": true,
+  "IsBetaVersion": true,
+  "Installed": false,
+  "EngineVersion": "5.5.0",
+  "Modules": [
+    {
+      "Name": "SeedxelRuntime",
+      "Type": "Runtime",
+      "LoadingPhase": "Default"
+    },
+    {
+      "Name": "SeedxelEditor",
+      "Type": "Editor",
+      "LoadingPhase": "PostEngineInit"
+    }
+  ]
+}

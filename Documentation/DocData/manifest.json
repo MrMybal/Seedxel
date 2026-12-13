@@ -1,0 +1,925 @@
+{
+  "schemaVersion": 1,
+  "name": "Seedxel",
+  "version": "0.1.0",
+  "defaultLocale": "en",
+  "locales": [
+    {
+      "code": "en",
+      "label": "English"
+    },
+    {
+      "code": "fr",
+      "label": "Français"
+    }
+  ],
+  "aliases": {},
+  "pages": [
+    {
+      "id": "automation",
+      "title": "Automate a session",
+      "description": "Discover operator parameters and keep a graph alive with MCP.",
+      "section": "User guide",
+      "order": 5,
+      "revision": "1",
+      "locale": "en",
+      "html": "<h2 id=\"discover\">Discover operations<a class=\"heading-anchor\" href=\"#/en/automation/discover\" aria-label=\"Link to Discover operations\">#</a></h2><p>Run <code>seedxel-cli describe</code> to list operations and their argument schemas. To inspect the node types, create a UTF-8 file named <code>args.json</code> containing only <code>{}</code>. Then run</p>\n<div class=\"code-block\"><div class=\"code-toolbar\"><span>sh</span><button type=\"button\" data-copy-code>Copy</button></div><pre><code class=\"language-bash\"><span class=\"code-line\" id=\"L1\" data-line=\"1\">seedxel-cli invoke graph.list_operators args.json</span></code></pre></div><p>Find <code>terrain.generate_gpu</code> and inspect the names and defaults under <code>params</code>. The <strong>operation</strong> <code>graph.add_node</code> edits a graph. The <strong>operator</strong> <code>terrain.generate_gpu</code> identifies a node in that graph.</p>\n<h2 id=\"session\">Keep changes across calls<a class=\"heading-anchor\" href=\"#/en/automation/session\" aria-label=\"Link to Keep changes across calls\">#</a></h2><p>Each <code>invoke</code> process starts with its own demo graph. To keep edits, configure a trusted local MCP client to launch the absolute path to <code>seedxel-cli</code> with the single argument <code>mcp</code> and the <strong>stdio</strong> transport. Leave standard output for protocol messages.</p>\n<ol>\n<li>Call <code>graph.get</code> with <code>{}</code>. Locate the ID of the terrain generator.</li>\n<li>Call <code>graph.set_param</code> to change the seed. For node 1 use <code>{&quot;node_id&quot;:1,&quot;param&quot;:&quot;seed&quot;,&quot;value&quot;:1338}</code>. Substitute the ID you found.</li>\n<li>Call <code>graph.cook</code> with <code>{}</code> to evaluate the output. Check <code>ok</code>, then call <code>graph.get</code> again to retrieve the changed graph before closing the session.</li>\n</ol>\n<p>Use a dedicated working directory. The session can write exports and run graph code. Only load trusted graphs and limit the client’s access to the files it needs.</p>\n<p>For control within a script, see <a href=\"#/en/python/preview\">Python sessions</a>.</p>\n",
+      "text": "Discover operations # Run seedxel-cli describe to list operations and their argument schemas. To inspect the node types, create a UTF-8 file named args.json containing only {} . Then run sh Copy seedxel-cli invoke graph.list_operators args.json Find terrain.generate_gpu and inspect the names and defaults under params . The operation graph.add_node edits a graph. The operator terrain.generate_gpu identifies a node in that graph. Keep changes across calls # Each invoke process starts with its own demo graph. To keep edits, configure a trusted local MCP client to launch the absolute path to seedxel-cli with the single argument mcp and the stdio transport. Leave standard output for protocol messages. Call graph.get with {} . Locate the ID of the terrain generator. Call graph.set_param to change the seed. For node 1 use {\"node_id\":1,\"param\":\"seed\",\"value\":1338} . Substitute the ID you found. Call graph.cook with {} to evaluate the output. Check ok , then call graph.get again to retrieve the changed graph before closing the session. Use a dedicated working directory. The session can write exports and run graph code. Only load trusted graphs and limit the client’s access to the files it needs. For control within a script, see Python sessions . seedxel-cli invoke graph.list_operators args.json",
+      "headings": [
+        {
+          "id": "discover",
+          "text": "Discover operations",
+          "level": 2
+        },
+        {
+          "id": "session",
+          "text": "Keep changes across calls",
+          "level": 2
+        }
+      ],
+      "anchors": [
+        "L1"
+      ],
+      "searchSections": [
+        {
+          "anchor": "discover",
+          "start": 22,
+          "end": 431
+        },
+        {
+          "anchor": "session",
+          "start": 460,
+          "end": 1256
+        }
+      ],
+      "languages": [
+        "bash"
+      ],
+      "code": "seedxel-cli invoke graph.list_operators args.json",
+      "assets": [],
+      "links": [
+        "#/en/python/preview"
+      ],
+      "kind": "guide"
+    },
+    {
+      "id": "cli",
+      "title": "Render from the command line",
+      "description": "Cook a saved graph and choose a preview or a perspective render.",
+      "section": "User guide",
+      "order": 3,
+      "revision": "1",
+      "locale": "en",
+      "html": "<h2 id=\"cook\">Reuse a graph<a class=\"heading-anchor\" href=\"#/en/cli/cook\" aria-label=\"Link to Reuse a graph\">#</a></h2><p>Run these commands from the same directory. The first saves a graph. The second reads it again and writes a slope map without changing the saved file.</p>\n<div class=\"code-block\"><div class=\"code-toolbar\"><span>sh</span><button type=\"button\" data-copy-code>Copy</button></div><pre><code class=\"language-bash\"><span class=\"code-line\" id=\"L1\" data-line=\"1\">seedxel-cli demo <span class=\"token parameter variable\">--graph</span> valley.sxg <span class=\"token parameter variable\">--out</span> terrain.png</span><span class=\"code-line\" id=\"L2\" data-line=\"2\">seedxel-cli cook valley.sxg <span class=\"token parameter variable\">--preview</span> slope.png <span class=\"token parameter variable\">--viz</span> <span class=\"token number\">2</span></span></code></pre></div><table>\n<thead>\n<tr>\n<th><code>--viz</code></th>\n<th>Preview</th>\n<th>What to look for</th>\n</tr>\n</thead>\n<tbody><tr>\n<td>0</td>\n<td>Shaded</td>\n<td>Overall shape</td>\n</tr>\n<tr>\n<td>1</td>\n<td>Height</td>\n<td>Low and high ground</td>\n</tr>\n<tr>\n<td>2</td>\n<td>Slope</td>\n<td>Flat sites and cliffs</td>\n</tr>\n<tr>\n<td>3</td>\n<td>Flow</td>\n<td>Drainage paths</td>\n</tr>\n<tr>\n<td>4</td>\n<td>Curvature</td>\n<td>Ridges and hollows</td>\n</tr>\n</tbody></table>\n<p>Use <code>--out</code> for <code>demo</code> and <code>--preview</code> for <code>cook</code>. An <code>.sxa</code> preset contains a graph plus exposed parameters. The CLI expects a standalone <code>.sxg</code> graph. Register presets in C++ with <code>sx::graph::load_digital_asset</code> and <code>sx::graph::register_digital_asset</code> from <code>sx/graph/digital_asset.hpp</code>.</p>\n<h2 id=\"camera\">Choose a camera<a class=\"heading-anchor\" href=\"#/en/cli/camera\" aria-label=\"Link to Choose a camera\">#</a></h2><div class=\"code-block\"><div class=\"code-toolbar\"><span>sh</span><button type=\"button\" data-copy-code>Copy</button></div><pre><code class=\"language-bash\"><span class=\"code-line\" id=\"code-2-L1\" data-line=\"1\">seedxel-cli render-3d valley.sxg <span class=\"token parameter variable\">--out</span> normals.png <span class=\"token parameter variable\">--mode</span> <span class=\"token number\">1</span></span><span class=\"code-line\" id=\"code-2-L2\" data-line=\"2\">seedxel-cli render-3d sdf <span class=\"token parameter variable\">--out</span> arch.png <span class=\"token parameter variable\">--width</span> <span class=\"token number\">1280</span> <span class=\"token parameter variable\">--height</span> <span class=\"token number\">720</span> <span class=\"token parameter variable\">--yaw</span> <span class=\"token number\">0.8</span> <span class=\"token parameter variable\">--pitch</span> <span class=\"token number\">0.4</span></span></code></pre></div><p><code>--mode</code> selects lit surfaces (0), normals (1) or depth (2). Angles use radians. Keep the angles and dimensions fixed to compare two graphs. The built-in targets are <code>world</code>, <code>city</code>, <code>unified</code>, <code>sdf</code> and <code>ruins</code>.</p>\n<p>Use <a href=\"#/en/exports/formats\">geometry exports</a> to work with the result in another application.</p>\n",
+      "text": "Reuse a graph # Run these commands from the same directory. The first saves a graph. The second reads it again and writes a slope map without changing the saved file. sh Copy seedxel-cli demo --graph valley.sxg --out terrain.png seedxel-cli cook valley.sxg --preview slope.png --viz 2 --viz Preview What to look for 0 Shaded Overall shape 1 Height Low and high ground 2 Slope Flat sites and cliffs 3 Flow Drainage paths 4 Curvature Ridges and hollows Use --out for demo and --preview for cook . An .sxa preset contains a graph plus exposed parameters. The CLI expects a standalone .sxg graph. Register presets in C++ with sx::graph::load_digital_asset and sx::graph::register_digital_asset from sx/graph/digital_asset.hpp . Choose a camera # sh Copy seedxel-cli render-3d valley.sxg --out normals.png --mode 1 seedxel-cli render-3d sdf --out arch.png --width 1280 --height 720 --yaw 0.8 --pitch 0.4 --mode selects lit surfaces (0), normals (1) or depth (2). Angles use radians. Keep the angles and dimensions fixed to compare two graphs. The built-in targets are world , city , unified , sdf and ruins . Use geometry exports to work with the result in another application. seedxel-cli demo --graph valley.sxg --out terrain.png seedxel-cli cook valley.sxg --preview slope.png --viz 2 seedxel-cli render-3d valley.sxg --out normals.png --mode 1 seedxel-cli render-3d sdf --out arch.png --width 1280 --height 720 --yaw 0.8 --pitch 0.4",
+      "headings": [
+        {
+          "id": "cook",
+          "text": "Reuse a graph",
+          "level": 2
+        },
+        {
+          "id": "camera",
+          "text": "Choose a camera",
+          "level": 2
+        }
+      ],
+      "anchors": [
+        "L1",
+        "L2",
+        "code-2-L1",
+        "code-2-L2"
+      ],
+      "searchSections": [
+        {
+          "anchor": "cook",
+          "start": 16,
+          "end": 723
+        },
+        {
+          "anchor": "camera",
+          "start": 742,
+          "end": 1172
+        }
+      ],
+      "languages": [
+        "bash"
+      ],
+      "code": "seedxel-cli demo --graph valley.sxg --out terrain.png\nseedxel-cli cook valley.sxg --preview slope.png --viz 2\nseedxel-cli render-3d valley.sxg --out normals.png --mode 1\nseedxel-cli render-3d sdf --out arch.png --width 1280 --height 720 --yaw 0.8 --pitch 0.4",
+      "assets": [],
+      "links": [
+        "#/en/exports/formats"
+      ],
+      "kind": "guide"
+    },
+    {
+      "id": "exports",
+      "title": "Export a scene",
+      "description": "Choose a terrain format or prepare a folder for Unreal Engine.",
+      "section": "User guide",
+      "parent": "cli",
+      "order": 4,
+      "revision": "1",
+      "locale": "en",
+      "html": "<h2 id=\"formats\">Choose the data to keep<a class=\"heading-anchor\" href=\"#/en/exports/formats\" aria-label=\"Link to Choose the data to keep\">#</a></h2><div class=\"code-block\"><div class=\"code-toolbar\"><span>sh</span><button type=\"button\" data-copy-code>Copy</button></div><pre><code class=\"language-bash\"><span class=\"code-line\" id=\"L1\" data-line=\"1\">seedxel-cli demo <span class=\"token parameter variable\">--out</span> terrain.png <span class=\"token parameter variable\">--exr</span> height.exr <span class=\"token parameter variable\">--glb</span> ground.glb</span><span class=\"code-line\" id=\"L2\" data-line=\"2\">seedxel-cli world-demo <span class=\"token parameter variable\">--out</span> world.png --roads-glb roads.glb</span><span class=\"code-line\" id=\"L3\" data-line=\"3\">seedxel-cli city-demo <span class=\"token parameter variable\">--out</span> city.png --city-glb city.glb --ruins-glb ruins.glb</span></code></pre></div><ul>\n<li><strong>PNG</strong> records an image for review. Choose <a href=\"#/en/cli/camera\">render-3d</a> for a perspective shot.</li>\n<li><strong>EXR</strong> preserves the height layer as 32-bit floating-point samples. Use it when the receiving tool needs elevation values.</li>\n<li><strong>GLB</strong> carries geometry. The first command triangulates the terrain. The road and city options write separate meshes for those features.</li>\n</ul>\n<p>For an existing terrain graph, use <code>seedxel-cli cook valley.sxg --exr valley.exr --glb valley.glb</code>. In Studio the <strong>Graph</strong> export commands use fixed filenames in the working directory. Move a previous export before repeating it.</p>\n<h2 id=\"unreal\">Send the city demo to Unreal<a class=\"heading-anchor\" href=\"#/en/exports/unreal\" aria-label=\"Link to Send the city demo to Unreal\">#</a></h2><div class=\"code-block\"><div class=\"code-toolbar\"><span>sh</span><button type=\"button\" data-copy-code>Copy</button></div><pre><code class=\"language-bash\"><span class=\"code-line\" id=\"code-2-L1\" data-line=\"1\">seedxel-cli export-ue5 --out-dir district --pcg-dir scatter</span></code></pre></div><p>This command builds the city demo internally. Keep <code>district/seedxel_world.sxworld.json</code> together with its subdirectories. Omit <code>--pcg-dir</code> if you do not need the separate PCG description. For a custom graph, connect <code>game.segment_world</code> to <code>game.export_ue5_package</code> and set <code>output_dir</code>.</p>\n<ol>\n<li>Copy the separate <strong>SeedxelUE</strong> plugin to your Unreal 5.5 project’s <code>Plugins</code> folder. Regenerate project files and build the editor.</li>\n<li>Place an <code>ASeedxelWorldActor</code>. Set <code>WorldPackageDir</code> to the district folder and assign static meshes by prototype name in <code>PieceMeshMap</code>.</li>\n<li>Call <code>USeedxelPackageImporter::ImportPackageToActor</code>. Check the returned counts for colliders, foliage instances and smart objects. Reimporting clears the actor’s generated components.</li>\n</ol>\n<p>The importer reads selected package data. Building descriptions, landscape files and PCG descriptions may require further setup in your project.</p>\n",
+      "text": "Choose the data to keep # sh Copy seedxel-cli demo --out terrain.png --exr height.exr --glb ground.glb seedxel-cli world-demo --out world.png --roads-glb roads.glb seedxel-cli city-demo --out city.png --city-glb city.glb --ruins-glb ruins.glb PNG records an image for review. Choose render-3d for a perspective shot. EXR preserves the height layer as 32-bit floating-point samples. Use it when the receiving tool needs elevation values. GLB carries geometry. The first command triangulates the terrain. The road and city options write separate meshes for those features. For an existing terrain graph, use seedxel-cli cook valley.sxg --exr valley.exr --glb valley.glb . In Studio the Graph export commands use fixed filenames in the working directory. Move a previous export before repeating it. Send the city demo to Unreal # sh Copy seedxel-cli export-ue5 --out-dir district --pcg-dir scatter This command builds the city demo internally. Keep district/seedxel_world.sxworld.json together with its subdirectories. Omit --pcg-dir if you do not need the separate PCG description. For a custom graph, connect game.segment_world to game.export_ue5_package and set output_dir . Copy the separate SeedxelUE plugin to your Unreal 5.5 project’s Plugins folder. Regenerate project files and build the editor. Place an ASeedxelWorldActor . Set WorldPackageDir to the district folder and assign static meshes by prototype name in PieceMeshMap . Call USeedxelPackageImporter::ImportPackageToActor . Check the returned counts for colliders, foliage instances and smart objects. Reimporting clears the actor’s generated components. The importer reads selected package data. Building descriptions, landscape files and PCG descriptions may require further setup in your project. seedxel-cli demo --out terrain.png --exr height.exr --glb ground.glb seedxel-cli world-demo --out world.png --roads-glb roads.glb seedxel-cli city-demo --out city.png --city-glb city.glb --ruins-glb ruins.glb seedxel-cli export-ue5 --out-dir district --pcg-dir scatter",
+      "headings": [
+        {
+          "id": "formats",
+          "text": "Choose the data to keep",
+          "level": 2
+        },
+        {
+          "id": "unreal",
+          "text": "Send the city demo to Unreal",
+          "level": 2
+        }
+      ],
+      "anchors": [
+        "L1",
+        "L2",
+        "L3",
+        "code-2-L1"
+      ],
+      "searchSections": [
+        {
+          "anchor": "formats",
+          "start": 26,
+          "end": 795
+        },
+        {
+          "anchor": "unreal",
+          "start": 827,
+          "end": 1764
+        }
+      ],
+      "languages": [
+        "bash"
+      ],
+      "code": "seedxel-cli demo --out terrain.png --exr height.exr --glb ground.glb\nseedxel-cli world-demo --out world.png --roads-glb roads.glb\nseedxel-cli city-demo --out city.png --city-glb city.glb --ruins-glb ruins.glb\nseedxel-cli export-ue5 --out-dir district --pcg-dir scatter",
+      "assets": [],
+      "links": [
+        "#/en/cli/camera"
+      ],
+      "kind": "guide"
+    },
+    {
+      "id": "overview",
+      "title": "Your first world",
+      "description": "Render a district, then save an editable terrain graph.",
+      "section": "User guide",
+      "order": 0,
+      "revision": "1",
+      "locale": "en",
+      "html": "<p>Seedxel builds a landscape from a graph of operations. Each node takes data from the previous steps and produces a result such as a heightfield, a set of points or a mesh. Evaluating that graph is called a <strong>cook</strong>.</p>\n<h2 id=\"start\">Render a district<a class=\"heading-anchor\" href=\"#/en/overview/start\" aria-label=\"Link to Render a district\">#</a></h2><p>Start with a build for your platform and a Vulkan 1.3 driver. Run the examples in a writable folder with the build’s <code>bin</code> directory on your PATH. You can also replace <code>seedxel-cli</code> with the full path to the executable.</p>\n<div class=\"code-block\"><div class=\"code-toolbar\"><span>sh</span><button type=\"button\" data-copy-code>Copy</button></div><pre><code class=\"language-bash\"><span class=\"code-line\" id=\"L1\" data-line=\"1\">seedxel-cli gpu-info</span><span class=\"code-line\" id=\"L2\" data-line=\"2\">seedxel-cli render-3d unified <span class=\"token parameter variable\">--out</span> town.png <span class=\"token parameter variable\">--width</span> <span class=\"token number\">1024</span> <span class=\"token parameter variable\">--height</span> <span class=\"token number\">768</span></span></code></pre></div><p>Look for <code>available</code> set to <code>true</code> in the first result. Open <code>town.png</code> and follow the road grid from the houses toward the hills. Trees, water and buildings share the same terrain.</p>\n<figure data-cydoc-module=\"image\" data-cydoc-id=\"district\" data-config=\"{&quot;id&quot;:&quot;district&quot;,&quot;src&quot;:&quot;assets/unified.png&quot;,&quot;alt&quot;:&quot;Perspective view of roads, houses and trees around a lake in the unified world&quot;,&quot;controls&quot;:&quot;minimal&quot;}\"><img src=\"assets/unified.png\" alt=\"Perspective view of roads, houses and trees around a lake in the unified world\" loading=\"lazy\" decoding=\"async\"></figure><h2 id=\"save\">Keep an editable version<a class=\"heading-anchor\" href=\"#/en/overview/save\" aria-label=\"Link to Keep an editable version\">#</a></h2><div class=\"code-block\"><div class=\"code-toolbar\"><span>sh</span><button type=\"button\" data-copy-code>Copy</button></div><pre><code class=\"language-bash\"><span class=\"code-line\" id=\"code-2-L1\" data-line=\"1\">seedxel-cli demo <span class=\"token parameter variable\">--graph</span> valley.sxg <span class=\"token parameter variable\">--out</span> terrain.png</span></code></pre></div><p>This creates a <strong>different, smaller graph</strong> for experimenting with terrain. The PNG is a flat preview. The <code>.sxg</code> file retains the nodes, links and parameters. Open it in <a href=\"#/en/studio/graph\">Studio</a> or <a href=\"#/en/cli/cook\">render its layers</a> without a window.</p>\n<h2 id=\"next\">Choose a workflow<a class=\"heading-anchor\" href=\"#/en/overview/next\" aria-label=\"Link to Choose a workflow\">#</a></h2><ul>\n<li><a href=\"#/en/terrain/brush\">Sculpt a valley and inspect its slopes</a>.</li>\n<li><a href=\"#/en/exports/formats\">Export elevation, roads or a game package</a>.</li>\n<li><a href=\"#/en/automation/session\">Control a session through MCP</a> or <a href=\"#/en/python/preview\">Python</a>.</li>\n<li><a href=\"#/en/troubleshooting/gpu\">Resolve a missing preview or failed cook</a>.</li>\n</ul>\n",
+      "text": "Seedxel builds a landscape from a graph of operations. Each node takes data from the previous steps and produces a result such as a heightfield, a set of points or a mesh. Evaluating that graph is called a cook . Render a district # Start with a build for your platform and a Vulkan 1.3 driver. Run the examples in a writable folder with the build’s bin directory on your PATH. You can also replace seedxel-cli with the full path to the executable. sh Copy seedxel-cli gpu-info seedxel-cli render-3d unified --out town.png --width 1024 --height 768 Look for available set to true in the first result. Open town.png and follow the road grid from the houses toward the hills. Trees, water and buildings share the same terrain. Keep an editable version # sh Copy seedxel-cli demo --graph valley.sxg --out terrain.png This creates a different, smaller graph for experimenting with terrain. The PNG is a flat preview. The .sxg file retains the nodes, links and parameters. Open it in Studio or render its layers without a window. Choose a workflow # Sculpt a valley and inspect its slopes . Export elevation, roads or a game package . Control a session through MCP or Python . Resolve a missing preview or failed cook . seedxel-cli gpu-info seedxel-cli render-3d unified --out town.png --width 1024 --height 768 seedxel-cli demo --graph valley.sxg --out terrain.png",
+      "headings": [
+        {
+          "id": "start",
+          "text": "Render a district",
+          "level": 2
+        },
+        {
+          "id": "save",
+          "text": "Keep an editable version",
+          "level": 2
+        },
+        {
+          "id": "next",
+          "text": "Choose a workflow",
+          "level": 2
+        }
+      ],
+      "anchors": [
+        "L1",
+        "L2",
+        "code-2-L1"
+      ],
+      "searchSections": [
+        {
+          "anchor": "start",
+          "start": 233,
+          "end": 724
+        },
+        {
+          "anchor": "save",
+          "start": 752,
+          "end": 1024
+        },
+        {
+          "anchor": "next",
+          "start": 1045,
+          "end": 1214
+        }
+      ],
+      "languages": [
+        "bash"
+      ],
+      "code": "seedxel-cli gpu-info\nseedxel-cli render-3d unified --out town.png --width 1024 --height 768\nseedxel-cli demo --graph valley.sxg --out terrain.png",
+      "assets": [
+        "assets/unified.png"
+      ],
+      "links": [
+        "#/en/studio/graph",
+        "#/en/cli/cook",
+        "#/en/terrain/brush",
+        "#/en/exports/formats",
+        "#/en/automation/session",
+        "#/en/python/preview",
+        "#/en/troubleshooting/gpu"
+      ],
+      "kind": "guide"
+    },
+    {
+      "id": "python",
+      "title": "Python and training",
+      "description": "Write a terrain preview and train a small erosion model.",
+      "section": "User guide",
+      "parent": "automation",
+      "order": 6,
+      "revision": "1",
+      "locale": "en",
+      "html": "<h2 id=\"preview\">Create a preview<a class=\"heading-anchor\" href=\"#/en/python/preview\" aria-label=\"Link to Create a preview\">#</a></h2><p>Use the same Python version as the extension build. Add the build’s <code>python</code> directory to <code>PYTHONPATH</code>. The module file should be named <code>seedxel</code> with a platform-specific suffix.</p>\n<div class=\"code-block\"><div class=\"code-toolbar\"><span>python</span><button type=\"button\" data-copy-code>Copy</button></div><pre><code class=\"language-python\"><span class=\"code-line\" id=\"L1\" data-line=\"1\"><span class=\"token keyword\">import</span> json</span><span class=\"code-line\" id=\"L2\" data-line=\"2\"><span class=\"token keyword\">import</span> seedxel</span><span class=\"code-line\" id=\"L3\" data-line=\"3\"> </span><span class=\"code-line\" id=\"L4\" data-line=\"4\">session <span class=\"token operator\">=</span> seedxel<span class=\"token punctuation\">.</span>Session<span class=\"token punctuation\">(</span><span class=\"token punctuation\">)</span></span><span class=\"code-line\" id=\"L5\" data-line=\"5\"><span class=\"token keyword\">if</span> <span class=\"token keyword\">not</span> session<span class=\"token punctuation\">.</span>init_gpu<span class=\"token punctuation\">(</span><span class=\"token punctuation\">)</span><span class=\"token punctuation\">:</span></span><span class=\"code-line\" id=\"L6\" data-line=\"6\">    <span class=\"token keyword\">raise</span> RuntimeError<span class=\"token punctuation\">(</span>session<span class=\"token punctuation\">.</span>gpu_info_json<span class=\"token punctuation\">(</span><span class=\"token punctuation\">)</span><span class=\"token punctuation\">)</span></span><span class=\"code-line\" id=\"L7\" data-line=\"7\">session<span class=\"token punctuation\">.</span>create_demo_graph<span class=\"token punctuation\">(</span><span class=\"token punctuation\">)</span></span><span class=\"code-line\" id=\"L8\" data-line=\"8\">report <span class=\"token operator\">=</span> json<span class=\"token punctuation\">.</span>loads<span class=\"token punctuation\">(</span>session<span class=\"token punctuation\">.</span>cook_json<span class=\"token punctuation\">(</span><span class=\"token punctuation\">)</span><span class=\"token punctuation\">)</span></span><span class=\"code-line\" id=\"L9\" data-line=\"9\"><span class=\"token keyword\">if</span> <span class=\"token keyword\">not</span> report<span class=\"token punctuation\">[</span><span class=\"token string\">\"ok\"</span><span class=\"token punctuation\">]</span><span class=\"token punctuation\">:</span></span><span class=\"code-line\" id=\"L10\" data-line=\"10\">    <span class=\"token keyword\">raise</span> RuntimeError<span class=\"token punctuation\">(</span>report<span class=\"token punctuation\">)</span></span><span class=\"code-line\" id=\"L11\" data-line=\"11\"><span class=\"token keyword\">print</span><span class=\"token punctuation\">(</span>session<span class=\"token punctuation\">.</span>render_preview<span class=\"token punctuation\">(</span><span class=\"token string\">\"height.png\"</span><span class=\"token punctuation\">,</span> viz_mode<span class=\"token operator\">=</span><span class=\"token number\">1</span><span class=\"token punctuation\">)</span><span class=\"token punctuation\">)</span></span></code></pre></div><p>Open <code>height.png</code> to see the elevation map. <code>session.graph_json()</code> returns the editable graph as text and <code>session.load_graph_json(text)</code> restores it. With NumPy installed, <code>session.heightfield_array(&quot;height&quot;)</code> exposes a read-only float array indexed by row and column. Make a copy before writing to it.</p>\n<h2 id=\"train\">Train an erosion model<a class=\"heading-anchor\" href=\"#/en/python/train\" aria-label=\"Link to Train an erosion model\">#</a></h2><p>Run this example at the project root with the CLI on PATH. The trainer reads the generated samples directly and does not require the Python extension.</p>\n<div class=\"code-block\"><div class=\"code-toolbar\"><span>sh</span><button type=\"button\" data-copy-code>Copy</button></div><pre><code class=\"language-bash\"><span class=\"code-line\" id=\"code-2-L1\" data-line=\"1\">seedxel-cli dataset --out-dir samples <span class=\"token parameter variable\">--count</span> <span class=\"token number\">4</span> <span class=\"token parameter variable\">--res</span> <span class=\"token number\">128</span></span><span class=\"code-line\" id=\"code-2-L2\" data-line=\"2\">python python/seedxel_ai/train_surrogate.py <span class=\"token parameter variable\">--dataset</span> samples <span class=\"token parameter variable\">--out</span> model.sxnn.json <span class=\"token parameter variable\">--epochs</span> <span class=\"token number\">3</span></span><span class=\"code-line\" id=\"code-2-L3\" data-line=\"3\">seedxel-cli infer model.sxnn.json <span class=\"token parameter variable\">--out</span> prediction.png <span class=\"token parameter variable\">--seed</span> <span class=\"token number\">9999</span></span></code></pre></div><p>Check for <code>samples/training_patches.bin</code> before training. Read <code>training_metrics.jsonl</code> beside the model to compare training and validation errors by epoch. This small run demonstrates the workflow. Compare predictions with erosion on new terrain before relying on them.</p>\n",
+      "text": "Create a preview # Use the same Python version as the extension build. Add the build’s python directory to PYTHONPATH . The module file should be named seedxel with a platform-specific suffix. python Copy import json import seedxel session = seedxel . Session ( ) if not session . init_gpu ( ) : raise RuntimeError ( session . gpu_info_json ( ) ) session . create_demo_graph ( ) report = json . loads ( session . cook_json ( ) ) if not report [ \"ok\" ] : raise RuntimeError ( report ) print ( session . render_preview ( \"height.png\" , viz_mode = 1 ) ) Open height.png to see the elevation map. session.graph_json() returns the editable graph as text and session.load_graph_json(text) restores it. With NumPy installed, session.heightfield_array(\"height\") exposes a read-only float array indexed by row and column. Make a copy before writing to it. Train an erosion model # Run this example at the project root with the CLI on PATH. The trainer reads the generated samples directly and does not require the Python extension. sh Copy seedxel-cli dataset --out-dir samples --count 4 --res 128 python python/seedxel_ai/train_surrogate.py --dataset samples --out model.sxnn.json --epochs 3 seedxel-cli infer model.sxnn.json --out prediction.png --seed 9999 Check for samples/training_patches.bin before training. Read training_metrics.jsonl beside the model to compare training and validation errors by epoch. This small run demonstrates the workflow. Compare predictions with erosion on new terrain before relying on them. import json import seedxel session = seedxel.Session() if not session.init_gpu(): raise RuntimeError(session.gpu_info_json()) session.create_demo_graph() report = json.loads(session.cook_json()) if not report[\"ok\"]: raise RuntimeError(report) print(session.render_preview(\"height.png\", viz_mode=1)) seedxel-cli dataset --out-dir samples --count 4 --res 128 python python/seedxel_ai/train_surrogate.py --dataset samples --out model.sxnn.json --epochs 3 seedxel-cli infer model.sxnn.json --out prediction.png --seed 9999",
+      "headings": [
+        {
+          "id": "preview",
+          "text": "Create a preview",
+          "level": 2
+        },
+        {
+          "id": "train",
+          "text": "Train an erosion model",
+          "level": 2
+        }
+      ],
+      "anchors": [
+        "L1",
+        "L2",
+        "L3",
+        "L4",
+        "L5",
+        "L6",
+        "L7",
+        "L8",
+        "L9",
+        "L10",
+        "L11",
+        "code-2-L1",
+        "code-2-L2",
+        "code-2-L3"
+      ],
+      "searchSections": [
+        {
+          "anchor": "preview",
+          "start": 19,
+          "end": 846
+        },
+        {
+          "anchor": "train",
+          "start": 872,
+          "end": 1517
+        }
+      ],
+      "languages": [
+        "python",
+        "bash"
+      ],
+      "code": "import json\nimport seedxel\n\nsession = seedxel.Session()\nif not session.init_gpu():\n    raise RuntimeError(session.gpu_info_json())\nsession.create_demo_graph()\nreport = json.loads(session.cook_json())\nif not report[\"ok\"]:\n    raise RuntimeError(report)\nprint(session.render_preview(\"height.png\", viz_mode=1))\nseedxel-cli dataset --out-dir samples --count 4 --res 128\npython python/seedxel_ai/train_surrogate.py --dataset samples --out model.sxnn.json --epochs 3\nseedxel-cli infer model.sxnn.json --out prediction.png --seed 9999",
+      "assets": [],
+      "links": [],
+      "kind": "guide"
+    },
+    {
+      "id": "studio",
+      "title": "Work in Studio",
+      "description": "Edit a graph, select its output and move the camera.",
+      "section": "User guide",
+      "order": 1,
+      "revision": "1",
+      "locale": "en",
+      "html": "<h2 id=\"graph\">Open a graph<a class=\"heading-anchor\" href=\"#/en/studio/graph\" aria-label=\"Link to Open a graph\">#</a></h2><p>Start <code>seedxel-studio</code>. Choose <strong>File → Open Graph (.sxg)…</strong> and select <a href=\"#/en/overview/save\">valley.sxg</a>. To explore a larger scene, save your work first and choose <strong>Graph → Load Unified World Showcase</strong>. Loading a demo replaces the current graph.</p>\n<ol class=\"content-steps\" role=\"list\"><li><strong class=\"step-title\">Find the terrain</strong><p>In <strong>Procedural Graph</strong>, click <strong>Auto Layout</strong> if the nodes overlap. Select <strong>AlpineTerrain</strong> in the valley example.</p>\n<div class=\"step-result\"><strong>Expected result</strong><p>The <strong>Inspector</strong> shows the terrain parameters.</p>\n</div></li><li><strong class=\"step-title\">Try a second seed</strong><p>Change the seed from 1337 to 1338. Click <strong>Recook</strong> to evaluate the graph.</p>\n<div class=\"step-result\"><strong>Expected result</strong><p>The terrain features move. Keep the same seed when comparing other settings.</p>\n</div></li><li><strong class=\"step-title\">Inspect one stage</strong><p>Select a node and choose <strong>Set As Output</strong> in the Inspector. Repeat with the last node to include the downstream steps again.</p>\n<div class=\"step-result\"><strong>Expected result</strong><p>The preview now comes from the chosen output.</p>\n</div></li></ol><p><strong>Ctrl+Z</strong> and <strong>Ctrl+Y</strong> move through graph history. Use <strong>File → Save Graph (.sxg)…</strong> with a new name to keep both variants. <strong>F1</strong> opens this page. The <strong>Help</strong> menu also offers French.</p>\n<h2 id=\"camera\">Inspect the scene<a class=\"heading-anchor\" href=\"#/en/studio/camera\" aria-label=\"Link to Inspect the scene\">#</a></h2><p>Enable <strong>3D Perspective</strong> in <strong>Viewport Preview</strong>. Drag with the right mouse button to orbit and scroll to zoom. Use <strong>Reset Cam</strong> to frame the output again. Compare <strong>3D Lit</strong>, <strong>3D Normals</strong> and <strong>3D Depth</strong> to distinguish lighting from surface orientation and distance. Turn off <strong>3D Perspective</strong> to <a href=\"#/en/terrain/layers\">inspect terrain layers</a>.</p>\n<h2 id=\"console\">Use the console<a class=\"heading-anchor\" href=\"#/en/studio/console\" aria-label=\"Link to Use the console\">#</a></h2><p>Type <code>help</code> in <strong>AI Copilot &amp; MCP Console</strong> and press Enter. This panel recognizes a limited set of commands and operator names. <code>unified</code> loads a scene, <code>winter</code> adds a seasonal node and <code>ops</code> lists available operators. Save before switching scenes.</p>\n<p>The <strong>Wrangle Code Editor</strong> can add Slang or Python nodes. <strong>Apply &amp; Cook</strong> runs the edited code. Review graphs and scripts before opening them, since Python runs with your local permissions.</p>\n",
+      "text": "Open a graph # Start seedxel-studio . Choose File → Open Graph (.sxg)… and select valley.sxg . To explore a larger scene, save your work first and choose Graph → Load Unified World Showcase . Loading a demo replaces the current graph. Find the terrain In Procedural Graph , click Auto Layout if the nodes overlap. Select AlpineTerrain in the valley example. Expected result The Inspector shows the terrain parameters. Try a second seed Change the seed from 1337 to 1338. Click Recook to evaluate the graph. Expected result The terrain features move. Keep the same seed when comparing other settings. Inspect one stage Select a node and choose Set As Output in the Inspector. Repeat with the last node to include the downstream steps again. Expected result The preview now comes from the chosen output. Ctrl+Z and Ctrl+Y move through graph history. Use File → Save Graph (.sxg)… with a new name to keep both variants. F1 opens this page. The Help menu also offers French. Inspect the scene # Enable 3D Perspective in Viewport Preview . Drag with the right mouse button to orbit and scroll to zoom. Use Reset Cam to frame the output again. Compare 3D Lit , 3D Normals and 3D Depth to distinguish lighting from surface orientation and distance. Turn off 3D Perspective to inspect terrain layers . Use the console # Type help in AI Copilot & MCP Console and press Enter. This panel recognizes a limited set of commands and operator names. unified loads a scene, winter adds a seasonal node and ops lists available operators. Save before switching scenes. The Wrangle Code Editor can add Slang or Python nodes. Apply & Cook runs the edited code. Review graphs and scripts before opening them, since Python runs with your local permissions.",
+      "headings": [
+        {
+          "id": "graph",
+          "text": "Open a graph",
+          "level": 2
+        },
+        {
+          "id": "camera",
+          "text": "Inspect the scene",
+          "level": 2
+        },
+        {
+          "id": "console",
+          "text": "Use the console",
+          "level": 2
+        }
+      ],
+      "anchors": [],
+      "searchSections": [
+        {
+          "anchor": "graph",
+          "start": 15,
+          "end": 970
+        },
+        {
+          "anchor": "camera",
+          "start": 991,
+          "end": 1293
+        },
+        {
+          "anchor": "console",
+          "start": 1312,
+          "end": 1734
+        }
+      ],
+      "languages": [],
+      "code": "",
+      "assets": [],
+      "links": [
+        "#/en/overview/save",
+        "#/en/terrain/layers"
+      ],
+      "kind": "guide"
+    },
+    {
+      "id": "terrain",
+      "title": "Sculpt and inspect terrain",
+      "description": "Compare elevation and slope before editing a hillside.",
+      "section": "User guide",
+      "parent": "studio",
+      "order": 2,
+      "revision": "1",
+      "locale": "en",
+      "html": "<h2 id=\"layers\">Read the layers<a class=\"heading-anchor\" href=\"#/en/terrain/layers\" aria-label=\"Link to Read the layers\">#</a></h2><p>Open the valley graph and disable <strong>3D Perspective</strong>. Switch <strong>Layer View</strong> from <strong>Height</strong> to <strong>Slope</strong>. Drag the divider below to compare the same pixels. Bright terrain is high in the height view. In the slope view, green means flatter ground and amber marks steeper ground. A bright plateau can still be flat.</p>\n<figure data-cydoc-module=\"image\" data-cydoc-id=\"relief\" data-config=\"{&quot;id&quot;:&quot;relief&quot;,&quot;src&quot;:&quot;assets/height.png&quot;,&quot;compare&quot;:&quot;assets/slope.png&quot;,&quot;labels&quot;:[&quot;Elevation&quot;,&quot;Slope&quot;],&quot;alt&quot;:&quot;Elevation in grayscale compared with the green and amber slope map of the same valley&quot;,&quot;controls&quot;:&quot;minimal&quot;}\"><img src=\"assets/height.png\" alt=\"Elevation in grayscale compared with the green and amber slope map of the same valley\" loading=\"lazy\" decoding=\"async\"></figure><p>Use <strong>Flow</strong> to trace drainage and <strong>Curvature</strong> to separate ridges from hollows. Choose an output after <code>terrain.masks_gpu</code> to retain the computed masks.</p>\n<h2 id=\"brush\">Raise a ridge<a class=\"heading-anchor\" href=\"#/en/terrain/brush\" aria-label=\"Link to Raise a ridge\">#</a></h2><ol>\n<li>In the 2D preview, enable <strong>Artist Sculpt Brush</strong>. Set <strong>Radius</strong> to 0.05 and <strong>Height +m</strong> to 10.</li>\n<li>Click once on the hillside. Studio creates or extends an <code>override.paint_mask</code> node at the output.</li>\n<li>Inspect <strong>Height</strong> or return to <strong>3D Perspective</strong>. A negative height lowers the ground. Undo with <strong>Ctrl+Z</strong>.</li>\n</ol>\n<p>An edit at the output leaves earlier calculations unchanged. If you need rivers to follow your new ridge, place the edit before the hydrology step and cook again.</p>\n<h2 id=\"winter\">Inspect winter water<a class=\"heading-anchor\" href=\"#/en/terrain/winter\" aria-label=\"Link to Inspect winter water\">#</a></h2><p>Save your graph and load <strong>Graph → Load Hydrology + Winter Biome Demo</strong>. Enable <strong>3D Perspective</strong>. In the console, run <code>winter</code> to add a winter layer. Inspect the blue water against the snow and compare with <code>autumn</code>.</p>\n<figure data-cydoc-module=\"image\" data-cydoc-id=\"snow\" data-config=\"{&quot;id&quot;:&quot;snow&quot;,&quot;src&quot;:&quot;assets/winter.png&quot;,&quot;alt&quot;:&quot;Blue channels and lakes on a snow-covered mountain surface&quot;,&quot;controls&quot;:&quot;minimal&quot;}\"><img src=\"assets/winter.png\" alt=\"Blue channels and lakes on a snow-covered mountain surface\" loading=\"lazy\" decoding=\"async\"></figure>",
+      "text": "Read the layers # Open the valley graph and disable 3D Perspective . Switch Layer View from Height to Slope . Drag the divider below to compare the same pixels. Bright terrain is high in the height view. In the slope view, green means flatter ground and amber marks steeper ground. A bright plateau can still be flat. Use Flow to trace drainage and Curvature to separate ridges from hollows. Choose an output after terrain.masks_gpu to retain the computed masks. Raise a ridge # In the 2D preview, enable Artist Sculpt Brush . Set Radius to 0.05 and Height +m to 10. Click once on the hillside. Studio creates or extends an override.paint_mask node at the output. Inspect Height or return to 3D Perspective . A negative height lowers the ground. Undo with Ctrl+Z . An edit at the output leaves earlier calculations unchanged. If you need rivers to follow your new ridge, place the edit before the hydrology step and cook again. Inspect winter water # Save your graph and load Graph → Load Hydrology + Winter Biome Demo . Enable 3D Perspective . In the console, run winter to add a winter layer. Inspect the blue water against the snow and compare with autumn .",
+      "headings": [
+        {
+          "id": "layers",
+          "text": "Read the layers",
+          "level": 2
+        },
+        {
+          "id": "brush",
+          "text": "Raise a ridge",
+          "level": 2
+        },
+        {
+          "id": "winter",
+          "text": "Inspect winter water",
+          "level": 2
+        }
+      ],
+      "anchors": [],
+      "searchSections": [
+        {
+          "anchor": "layers",
+          "start": 18,
+          "end": 462
+        },
+        {
+          "anchor": "brush",
+          "start": 479,
+          "end": 927
+        },
+        {
+          "anchor": "winter",
+          "start": 951,
+          "end": 1160
+        }
+      ],
+      "languages": [],
+      "code": "",
+      "assets": [
+        "assets/height.png",
+        "assets/slope.png",
+        "assets/winter.png"
+      ],
+      "links": [],
+      "kind": "guide"
+    },
+    {
+      "id": "troubleshooting",
+      "title": "Troubleshooting",
+      "description": "Identify GPU, shader, graph and export problems.",
+      "section": "User guide",
+      "order": 7,
+      "revision": "1",
+      "locale": "en",
+      "html": "<h2 id=\"gpu\">The preview is blank<a class=\"heading-anchor\" href=\"#/en/troubleshooting/gpu\" aria-label=\"Link to The preview is blank\">#</a></h2><p>Run <code>seedxel-cli gpu-info</code>. If <code>available</code> is false, read <code>init_error</code> and check the Vulkan driver. A headless render still needs a Vulkan device. If the device is available, try <code>seedxel-cli demo --out test.png</code> in a writable directory to isolate the problem.</p>\n<h2 id=\"shaders\">A shader is missing<a class=\"heading-anchor\" href=\"#/en/troubleshooting/shaders\" aria-label=\"Link to A shader is missing\">#</a></h2><p>Set <code>SEEDXEL_SHADER_DIR</code> to the directory containing the compiled <code>.spv</code> files, including <code>terrain_height.comp.spv</code>. For runtime Slang code, set <code>SEEDXEL_SLANGC</code> to the compiler executable. Restart the application so it receives the new environment.</p>\n<h2 id=\"output\">A graph fails or the export looks wrong<a class=\"heading-anchor\" href=\"#/en/troubleshooting/output\" aria-label=\"Link to A graph fails or the export looks wrong\">#</a></h2><ul>\n<li><strong>Unknown operator</strong> — Check <code>ops</code> in the Studio console. Confirm that the graph’s operator types are available in this build. A preset wrapper and a graph have <a href=\"#/en/cli/cook\">different layouts</a>.</li>\n<li><strong>Missing heightfield</strong> — Select a node that still provides a height layer, choose <strong>Set As Output</strong> and recook before exporting EXR.</li>\n<li><strong>Unexpected PNG</strong> — The Studio preview export writes a layer image. Save the graph, then run <a href=\"#/en/cli/camera\">render-3d</a> for a perspective view.</li>\n</ul>\n<h2 id=\"help\">Help opens without navigation<a class=\"heading-anchor\" href=\"#/en/troubleshooting/help\" aria-label=\"Link to Help opens without navigation\">#</a></h2><p>Restore the complete <code>Documentation</code> directory next to <code>bin</code>, including <code>DocData</code>. Open <code>Documentation.html</code> directly. Use <strong>Ctrl+K</strong> to find a page and the language selector to switch between English and French.</p>\n",
+      "text": "The preview is blank # Run seedxel-cli gpu-info . If available is false, read init_error and check the Vulkan driver. A headless render still needs a Vulkan device. If the device is available, try seedxel-cli demo --out test.png in a writable directory to isolate the problem. A shader is missing # Set SEEDXEL_SHADER_DIR to the directory containing the compiled .spv files, including terrain_height.comp.spv . For runtime Slang code, set SEEDXEL_SLANGC to the compiler executable. Restart the application so it receives the new environment. A graph fails or the export looks wrong # Unknown operator — Check ops in the Studio console. Confirm that the graph’s operator types are available in this build. A preset wrapper and a graph have different layouts . Missing heightfield — Select a node that still provides a height layer, choose Set As Output and recook before exporting EXR. Unexpected PNG — The Studio preview export writes a layer image. Save the graph, then run render-3d for a perspective view. Help opens without navigation # Restore the complete Documentation directory next to bin , including DocData . Open Documentation.html directly. Use Ctrl+K to find a page and the language selector to switch between English and French.",
+      "headings": [
+        {
+          "id": "gpu",
+          "text": "The preview is blank",
+          "level": 2
+        },
+        {
+          "id": "shaders",
+          "text": "A shader is missing",
+          "level": 2
+        },
+        {
+          "id": "output",
+          "text": "A graph fails or the export looks wrong",
+          "level": 2
+        },
+        {
+          "id": "help",
+          "text": "Help opens without navigation",
+          "level": 2
+        }
+      ],
+      "anchors": [],
+      "searchSections": [
+        {
+          "anchor": "gpu",
+          "start": 23,
+          "end": 276
+        },
+        {
+          "anchor": "shaders",
+          "start": 299,
+          "end": 541
+        },
+        {
+          "anchor": "output",
+          "start": 584,
+          "end": 1008
+        },
+        {
+          "anchor": "help",
+          "start": 1041,
+          "end": 1243
+        }
+      ],
+      "languages": [],
+      "code": "",
+      "assets": [],
+      "links": [
+        "#/en/cli/cook",
+        "#/en/cli/camera"
+      ],
+      "kind": "guide"
+    },
+    {
+      "id": "automation",
+      "title": "Automatiser une session",
+      "description": "Découvrez les paramètres des opérateurs et conservez un graphe en mémoire avec MCP.",
+      "section": "Guide d’utilisation",
+      "order": 5,
+      "sourceRevision": "1",
+      "locale": "fr",
+      "html": "<h2 id=\"discover\">Explorer les opérations<a class=\"heading-anchor\" href=\"#/fr/automation/discover\" aria-label=\"Lien vers Explorer les opérations\">#</a></h2><p>Lancez <code>seedxel-cli describe</code> pour obtenir les opérations et le schéma de leurs arguments. Pour examiner les types de nœuds, créez un fichier UTF-8 nommé <code>args.json</code> contenant uniquement <code>{}</code>. Exécutez ensuite</p>\n<div class=\"code-block\"><div class=\"code-toolbar\"><span>sh</span><button type=\"button\" data-copy-code>Copier</button></div><pre><code class=\"language-bash\"><span class=\"code-line\" id=\"L1\" data-line=\"1\">seedxel-cli invoke graph.list_operators args.json</span></code></pre></div><p>Repérez <code>terrain.generate_gpu</code> et consultez les noms et valeurs par défaut dans <code>params</code>. L’<strong>opération</strong> <code>graph.add_node</code> modifie un graphe. L’<strong>opérateur</strong> <code>terrain.generate_gpu</code> identifie un type de nœud dans ce graphe.</p>\n<h2 id=\"session\">Conserver les modifications entre deux appels<a class=\"heading-anchor\" href=\"#/fr/automation/session\" aria-label=\"Lien vers Conserver les modifications entre deux appels\">#</a></h2><p>Chaque processus <code>invoke</code> démarre avec son propre graphe de démonstration. Pour conserver les modifications, configurez un client MCP local de confiance. Indiquez le chemin absolu de <code>seedxel-cli</code>, l’unique argument <code>mcp</code> et le transport <strong>stdio</strong>. Réservez la sortie standard aux messages du protocole.</p>\n<ol>\n<li>Appelez <code>graph.get</code> avec <code>{}</code>. Repérez l’identifiant du générateur de terrain.</li>\n<li>Appelez <code>graph.set_param</code> pour modifier la graine. Pour le nœud 1, utilisez <code>{&quot;node_id&quot;:1,&quot;param&quot;:&quot;seed&quot;,&quot;value&quot;:1338}</code>. Adaptez l’identifiant au résultat précédent.</li>\n<li>Appelez <code>graph.cook</code> avec <code>{}</code> pour calculer la sortie. Vérifiez la valeur de <code>ok</code> puis rappelez <code>graph.get</code> pour récupérer le graphe modifié avant de fermer la session.</li>\n</ol>\n<p>Utilisez un dossier de travail dédié. La session peut écrire des exports et exécuter le code des graphes. Chargez uniquement des graphes de confiance et limitez l’accès du client aux fichiers nécessaires.</p>\n<p>Pour piloter un graphe dans un script, consultez les <a href=\"#/fr/python/preview\">sessions Python</a>.</p>\n",
+      "text": "Explorer les opérations # Lancez seedxel-cli describe pour obtenir les opérations et le schéma de leurs arguments. Pour examiner les types de nœuds, créez un fichier UTF-8 nommé args.json contenant uniquement {} . Exécutez ensuite sh Copier seedxel-cli invoke graph.list_operators args.json Repérez terrain.generate_gpu et consultez les noms et valeurs par défaut dans params . L’ opération graph.add_node modifie un graphe. L’ opérateur terrain.generate_gpu identifie un type de nœud dans ce graphe. Conserver les modifications entre deux appels # Chaque processus invoke démarre avec son propre graphe de démonstration. Pour conserver les modifications, configurez un client MCP local de confiance. Indiquez le chemin absolu de seedxel-cli , l’unique argument mcp et le transport stdio . Réservez la sortie standard aux messages du protocole. Appelez graph.get avec {} . Repérez l’identifiant du générateur de terrain. Appelez graph.set_param pour modifier la graine. Pour le nœud 1, utilisez {\"node_id\":1,\"param\":\"seed\",\"value\":1338} . Adaptez l’identifiant au résultat précédent. Appelez graph.cook avec {} pour calculer la sortie. Vérifiez la valeur de ok puis rappelez graph.get pour récupérer le graphe modifié avant de fermer la session. Utilisez un dossier de travail dédié. La session peut écrire des exports et exécuter le code des graphes. Chargez uniquement des graphes de confiance et limitez l’accès du client aux fichiers nécessaires. Pour piloter un graphe dans un script, consultez les sessions Python . seedxel-cli invoke graph.list_operators args.json",
+      "headings": [
+        {
+          "id": "discover",
+          "text": "Explorer les opérations",
+          "level": 2
+        },
+        {
+          "id": "session",
+          "text": "Conserver les modifications entre deux appels",
+          "level": 2
+        }
+      ],
+      "anchors": [
+        "L1"
+      ],
+      "searchSections": [
+        {
+          "anchor": "discover",
+          "start": 26,
+          "end": 500
+        },
+        {
+          "anchor": "session",
+          "start": 549,
+          "end": 1521
+        }
+      ],
+      "languages": [
+        "bash"
+      ],
+      "code": "seedxel-cli invoke graph.list_operators args.json",
+      "assets": [],
+      "links": [
+        "#/fr/python/preview"
+      ],
+      "kind": "guide",
+      "revision": "0489042756f8"
+    },
+    {
+      "id": "cli",
+      "title": "Calcul en ligne de commande",
+      "description": "Recalculez un graphe enregistré et choisissez un aperçu ou un rendu en perspective.",
+      "section": "Guide d’utilisation",
+      "order": 3,
+      "sourceRevision": "1",
+      "locale": "fr",
+      "html": "<h2 id=\"cook\">Réutiliser un graphe<a class=\"heading-anchor\" href=\"#/fr/cli/cook\" aria-label=\"Lien vers Réutiliser un graphe\">#</a></h2><p>Exécutez ces commandes dans le même dossier. La première enregistre un graphe. La seconde le relit et produit une carte de pente en conservant le fichier initial.</p>\n<div class=\"code-block\"><div class=\"code-toolbar\"><span>sh</span><button type=\"button\" data-copy-code>Copier</button></div><pre><code class=\"language-bash\"><span class=\"code-line\" id=\"L1\" data-line=\"1\">seedxel-cli demo <span class=\"token parameter variable\">--graph</span> valley.sxg <span class=\"token parameter variable\">--out</span> terrain.png</span><span class=\"code-line\" id=\"L2\" data-line=\"2\">seedxel-cli cook valley.sxg <span class=\"token parameter variable\">--preview</span> slope.png <span class=\"token parameter variable\">--viz</span> <span class=\"token number\">2</span></span></code></pre></div><table>\n<thead>\n<tr>\n<th><code>--viz</code></th>\n<th>Aperçu</th>\n<th>Éléments à observer</th>\n</tr>\n</thead>\n<tbody><tr>\n<td>0</td>\n<td>Ombrage</td>\n<td>Forme générale</td>\n</tr>\n<tr>\n<td>1</td>\n<td>Altitude</td>\n<td>Points bas et hauteurs</td>\n</tr>\n<tr>\n<td>2</td>\n<td>Pente</td>\n<td>Zones planes et falaises</td>\n</tr>\n<tr>\n<td>3</td>\n<td>Écoulement</td>\n<td>Trajets de l’eau</td>\n</tr>\n<tr>\n<td>4</td>\n<td>Courbure</td>\n<td>Crêtes et creux</td>\n</tr>\n</tbody></table>\n<p>Employez <code>--out</code> avec <code>demo</code> et <code>--preview</code> avec <code>cook</code>. Un préréglage <code>.sxa</code> contient un graphe et des paramètres exposés. La CLI attend un graphe <code>.sxg</code> autonome. En C++, chargez et enregistrez les préréglages avec <code>sx::graph::load_digital_asset</code> et <code>sx::graph::register_digital_asset</code> déclarées dans <code>sx/graph/digital_asset.hpp</code>.</p>\n<h2 id=\"camera\">Choisir une caméra<a class=\"heading-anchor\" href=\"#/fr/cli/camera\" aria-label=\"Lien vers Choisir une caméra\">#</a></h2><div class=\"code-block\"><div class=\"code-toolbar\"><span>sh</span><button type=\"button\" data-copy-code>Copier</button></div><pre><code class=\"language-bash\"><span class=\"code-line\" id=\"code-2-L1\" data-line=\"1\">seedxel-cli render-3d valley.sxg <span class=\"token parameter variable\">--out</span> normals.png <span class=\"token parameter variable\">--mode</span> <span class=\"token number\">1</span></span><span class=\"code-line\" id=\"code-2-L2\" data-line=\"2\">seedxel-cli render-3d sdf <span class=\"token parameter variable\">--out</span> arch.png <span class=\"token parameter variable\">--width</span> <span class=\"token number\">1280</span> <span class=\"token parameter variable\">--height</span> <span class=\"token number\">720</span> <span class=\"token parameter variable\">--yaw</span> <span class=\"token number\">0.8</span> <span class=\"token parameter variable\">--pitch</span> <span class=\"token number\">0.4</span></span></code></pre></div><p><code>--mode</code> sélectionne les surfaces éclairées (0), les normales (1) ou la profondeur (2). Les angles sont en radians. Conservez les mêmes angles et dimensions pour comparer deux graphes. Les scènes intégrées sont <code>world</code>, <code>city</code>, <code>unified</code>, <code>sdf</code> et <code>ruins</code>.</p>\n<p>Utilisez les <a href=\"#/fr/exports/formats\">exports de géométrie</a> pour travailler dans une autre application.</p>\n",
+      "text": "Réutiliser un graphe # Exécutez ces commandes dans le même dossier. La première enregistre un graphe. La seconde le relit et produit une carte de pente en conservant le fichier initial. sh Copier seedxel-cli demo --graph valley.sxg --out terrain.png seedxel-cli cook valley.sxg --preview slope.png --viz 2 --viz Aperçu Éléments à observer 0 Ombrage Forme générale 1 Altitude Points bas et hauteurs 2 Pente Zones planes et falaises 3 Écoulement Trajets de l’eau 4 Courbure Crêtes et creux Employez --out avec demo et --preview avec cook . Un préréglage .sxa contient un graphe et des paramètres exposés. La CLI attend un graphe .sxg autonome. En C++, chargez et enregistrez les préréglages avec sx::graph::load_digital_asset et sx::graph::register_digital_asset déclarées dans sx/graph/digital_asset.hpp . Choisir une caméra # sh Copier seedxel-cli render-3d valley.sxg --out normals.png --mode 1 seedxel-cli render-3d sdf --out arch.png --width 1280 --height 720 --yaw 0.8 --pitch 0.4 --mode sélectionne les surfaces éclairées (0), les normales (1) ou la profondeur (2). Les angles sont en radians. Conservez les mêmes angles et dimensions pour comparer deux graphes. Les scènes intégrées sont world , city , unified , sdf et ruins . Utilisez les exports de géométrie pour travailler dans une autre application. seedxel-cli demo --graph valley.sxg --out terrain.png seedxel-cli cook valley.sxg --preview slope.png --viz 2 seedxel-cli render-3d valley.sxg --out normals.png --mode 1 seedxel-cli render-3d sdf --out arch.png --width 1280 --height 720 --yaw 0.8 --pitch 0.4",
+      "headings": [
+        {
+          "id": "cook",
+          "text": "Réutiliser un graphe",
+          "level": 2
+        },
+        {
+          "id": "camera",
+          "text": "Choisir une caméra",
+          "level": 2
+        }
+      ],
+      "anchors": [
+        "L1",
+        "L2",
+        "code-2-L1",
+        "code-2-L2"
+      ],
+      "searchSections": [
+        {
+          "anchor": "cook",
+          "start": 23,
+          "end": 804
+        },
+        {
+          "anchor": "camera",
+          "start": 826,
+          "end": 1311
+        }
+      ],
+      "languages": [
+        "bash"
+      ],
+      "code": "seedxel-cli demo --graph valley.sxg --out terrain.png\nseedxel-cli cook valley.sxg --preview slope.png --viz 2\nseedxel-cli render-3d valley.sxg --out normals.png --mode 1\nseedxel-cli render-3d sdf --out arch.png --width 1280 --height 720 --yaw 0.8 --pitch 0.4",
+      "assets": [],
+      "links": [
+        "#/fr/exports/formats"
+      ],
+      "kind": "guide",
+      "revision": "95bb4a4a3b8f"
+    },
+    {
+      "id": "exports",
+      "title": "Exporter une scène",
+      "description": "Choisissez un format de terrain ou préparez un dossier pour Unreal Engine.",
+      "section": "Guide d’utilisation",
+      "parent": "cli",
+      "order": 4,
+      "sourceRevision": "1",
+      "locale": "fr",
+      "html": "<h2 id=\"formats\">Choisir les données à conserver<a class=\"heading-anchor\" href=\"#/fr/exports/formats\" aria-label=\"Lien vers Choisir les données à conserver\">#</a></h2><div class=\"code-block\"><div class=\"code-toolbar\"><span>sh</span><button type=\"button\" data-copy-code>Copier</button></div><pre><code class=\"language-bash\"><span class=\"code-line\" id=\"L1\" data-line=\"1\">seedxel-cli demo <span class=\"token parameter variable\">--out</span> terrain.png <span class=\"token parameter variable\">--exr</span> height.exr <span class=\"token parameter variable\">--glb</span> ground.glb</span><span class=\"code-line\" id=\"L2\" data-line=\"2\">seedxel-cli world-demo <span class=\"token parameter variable\">--out</span> world.png --roads-glb roads.glb</span><span class=\"code-line\" id=\"L3\" data-line=\"3\">seedxel-cli city-demo <span class=\"token parameter variable\">--out</span> city.png --city-glb city.glb --ruins-glb ruins.glb</span></code></pre></div><ul>\n<li><strong>PNG</strong> conserve une image de contrôle. Choisissez <a href=\"#/fr/cli/camera\">render-3d</a> pour une vue en perspective.</li>\n<li><strong>EXR</strong> conserve les altitudes en virgule flottante sur 32 bits. Choisissez ce format si l’outil cible a besoin des valeurs du relief.</li>\n<li><strong>GLB</strong> transporte la géométrie. La première commande triangule le terrain. Les options de voirie et de ville produisent des maillages distincts pour ces éléments.</li>\n</ul>\n<p>Pour un graphe existant, utilisez <code>seedxel-cli cook valley.sxg --exr valley.exr --glb valley.glb</code>. Dans Studio, les commandes d’export du menu <strong>Graph</strong> utilisent des noms fixes dans le dossier de travail. Déplacez l’export précédent avant de recommencer.</p>\n<h2 id=\"unreal\">Envoyer la ville de démonstration vers Unreal<a class=\"heading-anchor\" href=\"#/fr/exports/unreal\" aria-label=\"Lien vers Envoyer la ville de démonstration vers Unreal\">#</a></h2><div class=\"code-block\"><div class=\"code-toolbar\"><span>sh</span><button type=\"button\" data-copy-code>Copier</button></div><pre><code class=\"language-bash\"><span class=\"code-line\" id=\"code-2-L1\" data-line=\"1\">seedxel-cli export-ue5 --out-dir district --pcg-dir scatter</span></code></pre></div><p>Cette commande construit elle-même la ville de démonstration. Conservez <code>district/seedxel_world.sxworld.json</code> avec ses sous-dossiers. Omettez <code>--pcg-dir</code> si vous n’avez pas besoin de la description PCG séparée. Pour un graphe personnalisé, raccordez <code>game.segment_world</code> à <code>game.export_ue5_package</code> et réglez <code>output_dir</code>.</p>\n<ol>\n<li>Copiez le plugin indépendant <strong>SeedxelUE</strong> dans le dossier <code>Plugins</code> du projet Unreal 5.5. Régénérez les fichiers du projet et compilez l’éditeur.</li>\n<li>Placez un <code>ASeedxelWorldActor</code>. Indiquez le dossier du quartier dans <code>WorldPackageDir</code> et associez les maillages statiques aux noms des prototypes dans <code>PieceMeshMap</code>.</li>\n<li>Appelez <code>USeedxelPackageImporter::ImportPackageToActor</code>. Consultez le décompte des volumes de collision, des instances de végétation et des objets interactifs. Une nouvelle importation efface les composants générés sur cet acteur.</li>\n</ol>\n<p>L’importeur lit une partie des données du paquet. Les descriptions de bâtiments, les fichiers de paysage et les descriptions PCG peuvent nécessiter une configuration complémentaire dans votre projet.</p>\n",
+      "text": "Choisir les données à conserver # sh Copier seedxel-cli demo --out terrain.png --exr height.exr --glb ground.glb seedxel-cli world-demo --out world.png --roads-glb roads.glb seedxel-cli city-demo --out city.png --city-glb city.glb --ruins-glb ruins.glb PNG conserve une image de contrôle. Choisissez render-3d pour une vue en perspective. EXR conserve les altitudes en virgule flottante sur 32 bits. Choisissez ce format si l’outil cible a besoin des valeurs du relief. GLB transporte la géométrie. La première commande triangule le terrain. Les options de voirie et de ville produisent des maillages distincts pour ces éléments. Pour un graphe existant, utilisez seedxel-cli cook valley.sxg --exr valley.exr --glb valley.glb . Dans Studio, les commandes d’export du menu Graph utilisent des noms fixes dans le dossier de travail. Déplacez l’export précédent avant de recommencer. Envoyer la ville de démonstration vers Unreal # sh Copier seedxel-cli export-ue5 --out-dir district --pcg-dir scatter Cette commande construit elle-même la ville de démonstration. Conservez district/seedxel_world.sxworld.json avec ses sous-dossiers. Omettez --pcg-dir si vous n’avez pas besoin de la description PCG séparée. Pour un graphe personnalisé, raccordez game.segment_world à game.export_ue5_package et réglez output_dir . Copiez le plugin indépendant SeedxelUE dans le dossier Plugins du projet Unreal 5.5. Régénérez les fichiers du projet et compilez l’éditeur. Placez un ASeedxelWorldActor . Indiquez le dossier du quartier dans WorldPackageDir et associez les maillages statiques aux noms des prototypes dans PieceMeshMap . Appelez USeedxelPackageImporter::ImportPackageToActor . Consultez le décompte des volumes de collision, des instances de végétation et des objets interactifs. Une nouvelle importation efface les composants générés sur cet acteur. L’importeur lit une partie des données du paquet. Les descriptions de bâtiments, les fichiers de paysage et les descriptions PCG peuvent nécessiter une configuration complémentaire dans votre projet. seedxel-cli demo --out terrain.png --exr height.exr --glb ground.glb seedxel-cli world-demo --out world.png --roads-glb roads.glb seedxel-cli city-demo --out city.png --city-glb city.glb --ruins-glb ruins.glb seedxel-cli export-ue5 --out-dir district --pcg-dir scatter",
+      "headings": [
+        {
+          "id": "formats",
+          "text": "Choisir les données à conserver",
+          "level": 2
+        },
+        {
+          "id": "unreal",
+          "text": "Envoyer la ville de démonstration vers Unreal",
+          "level": 2
+        }
+      ],
+      "anchors": [
+        "L1",
+        "L2",
+        "L3",
+        "code-2-L1"
+      ],
+      "searchSections": [
+        {
+          "anchor": "formats",
+          "start": 34,
+          "end": 880
+        },
+        {
+          "anchor": "unreal",
+          "start": 929,
+          "end": 2047
+        }
+      ],
+      "languages": [
+        "bash"
+      ],
+      "code": "seedxel-cli demo --out terrain.png --exr height.exr --glb ground.glb\nseedxel-cli world-demo --out world.png --roads-glb roads.glb\nseedxel-cli city-demo --out city.png --city-glb city.glb --ruins-glb ruins.glb\nseedxel-cli export-ue5 --out-dir district --pcg-dir scatter",
+      "assets": [],
+      "links": [
+        "#/fr/cli/camera"
+      ],
+      "kind": "guide",
+      "revision": "236cc2d0b885"
+    },
+    {
+      "id": "overview",
+      "title": "Votre premier monde",
+      "description": "Effectuez le rendu d’un quartier, puis enregistrez un graphe de terrain modifiable.",
+      "section": "Guide d’utilisation",
+      "order": 0,
+      "sourceRevision": "1",
+      "locale": "fr",
+      "html": "<p>Seedxel construit un paysage à partir d’un graphe d’opérations. Chaque nœud reçoit les données des étapes précédentes et produit un résultat, par exemple un champ de hauteur, des points ou un maillage. Dans l’interface, <strong>Cook</strong> désigne le calcul de ce graphe.</p>\n<h2 id=\"start\">Afficher un quartier<a class=\"heading-anchor\" href=\"#/fr/overview/start\" aria-label=\"Lien vers Afficher un quartier\">#</a></h2><p>Utilisez une compilation adaptée à votre système et un pilote Vulkan 1.3. Exécutez les exemples dans un dossier accessible en écriture, avec le dossier <code>bin</code> de la compilation dans le PATH. Vous pouvez aussi remplacer <code>seedxel-cli</code> par le chemin complet de l’exécutable.</p>\n<div class=\"code-block\"><div class=\"code-toolbar\"><span>sh</span><button type=\"button\" data-copy-code>Copier</button></div><pre><code class=\"language-bash\"><span class=\"code-line\" id=\"L1\" data-line=\"1\">seedxel-cli gpu-info</span><span class=\"code-line\" id=\"L2\" data-line=\"2\">seedxel-cli render-3d unified <span class=\"token parameter variable\">--out</span> town.png <span class=\"token parameter variable\">--width</span> <span class=\"token number\">1024</span> <span class=\"token parameter variable\">--height</span> <span class=\"token number\">768</span></span></code></pre></div><p>Vérifiez que le premier résultat indique <code>true</code> pour <code>available</code>. Ouvrez <code>town.png</code> et suivez le réseau routier des habitations jusqu’aux collines. Les arbres, l’eau et les bâtiments occupent le même terrain.</p>\n<figure data-cydoc-module=\"image\" data-cydoc-id=\"district\" data-config=\"{&quot;id&quot;:&quot;district&quot;,&quot;src&quot;:&quot;assets/unified.png&quot;,&quot;alt&quot;:&quot;Vue en perspective du réseau routier, des maisons et des arbres autour d’un lac dans le monde unifié&quot;,&quot;controls&quot;:&quot;minimal&quot;}\"><img src=\"assets/unified.png\" alt=\"Vue en perspective du réseau routier, des maisons et des arbres autour d’un lac dans le monde unifié\" loading=\"lazy\" decoding=\"async\"></figure><h2 id=\"save\">Garder une version modifiable<a class=\"heading-anchor\" href=\"#/fr/overview/save\" aria-label=\"Lien vers Garder une version modifiable\">#</a></h2><div class=\"code-block\"><div class=\"code-toolbar\"><span>sh</span><button type=\"button\" data-copy-code>Copier</button></div><pre><code class=\"language-bash\"><span class=\"code-line\" id=\"code-2-L1\" data-line=\"1\">seedxel-cli demo <span class=\"token parameter variable\">--graph</span> valley.sxg <span class=\"token parameter variable\">--out</span> terrain.png</span></code></pre></div><p>Cette commande crée <strong>un autre graphe, plus simple</strong>, pour expérimenter sur le terrain. Le PNG montre un aperçu en deux dimensions. Le fichier <code>.sxg</code> conserve les nœuds, les liaisons et les paramètres. Ouvrez-le dans <a href=\"#/fr/studio/graph\">Studio</a> ou <a href=\"#/fr/cli/cook\">affichez ses couches</a> sans ouvrir de fenêtre.</p>\n<h2 id=\"next\">Choisir un parcours<a class=\"heading-anchor\" href=\"#/fr/overview/next\" aria-label=\"Lien vers Choisir un parcours\">#</a></h2><ul>\n<li><a href=\"#/fr/terrain/brush\">Sculpter une vallée et étudier ses pentes</a>.</li>\n<li><a href=\"#/fr/exports/formats\">Exporter les altitudes, les routes ou un paquet pour un jeu</a>.</li>\n<li><a href=\"#/fr/automation/session\">Piloter une session par MCP</a> ou <a href=\"#/fr/python/preview\">en Python</a>.</li>\n<li><a href=\"#/fr/troubleshooting/gpu\">Résoudre un problème d’aperçu ou de calcul</a>.</li>\n</ul>\n",
+      "text": "Seedxel construit un paysage à partir d’un graphe d’opérations. Chaque nœud reçoit les données des étapes précédentes et produit un résultat, par exemple un champ de hauteur, des points ou un maillage. Dans l’interface, Cook désigne le calcul de ce graphe. Afficher un quartier # Utilisez une compilation adaptée à votre système et un pilote Vulkan 1.3. Exécutez les exemples dans un dossier accessible en écriture, avec le dossier bin de la compilation dans le PATH. Vous pouvez aussi remplacer seedxel-cli par le chemin complet de l’exécutable. sh Copier seedxel-cli gpu-info seedxel-cli render-3d unified --out town.png --width 1024 --height 768 Vérifiez que le premier résultat indique true pour available . Ouvrez town.png et suivez le réseau routier des habitations jusqu’aux collines. Les arbres, l’eau et les bâtiments occupent le même terrain. Garder une version modifiable # sh Copier seedxel-cli demo --graph valley.sxg --out terrain.png Cette commande crée un autre graphe, plus simple , pour expérimenter sur le terrain. Le PNG montre un aperçu en deux dimensions. Le fichier .sxg conserve les nœuds, les liaisons et les paramètres. Ouvrez-le dans Studio ou affichez ses couches sans ouvrir de fenêtre. Choisir un parcours # Sculpter une vallée et étudier ses pentes . Exporter les altitudes, les routes ou un paquet pour un jeu . Piloter une session par MCP ou en Python . Résoudre un problème d’aperçu ou de calcul . seedxel-cli gpu-info seedxel-cli render-3d unified --out town.png --width 1024 --height 768 seedxel-cli demo --graph valley.sxg --out terrain.png",
+      "headings": [
+        {
+          "id": "start",
+          "text": "Afficher un quartier",
+          "level": 2
+        },
+        {
+          "id": "save",
+          "text": "Garder une version modifiable",
+          "level": 2
+        },
+        {
+          "id": "next",
+          "text": "Choisir un parcours",
+          "level": 2
+        }
+      ],
+      "anchors": [
+        "L1",
+        "L2",
+        "code-2-L1"
+      ],
+      "searchSections": [
+        {
+          "anchor": "start",
+          "start": 280,
+          "end": 852
+        },
+        {
+          "anchor": "save",
+          "start": 885,
+          "end": 1215
+        },
+        {
+          "anchor": "next",
+          "start": 1238,
+          "end": 1431
+        }
+      ],
+      "languages": [
+        "bash"
+      ],
+      "code": "seedxel-cli gpu-info\nseedxel-cli render-3d unified --out town.png --width 1024 --height 768\nseedxel-cli demo --graph valley.sxg --out terrain.png",
+      "assets": [
+        "assets/unified.png"
+      ],
+      "links": [
+        "#/fr/studio/graph",
+        "#/fr/cli/cook",
+        "#/fr/terrain/brush",
+        "#/fr/exports/formats",
+        "#/fr/automation/session",
+        "#/fr/python/preview",
+        "#/fr/troubleshooting/gpu"
+      ],
+      "kind": "guide",
+      "revision": "5a26cb849b0b"
+    },
+    {
+      "id": "python",
+      "title": "Python et entraînement",
+      "description": "Écrivez un aperçu du terrain et entraînez un petit modèle d’érosion.",
+      "section": "Guide d’utilisation",
+      "parent": "automation",
+      "order": 6,
+      "sourceRevision": "1",
+      "locale": "fr",
+      "html": "<h2 id=\"preview\">Créer un aperçu<a class=\"heading-anchor\" href=\"#/fr/python/preview\" aria-label=\"Lien vers Créer un aperçu\">#</a></h2><p>Utilisez la version de Python qui a servi à compiler l’extension. Ajoutez le dossier <code>python</code> de la compilation au <code>PYTHONPATH</code>. Le fichier du module porte le nom <code>seedxel</code> suivi d’un suffixe propre à la plateforme.</p>\n<div class=\"code-block\"><div class=\"code-toolbar\"><span>python</span><button type=\"button\" data-copy-code>Copier</button></div><pre><code class=\"language-python\"><span class=\"code-line\" id=\"L1\" data-line=\"1\"><span class=\"token keyword\">import</span> json</span><span class=\"code-line\" id=\"L2\" data-line=\"2\"><span class=\"token keyword\">import</span> seedxel</span><span class=\"code-line\" id=\"L3\" data-line=\"3\"> </span><span class=\"code-line\" id=\"L4\" data-line=\"4\">session <span class=\"token operator\">=</span> seedxel<span class=\"token punctuation\">.</span>Session<span class=\"token punctuation\">(</span><span class=\"token punctuation\">)</span></span><span class=\"code-line\" id=\"L5\" data-line=\"5\"><span class=\"token keyword\">if</span> <span class=\"token keyword\">not</span> session<span class=\"token punctuation\">.</span>init_gpu<span class=\"token punctuation\">(</span><span class=\"token punctuation\">)</span><span class=\"token punctuation\">:</span></span><span class=\"code-line\" id=\"L6\" data-line=\"6\">    <span class=\"token keyword\">raise</span> RuntimeError<span class=\"token punctuation\">(</span>session<span class=\"token punctuation\">.</span>gpu_info_json<span class=\"token punctuation\">(</span><span class=\"token punctuation\">)</span><span class=\"token punctuation\">)</span></span><span class=\"code-line\" id=\"L7\" data-line=\"7\">session<span class=\"token punctuation\">.</span>create_demo_graph<span class=\"token punctuation\">(</span><span class=\"token punctuation\">)</span></span><span class=\"code-line\" id=\"L8\" data-line=\"8\">report <span class=\"token operator\">=</span> json<span class=\"token punctuation\">.</span>loads<span class=\"token punctuation\">(</span>session<span class=\"token punctuation\">.</span>cook_json<span class=\"token punctuation\">(</span><span class=\"token punctuation\">)</span><span class=\"token punctuation\">)</span></span><span class=\"code-line\" id=\"L9\" data-line=\"9\"><span class=\"token keyword\">if</span> <span class=\"token keyword\">not</span> report<span class=\"token punctuation\">[</span><span class=\"token string\">\"ok\"</span><span class=\"token punctuation\">]</span><span class=\"token punctuation\">:</span></span><span class=\"code-line\" id=\"L10\" data-line=\"10\">    <span class=\"token keyword\">raise</span> RuntimeError<span class=\"token punctuation\">(</span>report<span class=\"token punctuation\">)</span></span><span class=\"code-line\" id=\"L11\" data-line=\"11\"><span class=\"token keyword\">print</span><span class=\"token punctuation\">(</span>session<span class=\"token punctuation\">.</span>render_preview<span class=\"token punctuation\">(</span><span class=\"token string\">\"height.png\"</span><span class=\"token punctuation\">,</span> viz_mode<span class=\"token operator\">=</span><span class=\"token number\">1</span><span class=\"token punctuation\">)</span><span class=\"token punctuation\">)</span></span></code></pre></div><p>Ouvrez <code>height.png</code> pour voir la carte d’altitude. <code>session.graph_json()</code> renvoie le graphe modifiable sous forme de texte et <code>session.load_graph_json(text)</code> le restaure. Avec NumPy, <code>session.heightfield_array(&quot;height&quot;)</code> expose un tableau de flottants en lecture seule, indexé par ligne et colonne. Faites une copie avant de le modifier.</p>\n<h2 id=\"train\">Entraîner un modèle d’érosion<a class=\"heading-anchor\" href=\"#/fr/python/train\" aria-label=\"Lien vers Entraîner un modèle d’érosion\">#</a></h2><p>Lancez cet exemple à la racine du projet, avec la CLI dans le PATH. Le script d’entraînement lit directement les échantillons générés et fonctionne sans l’extension Python.</p>\n<div class=\"code-block\"><div class=\"code-toolbar\"><span>sh</span><button type=\"button\" data-copy-code>Copier</button></div><pre><code class=\"language-bash\"><span class=\"code-line\" id=\"code-2-L1\" data-line=\"1\">seedxel-cli dataset --out-dir samples <span class=\"token parameter variable\">--count</span> <span class=\"token number\">4</span> <span class=\"token parameter variable\">--res</span> <span class=\"token number\">128</span></span><span class=\"code-line\" id=\"code-2-L2\" data-line=\"2\">python python/seedxel_ai/train_surrogate.py <span class=\"token parameter variable\">--dataset</span> samples <span class=\"token parameter variable\">--out</span> model.sxnn.json <span class=\"token parameter variable\">--epochs</span> <span class=\"token number\">3</span></span><span class=\"code-line\" id=\"code-2-L3\" data-line=\"3\">seedxel-cli infer model.sxnn.json <span class=\"token parameter variable\">--out</span> prediction.png <span class=\"token parameter variable\">--seed</span> <span class=\"token number\">9999</span></span></code></pre></div><p>Vérifiez la présence de <code>samples/training_patches.bin</code> avant l’entraînement. Consultez <code>training_metrics.jsonl</code> à côté du modèle pour comparer les erreurs d’entraînement et de validation à chaque époque. Ce petit jeu de données sert à découvrir le parcours. Comparez les prédictions à l’érosion sur des terrains inédits avant de les exploiter.</p>\n",
+      "text": "Créer un aperçu # Utilisez la version de Python qui a servi à compiler l’extension. Ajoutez le dossier python de la compilation au PYTHONPATH . Le fichier du module porte le nom seedxel suivi d’un suffixe propre à la plateforme. python Copier import json import seedxel session = seedxel . Session ( ) if not session . init_gpu ( ) : raise RuntimeError ( session . gpu_info_json ( ) ) session . create_demo_graph ( ) report = json . loads ( session . cook_json ( ) ) if not report [ \"ok\" ] : raise RuntimeError ( report ) print ( session . render_preview ( \"height.png\" , viz_mode = 1 ) ) Ouvrez height.png pour voir la carte d’altitude. session.graph_json() renvoie le graphe modifiable sous forme de texte et session.load_graph_json(text) le restaure. Avec NumPy, session.heightfield_array(\"height\") expose un tableau de flottants en lecture seule, indexé par ligne et colonne. Faites une copie avant de le modifier. Entraîner un modèle d’érosion # Lancez cet exemple à la racine du projet, avec la CLI dans le PATH. Le script d’entraînement lit directement les échantillons générés et fonctionne sans l’extension Python. sh Copier seedxel-cli dataset --out-dir samples --count 4 --res 128 python python/seedxel_ai/train_surrogate.py --dataset samples --out model.sxnn.json --epochs 3 seedxel-cli infer model.sxnn.json --out prediction.png --seed 9999 Vérifiez la présence de samples/training_patches.bin avant l’entraînement. Consultez training_metrics.jsonl à côté du modèle pour comparer les erreurs d’entraînement et de validation à chaque époque. Ce petit jeu de données sert à découvrir le parcours. Comparez les prédictions à l’érosion sur des terrains inédits avant de les exploiter. import json import seedxel session = seedxel.Session() if not session.init_gpu(): raise RuntimeError(session.gpu_info_json()) session.create_demo_graph() report = json.loads(session.cook_json()) if not report[\"ok\"]: raise RuntimeError(report) print(session.render_preview(\"height.png\", viz_mode=1)) seedxel-cli dataset --out-dir samples --count 4 --res 128 python python/seedxel_ai/train_surrogate.py --dataset samples --out model.sxnn.json --epochs 3 seedxel-cli infer model.sxnn.json --out prediction.png --seed 9999",
+      "headings": [
+        {
+          "id": "preview",
+          "text": "Créer un aperçu",
+          "level": 2
+        },
+        {
+          "id": "train",
+          "text": "Entraîner un modèle d’érosion",
+          "level": 2
+        }
+      ],
+      "anchors": [
+        "L1",
+        "L2",
+        "L3",
+        "L4",
+        "L5",
+        "L6",
+        "L7",
+        "L8",
+        "L9",
+        "L10",
+        "L11",
+        "code-2-L1",
+        "code-2-L2",
+        "code-2-L3"
+      ],
+      "searchSections": [
+        {
+          "anchor": "preview",
+          "start": 18,
+          "end": 918
+        },
+        {
+          "anchor": "train",
+          "start": 951,
+          "end": 1693
+        }
+      ],
+      "languages": [
+        "python",
+        "bash"
+      ],
+      "code": "import json\nimport seedxel\n\nsession = seedxel.Session()\nif not session.init_gpu():\n    raise RuntimeError(session.gpu_info_json())\nsession.create_demo_graph()\nreport = json.loads(session.cook_json())\nif not report[\"ok\"]:\n    raise RuntimeError(report)\nprint(session.render_preview(\"height.png\", viz_mode=1))\nseedxel-cli dataset --out-dir samples --count 4 --res 128\npython python/seedxel_ai/train_surrogate.py --dataset samples --out model.sxnn.json --epochs 3\nseedxel-cli infer model.sxnn.json --out prediction.png --seed 9999",
+      "assets": [],
+      "links": [],
+      "kind": "guide",
+      "revision": "c00d222e848e"
+    },
+    {
+      "id": "studio",
+      "title": "Travailler dans Studio",
+      "description": "Modifiez un graphe, choisissez sa sortie et déplacez la caméra.",
+      "section": "Guide d’utilisation",
+      "order": 1,
+      "sourceRevision": "1",
+      "locale": "fr",
+      "html": "<h2 id=\"graph\">Ouvrir un graphe<a class=\"heading-anchor\" href=\"#/fr/studio/graph\" aria-label=\"Lien vers Ouvrir un graphe\">#</a></h2><p>Lancez <code>seedxel-studio</code>. Choisissez <strong>File → Open Graph (.sxg)…</strong> et sélectionnez <a href=\"#/fr/overview/save\">valley.sxg</a>. Pour explorer une scène plus vaste, enregistrez d’abord votre travail et choisissez <strong>Graph → Load Unified World Showcase</strong>. Le chargement d’une démo remplace le graphe actif.</p>\n<ol class=\"content-steps\" role=\"list\"><li><strong class=\"step-title\">Retrouver le terrain</strong><p>Dans <strong>Procedural Graph</strong>, cliquez sur <strong>Auto Layout</strong> si les nœuds se chevauchent. Sélectionnez <strong>AlpineTerrain</strong> dans l’exemple de la vallée.</p>\n<div class=\"step-result\"><strong>Résultat attendu</strong><p>Le panneau <strong>Inspector</strong> affiche les paramètres du terrain.</p>\n</div></li><li><strong class=\"step-title\">Essayer une autre graine</strong><p>Passez la graine de 1337 à 1338. Cliquez sur <strong>Recook</strong> pour recalculer le graphe.</p>\n<div class=\"step-result\"><strong>Résultat attendu</strong><p>Le relief se déplace. Gardez la même graine pour comparer les autres réglages.</p>\n</div></li><li><strong class=\"step-title\">Examiner une étape</strong><p>Sélectionnez un nœud et choisissez <strong>Set As Output</strong> dans l’inspecteur. Répétez l’opération sur le dernier nœud pour réintégrer les étapes suivantes.</p>\n<div class=\"step-result\"><strong>Résultat attendu</strong><p>L’aperçu correspond désormais à la sortie choisie.</p>\n</div></li></ol><p><strong>Ctrl+Z</strong> et <strong>Ctrl+Y</strong> parcourent l’historique du graphe. Choisissez <strong>File → Save Graph (.sxg)…</strong> et un nouveau nom pour garder les deux variantes. <strong>F1</strong> ouvre cette page en anglais. Le menu <strong>Help</strong> propose aussi la version française.</p>\n<h2 id=\"camera\">Examiner la scène<a class=\"heading-anchor\" href=\"#/fr/studio/camera\" aria-label=\"Lien vers Examiner la scène\">#</a></h2><p>Activez <strong>3D Perspective</strong> dans <strong>Viewport Preview</strong>. Faites glisser la souris en maintenant le bouton droit pour tourner autour de la scène et utilisez la molette pour zoomer. <strong>Reset Cam</strong> recadre la sortie. Comparez <strong>3D Lit</strong>, <strong>3D Normals</strong> et <strong>3D Depth</strong> pour distinguer l’éclairage, l’orientation des surfaces et la distance. Désactivez <strong>3D Perspective</strong> pour <a href=\"#/fr/terrain/layers\">examiner les couches du terrain</a>.</p>\n<h2 id=\"console\">Utiliser la console<a class=\"heading-anchor\" href=\"#/fr/studio/console\" aria-label=\"Lien vers Utiliser la console\">#</a></h2><p>Tapez <code>help</code> dans <strong>AI Copilot &amp; MCP Console</strong> et appuyez sur Entrée. Ce panneau reconnaît un ensemble limité de commandes et de noms d’opérateurs. <code>monde complet</code> charge une scène, <code>hiver</code> ajoute un nœud saisonnier et <code>ops</code> liste les opérateurs disponibles. Enregistrez avant de changer de scène.</p>\n<p>Le panneau <strong>Wrangle Code Editor</strong> permet d’ajouter des nœuds Slang ou Python. <strong>Apply &amp; Cook</strong> exécute le code modifié. Examinez les graphes et les scripts avant de les ouvrir, car Python utilise les permissions de votre compte.</p>\n",
+      "text": "Ouvrir un graphe # Lancez seedxel-studio . Choisissez File → Open Graph (.sxg)… et sélectionnez valley.sxg . Pour explorer une scène plus vaste, enregistrez d’abord votre travail et choisissez Graph → Load Unified World Showcase . Le chargement d’une démo remplace le graphe actif. Retrouver le terrain Dans Procedural Graph , cliquez sur Auto Layout si les nœuds se chevauchent. Sélectionnez AlpineTerrain dans l’exemple de la vallée. Résultat attendu Le panneau Inspector affiche les paramètres du terrain. Essayer une autre graine Passez la graine de 1337 à 1338. Cliquez sur Recook pour recalculer le graphe. Résultat attendu Le relief se déplace. Gardez la même graine pour comparer les autres réglages. Examiner une étape Sélectionnez un nœud et choisissez Set As Output dans l’inspecteur. Répétez l’opération sur le dernier nœud pour réintégrer les étapes suivantes. Résultat attendu L’aperçu correspond désormais à la sortie choisie. Ctrl+Z et Ctrl+Y parcourent l’historique du graphe. Choisissez File → Save Graph (.sxg)… et un nouveau nom pour garder les deux variantes. F1 ouvre cette page en anglais. Le menu Help propose aussi la version française. Examiner la scène # Activez 3D Perspective dans Viewport Preview . Faites glisser la souris en maintenant le bouton droit pour tourner autour de la scène et utilisez la molette pour zoomer. Reset Cam recadre la sortie. Comparez 3D Lit , 3D Normals et 3D Depth pour distinguer l’éclairage, l’orientation des surfaces et la distance. Désactivez 3D Perspective pour examiner les couches du terrain . Utiliser la console # Tapez help dans AI Copilot & MCP Console et appuyez sur Entrée. Ce panneau reconnaît un ensemble limité de commandes et de noms d’opérateurs. monde complet charge une scène, hiver ajoute un nœud saisonnier et ops liste les opérateurs disponibles. Enregistrez avant de changer de scène. Le panneau Wrangle Code Editor permet d’ajouter des nœuds Slang ou Python. Apply & Cook exécute le code modifié. Examinez les graphes et les scripts avant de les ouvrir, car Python utilise les permissions de votre compte.",
+      "headings": [
+        {
+          "id": "graph",
+          "text": "Ouvrir un graphe",
+          "level": 2
+        },
+        {
+          "id": "camera",
+          "text": "Examiner la scène",
+          "level": 2
+        },
+        {
+          "id": "console",
+          "text": "Utiliser la console",
+          "level": 2
+        }
+      ],
+      "anchors": [],
+      "searchSections": [
+        {
+          "anchor": "graph",
+          "start": 19,
+          "end": 1161
+        },
+        {
+          "anchor": "camera",
+          "start": 1182,
+          "end": 1558
+        },
+        {
+          "anchor": "console",
+          "start": 1581,
+          "end": 2088
+        }
+      ],
+      "languages": [],
+      "code": "",
+      "assets": [],
+      "links": [
+        "#/fr/overview/save",
+        "#/fr/terrain/layers"
+      ],
+      "kind": "guide",
+      "revision": "9f7ad288751d"
+    },
+    {
+      "id": "terrain",
+      "title": "Sculpter et lire le terrain",
+      "description": "Comparez altitude et pente avant de modifier un versant.",
+      "section": "Guide d’utilisation",
+      "parent": "studio",
+      "order": 2,
+      "sourceRevision": "1",
+      "locale": "fr",
+      "html": "<h2 id=\"layers\">Lire les couches<a class=\"heading-anchor\" href=\"#/fr/terrain/layers\" aria-label=\"Lien vers Lire les couches\">#</a></h2><p>Ouvrez le graphe de la vallée et désactivez <strong>3D Perspective</strong>. Dans <strong>Layer View</strong>, passez de <strong>Height</strong> à <strong>Slope</strong>. Déplacez le séparateur ci-dessous pour comparer les mêmes pixels. Sur la carte d’altitude, les tons clairs signalent les hauteurs. Sur la carte de pente, le vert indique les zones planes et l’ambre les pentes plus fortes. Un plateau clair peut donc être plat.</p>\n<figure data-cydoc-module=\"image\" data-cydoc-id=\"relief\" data-config=\"{&quot;id&quot;:&quot;relief&quot;,&quot;src&quot;:&quot;assets/height.png&quot;,&quot;compare&quot;:&quot;assets/slope.png&quot;,&quot;labels&quot;:[&quot;Altitude&quot;,&quot;Pente&quot;],&quot;alt&quot;:&quot;Comparaison de l’altitude en niveaux de gris et des pentes en vert et ambre dans la même vallée&quot;,&quot;controls&quot;:&quot;minimal&quot;}\"><img src=\"assets/height.png\" alt=\"Comparaison de l’altitude en niveaux de gris et des pentes en vert et ambre dans la même vallée\" loading=\"lazy\" decoding=\"async\"></figure><p>Utilisez <strong>Flow</strong> pour suivre les écoulements et <strong>Curvature</strong> pour distinguer les crêtes des creux. Choisissez une sortie après <code>terrain.masks_gpu</code> pour conserver les masques calculés.</p>\n<h2 id=\"brush\">Relever une crête<a class=\"heading-anchor\" href=\"#/fr/terrain/brush\" aria-label=\"Lien vers Relever une crête\">#</a></h2><ol>\n<li>Dans l’aperçu 2D, activez <strong>Artist Sculpt Brush</strong>. Réglez <strong>Radius</strong> sur 0,05 et <strong>Height +m</strong> sur 10.</li>\n<li>Cliquez une fois sur le versant. Studio crée ou complète un nœud <code>override.paint_mask</code> en sortie.</li>\n<li>Examinez <strong>Height</strong> ou revenez en <strong>3D Perspective</strong>. Une hauteur négative creuse le terrain. Annulez avec <strong>Ctrl+Z</strong>.</li>\n</ol>\n<p>Une retouche en sortie conserve les calculs des étapes précédentes. Pour que les cours d’eau suivent la nouvelle crête, placez la retouche avant l’étape d’hydrologie et relancez le calcul.</p>\n<h2 id=\"winter\">Observer l’eau en hiver<a class=\"heading-anchor\" href=\"#/fr/terrain/winter\" aria-label=\"Lien vers Observer l’eau en hiver\">#</a></h2><p>Enregistrez le graphe puis chargez <strong>Graph → Load Hydrology + Winter Biome Demo</strong>. Activez <strong>3D Perspective</strong>. Dans la console, lancez <code>hiver</code> pour ajouter une couche hivernale. Observez le contraste de l’eau bleue sur la neige puis comparez avec <code>automne</code>.</p>\n<figure data-cydoc-module=\"image\" data-cydoc-id=\"snow\" data-config=\"{&quot;id&quot;:&quot;snow&quot;,&quot;src&quot;:&quot;assets/winter.png&quot;,&quot;alt&quot;:&quot;Cours d’eau et lacs bleus sur un relief montagneux enneigé&quot;,&quot;controls&quot;:&quot;minimal&quot;}\"><img src=\"assets/winter.png\" alt=\"Cours d’eau et lacs bleus sur un relief montagneux enneigé\" loading=\"lazy\" decoding=\"async\"></figure>",
+      "text": "Lire les couches # Ouvrez le graphe de la vallée et désactivez 3D Perspective . Dans Layer View , passez de Height à Slope . Déplacez le séparateur ci-dessous pour comparer les mêmes pixels. Sur la carte d’altitude, les tons clairs signalent les hauteurs. Sur la carte de pente, le vert indique les zones planes et l’ambre les pentes plus fortes. Un plateau clair peut donc être plat. Utilisez Flow pour suivre les écoulements et Curvature pour distinguer les crêtes des creux. Choisissez une sortie après terrain.masks_gpu pour conserver les masques calculés. Relever une crête # Dans l’aperçu 2D, activez Artist Sculpt Brush . Réglez Radius sur 0,05 et Height +m sur 10. Cliquez une fois sur le versant. Studio crée ou complète un nœud override.paint_mask en sortie. Examinez Height ou revenez en 3D Perspective . Une hauteur négative creuse le terrain. Annulez avec Ctrl+Z . Une retouche en sortie conserve les calculs des étapes précédentes. Pour que les cours d’eau suivent la nouvelle crête, placez la retouche avant l’étape d’hydrologie et relancez le calcul. Observer l’eau en hiver # Enregistrez le graphe puis chargez Graph → Load Hydrology + Winter Biome Demo . Activez 3D Perspective . Dans la console, lancez hiver pour ajouter une couche hivernale. Observez le contraste de l’eau bleue sur la neige puis comparez avec automne .",
+      "headings": [
+        {
+          "id": "layers",
+          "text": "Lire les couches",
+          "level": 2
+        },
+        {
+          "id": "brush",
+          "text": "Relever une crête",
+          "level": 2
+        },
+        {
+          "id": "winter",
+          "text": "Observer l’eau en hiver",
+          "level": 2
+        }
+      ],
+      "anchors": [],
+      "searchSections": [
+        {
+          "anchor": "layers",
+          "start": 19,
+          "end": 560
+        },
+        {
+          "anchor": "brush",
+          "start": 581,
+          "end": 1066
+        },
+        {
+          "anchor": "winter",
+          "start": 1093,
+          "end": 1341
+        }
+      ],
+      "languages": [],
+      "code": "",
+      "assets": [
+        "assets/height.png",
+        "assets/slope.png",
+        "assets/winter.png"
+      ],
+      "links": [],
+      "kind": "guide",
+      "revision": "c6985fbbbf1b"
+    },
+    {
+      "id": "troubleshooting",
+      "title": "Dépannage",
+      "description": "Identifiez les problèmes de GPU, de shaders, de graphe et d’export.",
+      "section": "Guide d’utilisation",
+      "order": 7,
+      "sourceRevision": "1",
+      "locale": "fr",
+      "html": "<h2 id=\"gpu\">L’aperçu reste vide<a class=\"heading-anchor\" href=\"#/fr/troubleshooting/gpu\" aria-label=\"Lien vers L’aperçu reste vide\">#</a></h2><p>Lancez <code>seedxel-cli gpu-info</code>. Si <code>available</code> vaut <code>false</code>, consultez <code>init_error</code> et vérifiez le pilote Vulkan. Un rendu sans fenêtre nécessite aussi un périphérique Vulkan. Si celui-ci est disponible, essayez <code>seedxel-cli demo --out test.png</code> dans un dossier accessible en écriture pour isoler le problème.</p>\n<h2 id=\"shaders\">Un shader est introuvable<a class=\"heading-anchor\" href=\"#/fr/troubleshooting/shaders\" aria-label=\"Lien vers Un shader est introuvable\">#</a></h2><p>Faites pointer <code>SEEDXEL_SHADER_DIR</code> vers le dossier des fichiers <code>.spv</code> compilés, dont <code>terrain_height.comp.spv</code>. Pour le code Slang compilé à l’exécution, indiquez le chemin de l’exécutable du compilateur dans <code>SEEDXEL_SLANGC</code>. Relancez l’application pour prendre en compte ces variables.</p>\n<h2 id=\"output\">Le calcul échoue ou l’export est inattendu<a class=\"heading-anchor\" href=\"#/fr/troubleshooting/output\" aria-label=\"Lien vers Le calcul échoue ou l’export est inattendu\">#</a></h2><ul>\n<li><strong>Opérateur inconnu</strong> — Tapez <code>ops</code> dans la console de Studio. Vérifiez que cette compilation fournit les types d’opérateurs du graphe. Les <a href=\"#/fr/cli/cook\">structures d’un préréglage et d’un graphe</a> diffèrent.</li>\n<li><strong>Champ de hauteur absent</strong> — Sélectionnez un nœud qui fournit encore une couche d’altitude, choisissez <strong>Set As Output</strong> puis recalculez avant l’export EXR.</li>\n<li><strong>PNG inattendu</strong> — La commande d’export d’aperçu de Studio produit une image de couche. Enregistrez le graphe puis utilisez <a href=\"#/fr/cli/camera\">render-3d</a> pour une vue en perspective.</li>\n</ul>\n<h2 id=\"help\">L’aide s’ouvre sans navigation<a class=\"heading-anchor\" href=\"#/fr/troubleshooting/help\" aria-label=\"Lien vers L’aide s’ouvre sans navigation\">#</a></h2><p>Restaurez le dossier <code>Documentation</code> complet à côté de <code>bin</code>, y compris <code>DocData</code>. Ouvrez directement <code>Documentation.html</code>. Utilisez <strong>Ctrl+K</strong> pour trouver une page et le sélecteur de langue pour passer du français à l’anglais.</p>\n",
+      "text": "L’aperçu reste vide # Lancez seedxel-cli gpu-info . Si available vaut false , consultez init_error et vérifiez le pilote Vulkan. Un rendu sans fenêtre nécessite aussi un périphérique Vulkan. Si celui-ci est disponible, essayez seedxel-cli demo --out test.png dans un dossier accessible en écriture pour isoler le problème. Un shader est introuvable # Faites pointer SEEDXEL_SHADER_DIR vers le dossier des fichiers .spv compilés, dont terrain_height.comp.spv . Pour le code Slang compilé à l’exécution, indiquez le chemin de l’exécutable du compilateur dans SEEDXEL_SLANGC . Relancez l’application pour prendre en compte ces variables. Le calcul échoue ou l’export est inattendu # Opérateur inconnu — Tapez ops dans la console de Studio. Vérifiez que cette compilation fournit les types d’opérateurs du graphe. Les structures d’un préréglage et d’un graphe diffèrent. Champ de hauteur absent — Sélectionnez un nœud qui fournit encore une couche d’altitude, choisissez Set As Output puis recalculez avant l’export EXR. PNG inattendu — La commande d’export d’aperçu de Studio produit une image de couche. Enregistrez le graphe puis utilisez render-3d pour une vue en perspective. L’aide s’ouvre sans navigation # Restaurez le dossier Documentation complet à côté de bin , y compris DocData . Ouvrez directement Documentation.html . Utilisez Ctrl+K pour trouver une page et le sélecteur de langue pour passer du français à l’anglais.",
+      "headings": [
+        {
+          "id": "gpu",
+          "text": "L’aperçu reste vide",
+          "level": 2
+        },
+        {
+          "id": "shaders",
+          "text": "Un shader est introuvable",
+          "level": 2
+        },
+        {
+          "id": "output",
+          "text": "Le calcul échoue ou l’export est inattendu",
+          "level": 2
+        },
+        {
+          "id": "help",
+          "text": "L’aide s’ouvre sans navigation",
+          "level": 2
+        }
+      ],
+      "anchors": [],
+      "searchSections": [
+        {
+          "anchor": "gpu",
+          "start": 22,
+          "end": 322
+        },
+        {
+          "anchor": "shaders",
+          "start": 351,
+          "end": 634
+        },
+        {
+          "anchor": "output",
+          "start": 680,
+          "end": 1176
+        },
+        {
+          "anchor": "help",
+          "start": 1210,
+          "end": 1429
+        }
+      ],
+      "languages": [],
+      "code": "",
+      "assets": [],
+      "links": [
+        "#/fr/cli/cook",
+        "#/fr/cli/camera"
+      ],
+      "kind": "guide",
+      "revision": "55431174fbd7"
+    }
+  ]
+}

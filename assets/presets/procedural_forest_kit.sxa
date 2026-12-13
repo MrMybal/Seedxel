@@ -1,0 +1,26 @@
+{
+  "schema": "seedxel.asset.v1",
+  "name": "procedural_forest_kit",
+  "category": "Presets",
+  "description": "3D recursive L-system procedural tree deformed with CyNSB soft-body wind sway and scattered via Copy-to-Points.",
+  "version": "1.0.0",
+  "exposed_params": [
+    { "asset_param": "tree_height", "label": "Tree Height (m)", "target_node": 1, "target_param": "height_m", "default": 10.5 }
+  ],
+  "graph": {
+    "output_node": 5,
+    "nodes": [
+      { "id": 1, "type": "foliage.generate_tree", "name": "LSystemTree", "pos": [40, 80], "params": { "height_m": 10.5, "levels": 3 } },
+      { "id": 2, "type": "sim.neural_softbody", "name": "CyNSBWindSway", "pos": [260, 80], "params": { "wind_push_m": 0.45 } },
+      { "id": 3, "type": "terrain.generate_gpu", "name": "ForestGround", "pos": [40, 220], "params": { "width": 128, "height": 128, "amplitude": 45.0 } },
+      { "id": 4, "type": "scatter.points", "name": "TreePositions", "pos": [260, 220], "params": { "count": 20 } },
+      { "id": 5, "type": "geo.copy_to_points", "name": "ForestGrove", "pos": [500, 150], "params": { "max_copies": 20 } }
+    ],
+    "links": [
+      { "from_node": 1, "from_port": 0, "to_node": 2, "to_port": 0 },
+      { "from_node": 3, "from_port": 0, "to_node": 4, "to_port": 0 },
+      { "from_node": 2, "from_port": 0, "to_node": 5, "to_port": 0 },
+      { "from_node": 4, "from_port": 0, "to_node": 5, "to_port": 1 }
+    ]
+  }
+}

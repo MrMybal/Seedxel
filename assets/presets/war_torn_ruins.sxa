@@ -1,0 +1,20 @@
+{
+  "schema": "seedxel.asset.v1",
+  "name": "war_torn_ruins",
+  "category": "Presets",
+  "description": "Fractured building collapsed via Cyphys 3D RBD physics and clusterized into GPU meshlets via Cyprisme.",
+  "version": "1.0.0",
+  "exposed_params": [
+    { "asset_param": "blast_force", "label": "Blast Force (N)", "target_node": 1, "target_param": "blast_force", "default": 240000.0 }
+  ],
+  "graph": {
+    "output_node": 2,
+    "nodes": [
+      { "id": 1, "type": "physics.fracture_and_destroy", "name": "CyphysCollapse", "pos": [80, 120], "params": { "building_index": -1, "blast_force": 240000.0 } },
+      { "id": 2, "type": "mesh.build_meshlets", "name": "CyprismeMeshlets", "pos": [340, 120], "params": { "max_vertices": 64, "max_triangles": 64 } }
+    ],
+    "links": [
+      { "from_node": 1, "from_port": 0, "to_node": 2, "to_port": 0 }
+    ]
+  }
+}

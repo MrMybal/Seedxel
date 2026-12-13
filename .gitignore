@@ -1,0 +1,49 @@
+# Build directories
+/build/
+/build-*/
+/out/
+/.cache/
+/dist/
+/CMakeUserPresets.json
+/imgui.ini
+/.CyDocBuild/internal/
+node_modules/
+.env
+.env.*
+!.env.example
+*.log
+*.pdb
+*.ilk
+*.pem
+*.key
+*.pfx
+*.p12
+**/SeedxelUE/Binaries/
+**/SeedxelUE/Intermediate/
+**/SeedxelUE/Saved/
+
+# IDE / OS
+/.vs/
+/.vscode/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+.venv/
+
+# Compiled shaders & test artifacts
+*.spv
+/test_output/
+/phase11_unified_world_3d.png
+/phase9_hydrology_winter_3d.png
+/seedxel_studio_preview.png
+/seedxel_height.exr
+/seedxel_terrain.glb
