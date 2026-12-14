@@ -1,5 +1,6 @@
 #include "sx/ops/ai_ops.hpp"
 #include "sx/core/image_io.hpp"
+#include "sx/core/runtime.hpp"
 #include "sx/io/exchange.hpp"
 
 #include <nlohmann/json.hpp>
@@ -22,6 +23,11 @@
 namespace sx::ops {
 
 namespace {
+std::string bundled_script(const std::string& path, const std::string& name) {
+    const std::string bundled = "scripts/genai_bridge/" + name;
+    return path.empty() || path == bundled ? runtime_file(bundled, bundled).string() : path;
+}
+
 // Keep child output separate from the MCP stdio transport. Paths are literal arguments.
 bool run_python(const std::string& interpreter, std::vector<std::string> arguments, std::string& error) {
     try {
@@ -857,8 +863,7 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
             std::string worker_notes;
 
             if (backend == "python_worker" || backend == "onnx_external" || backend == "http_local") {
-                const std::filesystem::path script_p = worker_script.empty()
-                    ? "scripts/genai_bridge/seedxel_genai_worker.py" : worker_script;
+                const std::filesystem::path script_p = bundled_script(worker_script, "seedxel_genai_worker.py");
                 if (!std::filesystem::is_regular_file(script_p, ec)) {
                     worker_notes = "Worker script not found: " + script_p.string();
                 } else {
@@ -1091,7 +1096,8 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
                 return res;
             }
             std::vector<std::string> args{
-                param_str(node, "trainer_script"), "--patches", patches, "--out-sxnn", model,
+                bundled_script(param_str(node, "trainer_script"), "train_seedxel_model.py"),
+                "--patches", patches, "--out-sxnn", model,
                 "--epochs", std::to_string(param_i64(node, "epochs", 80)),
                 "--hidden", std::to_string(param_i64(node, "hidden", 32)),
             };

@@ -4,7 +4,7 @@ title: Work in Studio
 description: Edit a graph, select its output and move the camera.
 section: User guide
 order: 1
-revision: 1
+revision: 2
 ---
 
 ## Open a graph {#graph}
@@ -26,3 +26,11 @@ Enable **3D Perspective** in **Viewport Preview**. Drag with the right mouse but
 Type `help` in **AI Copilot & MCP Console** and press Enter. This panel recognizes a limited set of commands and operator names. `unified` loads a scene, `winter` adds a seasonal node and `ops` lists available operators. Save before switching scenes.
 
 The **Wrangle Code Editor** can add Slang or Python nodes. **Apply & Cook** runs the edited code. Review graphs and scripts before opening them, since Python runs with your local permissions.
+
+## Install and update Seedxel {#updates}
+
+Run the offline setup for your platform, install the Debian package, or extract the entire portable ZIP into a writable directory. Launch `bin/seedxel-studio`. Keep `_cyinstall` beside `bin`. Move the whole directory when moving a portable copy. Its settings live in `UserData/config`, and the default working folder is `Projects`.
+
+Save your graph before updating. Choose **Help → Check for updates…** or run the bundled `CyInstallerUpdate` in a portable copy. Automatic checks are off by default. You can enable them in **Help** for a daily check. Online updates require publicly readable GitHub releases. If access is private, use a newer offline installer or extract the new portable ZIP separately and copy your `Projects` and `UserData` folders with Studio closed.
+
+Studio confirms a successful startup after displaying its first frame. If an update fails to start, follow the recovery prompt on the next launch. When closing with unsaved edits, a managed copy writes a `Recovery-*.sxg` file in its projects folder. Look for an adjacent `.draft.txt` file if you were editing wrangle code.

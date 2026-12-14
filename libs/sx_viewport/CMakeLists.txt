@@ -19,6 +19,13 @@ if(SEEDXEL_HAS_CYVEYL AND TARGET Cyveyl::Cyveyl AND TARGET Cyprisme::Cook)
         CySkalyr::CySkalyr
     )
     target_compile_definitions(sx_viewport PUBLIC SEEDXEL_HAS_CYVEYL=1)
+    if(SEEDXEL_PACKAGE_BUILD)
+        # Local to this directory. Installation still uses the original source paths.
+        set(Cyveyl_SHADERS_DIR "cyveyl/shaders")
+        set(Cyveyl_SPIRV_DIR "cyveyl/spv")
+        set(Cyprisme_SHADERS_DIR "cyprisme/shaders")
+        set(Cyprisme_SHARED_HEADERS_DIR "cyprisme/shared")
+    endif()
     target_compile_definitions(sx_viewport PRIVATE
         SEEDXEL_CYVEYL_SHADERS_DIR="${Cyveyl_SHADERS_DIR}"
         SEEDXEL_CYVEYL_SPIRV_DIR="${Cyveyl_SPIRV_DIR}"

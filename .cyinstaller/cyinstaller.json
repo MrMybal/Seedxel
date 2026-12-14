@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "app": {
+    "id": "mrmybal.seedxel",
+    "name": "Seedxel",
+    "file_name": "Seedxel",
+    "publisher": "MrMybal",
+    "description": {
+      "en": "Create procedural landscapes and cities in Seedxel Studio, the CLI or Python.",
+      "fr": "Créez des paysages et des villes procédurales avec Seedxel Studio, la CLI ou Python."
+    },
+    "license": "assets/LICENSE.txt"
+  },
+  "source": { "github": "MrMybal/Seedxel" },
+  "platforms": {
+    "windows": { "archs": ["x64"], "main_executable": "bin/seedxel-studio.exe" },
+    "linux": { "archs": ["x64"], "main_executable": "bin/seedxel-studio" }
+  },
+  "install": {
+    "scopes": ["user", "machine"],
+    "default_scope": "user",
+    "allow_custom_dir": true
+  },
+  "files": { "mutable": [] },
+  "integration": {
+    "shortcuts": [
+      { "location": "start_menu", "name": "Seedxel", "target": "{install_dir}/{app.main_executable}" }
+    ]
+  },
+  "processes": { "close_strategy": "ask", "graceful_timeout_s": 90 },
+  "update": {
+    "channels": ["stable"],
+    "default_channel": "stable",
+    "check_interval_hours": 24,
+    "confirm_startup": true
+  },
+  "portable": {
+    "windows": true,
+    "linux": true,
+    "config": "UserData/config",
+    "data": "UserData/data",
+    "cache": "UserData/cache",
+    "logs": "UserData/logs",
+    "preserve": ["Projects"]
+  },
+  "linux_packages": {
+    "run": true,
+    "deb": {
+      "enabled": true,
+      "package": "seedxel",
+      "maintainer": "MrMybal",
+      "depends": "libc6 (>= 2.38), libstdc++6 (>= 14), libcurl4 | libcurl4t64, libvulkan1, libx11-6 | libwayland-client0",
+      "section": "graphics"
+    }
+  },
+  "signing": { "mode": "github" }
+}

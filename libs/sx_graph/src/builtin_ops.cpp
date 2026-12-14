@@ -1,5 +1,6 @@
 #include "sx/graph/graph.hpp"
 #include "sx/core/image_io.hpp"
+#include "sx/core/runtime.hpp"
 #include "sx/io/exchange.hpp"
 
 #include <algorithm>
@@ -1139,12 +1140,15 @@ OperatorRegistry OperatorRegistry::create_default() {
                   << "    json.dump(clean_meta, f)\n";
             }
 
-#ifdef SEEDXEL_PYTHON_EXE
-            const std::string py_exe = SEEDXEL_PYTHON_EXE;
-#elif defined(_WIN32)
-            const std::string py_exe = "python";
+#ifdef _WIN32
+            std::string py_exe = "python";
 #else
-            const std::string py_exe = "python3";
+            std::string py_exe = "python3";
+#endif
+#ifdef SEEDXEL_PYTHON_EXE
+            // Only the developer build should use the build machine's interpreter.
+            if (!std::filesystem::exists(sx::runtime_root() / "_cyinstall"))
+                py_exe = SEEDXEL_PYTHON_EXE;
 #endif
 #ifdef _WIN32
             const std::string cmd = "cmd /c \"\"" + py_exe + "\" \"" + runner_py.string() + "\" \"" +

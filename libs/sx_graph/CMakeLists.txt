@@ -16,7 +16,7 @@ target_link_libraries(sx_graph PUBLIC
     CyMCP::Core
 )
 
-if(Python_EXECUTABLE)
+if(Python_EXECUTABLE AND NOT SEEDXEL_PACKAGE_BUILD)
     target_compile_definitions(sx_graph PRIVATE SEEDXEL_PYTHON_EXE="${Python_EXECUTABLE}")
 endif()
 

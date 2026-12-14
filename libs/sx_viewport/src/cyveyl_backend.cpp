@@ -1,4 +1,5 @@
 #include "viewport_internal.hpp"
+#include "sx/core/runtime.hpp"
 
 #include <algorithm>
 #include <array>
@@ -288,11 +289,11 @@ struct CyveylRuntime {
         device = std::move(dev_res).takeValue();
 
         shader_sys = std::make_unique<cyveyl::shader::ShaderSystem>(device.get());
-        const std::filesystem::path cyv_shaders(SEEDXEL_CYVEYL_SHADERS_DIR);
-        const std::filesystem::path cyv_spv(SEEDXEL_CYVEYL_SPIRV_DIR);
+        const std::filesystem::path cyv_shaders(runtime_file("cyveyl/shaders", SEEDXEL_CYVEYL_SHADERS_DIR));
+        const std::filesystem::path cyv_spv(runtime_file("cyveyl/spv", SEEDXEL_CYVEYL_SPIRV_DIR));
         shader_sys->addDefaultIncludeDir(cyv_shaders);
-        shader_sys->addDefaultIncludeDir(std::filesystem::path(SEEDXEL_CYPRISME_SHADERS_DIR));
-        shader_sys->addDefaultIncludeDir(std::filesystem::path(SEEDXEL_CYPRISME_SHARED_HEADERS_DIR));
+        shader_sys->addDefaultIncludeDir(std::filesystem::path(runtime_file("cyprisme/shaders", SEEDXEL_CYPRISME_SHADERS_DIR)));
+        shader_sys->addDefaultIncludeDir(std::filesystem::path(runtime_file("cyprisme/shared", SEEDXEL_CYPRISME_SHARED_HEADERS_DIR)));
 
         renderer = std::make_unique<cyveyl::renderer::Renderer>();
         cyveyl::renderer::RendererDesc rdesc{};

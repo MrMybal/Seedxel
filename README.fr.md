@@ -22,7 +22,7 @@
 
 Seedxel est un éditeur et un moteur en ligne de commande écrits en C++20 pour les artistes et les développeurs de mondes procéduraux. Partez d’un champ de hauteur, tracez des routes sur les versants, puis peuplez le quartier de bâtiments et d’arbres. Enregistrez le graphe pour revenir sur un choix ou calculer une autre vue par script.
 
-> **Seedxel 0.1.0** est disponible ici sous forme de sources pour Windows et Linux. Consultez les [notes de version et limites](VERSION.fr.md) et le [suivi des problèmes](https://github.com/MrMybal/Seedxel/issues).
+> **Seedxel 0.1.0** · [Télécharger les installeurs et les ZIP portables pour Windows et Linux x64](https://github.com/MrMybal/Seedxel/releases/tag/v0.1.0). Consultez les [notes de version et limites](VERSION.fr.md) et le [suivi des problèmes](https://github.com/MrMybal/Seedxel/issues).
 
 [![Rendu Seedxel d’un quartier avec des rues en pente, des arbres et un lac](Documentation/DocData/assets/unified.png)](Documentation/DocData/assets/unified.png)
 
@@ -44,7 +44,9 @@ Les mêmes outils permettent de créer un paysage hivernal. La démo d’hydrolo
 
 ## Installation
 
-Utilisez un pilote Vulkan 1.3, y compris pour le rendu hors écran. Compilez les sources avec les commandes ci-dessous. Studio nécessite une session graphique. Le [manuel](Documentation/Documentation.html#/fr/overview) se lit sans compilation. Ouvrez `Documentation/Documentation.html` depuis le disque en gardant `DocData` à côté. GitHub affiche le code source du fichier HTML.
+Utilisez un pilote Vulkan 1.3, y compris pour le rendu hors écran. Studio nécessite une session graphique. Le [manuel](Documentation/Documentation.html#/fr/overview) se lit sans compilation. Ouvrez `Documentation/Documentation.html` depuis le disque en gardant `DocData` à côté. GitHub affiche le code source du fichier HTML.
+
+Avec un paquet CyInstaller, lancez le programme d’installation hors ligne (`-setup.exe` sous Windows ou `-setup.run` sous Linux), installez le paquet Debian ou extrayez tout le ZIP `-portable.zip` dans un dossier accessible en écriture. Lancez `bin/seedxel-studio` et gardez `_cyinstall` à côté de `bin`. Les copies portables conservent les réglages dans `UserData` et les projets dans `Projects`. Consultez [les mises à jour et la récupération](Documentation/Documentation.html#/fr/studio/updates) et [la création des paquets](.cyinstaller/README.fr.md).
 
 ## Sources et compilation
 

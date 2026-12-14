@@ -20,6 +20,7 @@ option(SEEDXEL_BUILD_CLI "Build headless AI-first CLI (seedxel-cli)" ON)
 option(SEEDXEL_BUILD_STUDIO "Build desktop editor (SDL3 + Vulkan + CyUI)" ON)
 option(SEEDXEL_BUILD_PYTHON "Build Python extension module via nanobind" ON)
 option(SEEDXEL_BUILD_TESTS "Build Seedxel automated tests" ON)
+option(SEEDXEL_PACKAGE_BUILD "Use relocatable resource paths for CyInstaller" OFF)
 option(SEEDXEL_ENABLE_HTTP_MCP "Enable CyMCPSDK HTTP/AI/Local modules when libcurl is available" ON)
 
 # --- Optional read-only adapters for MrMybal's game-engine libraries (auto-detected if present) ---
@@ -51,8 +52,16 @@ function(seedxel_apply_warnings target)
     endif()
 endfunction()
 
+if(SEEDXEL_BUILD_PYTHON AND UNIX)
+    # Static dependencies such as CyNNL also end up in the Python extension.
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
 include(cmake/SeedxelDeps.cmake)
 include(cmake/SlangTools.cmake)
+
+if(SEEDXEL_PACKAGE_BUILD AND MSVC)
+    add_link_options("/PDBALTPATH:%_PDB%")
+endif()
 
 # --- Core libraries ---
 add_subdirectory(libs/sx_core)
@@ -174,6 +183,10 @@ endif()
 
 if(SEEDXEL_BUILD_STUDIO)
     add_subdirectory(apps/seedxel_studio)
+endif()
+
+if(TARGET seedxel-cli AND TARGET seedxel-studio)
+    include(cmake/SeedxelInstall.cmake)
 endif()
 
 # --- Tests ---

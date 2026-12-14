@@ -22,7 +22,7 @@
 
 Seedxel is a C++20 editor and command-line engine for artists and developers building procedural environments. Start with a heightfield, trace roads over the slopes, then populate the district with buildings and trees. Save the graph to revisit a decision or render another view from a script.
 
-> **Seedxel 0.1.0** is available here as source for Windows and Linux. See the [version notes and limitations](VERSION.md) and [issue tracker](https://github.com/MrMybal/Seedxel/issues).
+> **Seedxel 0.1.0** · [Download the installers and portable ZIPs for Windows and Linux x64](https://github.com/MrMybal/Seedxel/releases/tag/v0.1.0). See the [version notes and limitations](VERSION.md) and [issue tracker](https://github.com/MrMybal/Seedxel/issues).
 
 [![Seedxel render of a district with terraced streets, trees and a lake](Documentation/DocData/assets/unified.png)](Documentation/DocData/assets/unified.png)
 
@@ -44,7 +44,9 @@ The same terrain tools can produce a winter landscape. The hydrology demo routes
 
 ## Installation
 
-Use a Vulkan 1.3 driver, including for offscreen rendering. Build the application from the checkout using the commands below. Studio needs a desktop session. The [manual](Documentation/Documentation.html#/en/overview) is ready to read without compiling anything. Open `Documentation/Documentation.html` from disk and keep `DocData` alongside it. GitHub displays the HTML source.
+Use a Vulkan 1.3 driver, including for offscreen rendering. Studio needs a desktop session. The [manual](Documentation/Documentation.html#/en/overview) is ready to read without compiling anything. Open `Documentation/Documentation.html` from disk and keep `DocData` alongside it. GitHub displays the HTML source.
+
+With a CyInstaller package, run the offline setup (`-setup.exe` on Windows or `-setup.run` on Linux), install the Debian package, or extract the entire `-portable.zip` into a writable folder. Start `bin/seedxel-studio` and keep `_cyinstall` beside `bin`. Portable copies keep settings in `UserData` and projects in `Projects`. See [updates and recovery](Documentation/Documentation.html#/en/studio/updates) and [building packages](.cyinstaller/README.md).
 
 ## Source and build
 

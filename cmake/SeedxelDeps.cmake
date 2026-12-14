@@ -41,8 +41,13 @@ if(_sx_cyngine_root)
     foreach(_cylib IN ITEMS CySokl CySkalyr Cyprism Cyveyl Cyphys CyVekyr CyKine)
         if(EXISTS "${_sx_cyngine_root}/${_cylib}/${_sx_inst_sub}")
             list(APPEND CMAKE_PREFIX_PATH "${_sx_cyngine_root}/${_cylib}/${_sx_inst_sub}")
-        elseif(EXISTS "${_sx_cyngine_root}/${_cylib}/build/install")
-            list(APPEND CMAKE_PREFIX_PATH "${_sx_cyngine_root}/${_cylib}/build/install")
+        elseif(UNIX AND NOT APPLE)
+            # A shared Windows/WSL checkout may contain only MSVC libraries.
+            set(_fallback "${_sx_cyngine_root}/${_cylib}/build/install")
+            file(GLOB _msvc_libs "${_fallback}/lib/*.lib")
+            if(IS_DIRECTORY "${_fallback}" AND NOT _msvc_libs)
+                list(APPEND CMAKE_PREFIX_PATH "${_fallback}")
+            endif()
         endif()
     endforeach()
 endif()
@@ -174,6 +179,16 @@ if(SEEDXEL_BUILD_STUDIO)
             DOWNLOAD_EXTRACT_TIMESTAMP TRUE
         )
         FetchContent_MakeAvailable(SDL3)
+        if(SEEDXEL_PACKAGE_BUILD AND TARGET SDL3-static)
+            # Keep source locations in SDL diagnostics independent of the build machine.
+            if(MSVC)
+                file(TO_NATIVE_PATH "${sdl3_SOURCE_DIR}" _sdl_native)
+                target_compile_options(SDL3-static PRIVATE /experimental:deterministic
+                    "/pathmap:${_sdl_native}=SDL3" "/pathmap:${sdl3_SOURCE_DIR}=SDL3")
+            elseif(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+                target_compile_options(SDL3-static PRIVATE "-fmacro-prefix-map=${sdl3_SOURCE_DIR}=SDL3")
+            endif()
+        endif()
     endif()
 
     add_library(seedxel_imgui STATIC

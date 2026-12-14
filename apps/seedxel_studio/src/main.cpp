@@ -1,3 +1,5 @@
+#include "installation.hpp"
+#include "sx/core/runtime.hpp"
 #include "sx/core/image_io.hpp"
 #include "sx/io/exchange.hpp"
 #include "sx/mcp/live_link.hpp"
@@ -239,10 +241,33 @@ void check_vk_result(VkResult err) {
 
 } // namespace
 
-int main(int, char**) {
+int main(int argc, char** argv) {
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         std::cerr << "SDL_Init failed: " << SDL_GetError() << '\n';
         return 1;
+    }
+
+    // Let the installation adapter finish its SDL subprocess work before SDL quits.
+    struct SdlGuard { ~SdlGuard() { SDL_Quit(); } } sdl_guard;
+    sx::studio::Installation installation(sx::runtime_root());
+    if (!installation.startup()) {
+        return 0;
+    }
+    std::string updated_from;
+    bool request_update = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--cy-updated-from" && i + 1 < argc) updated_from = argv[++i];
+        else if (arg == "--check-for-updates") request_update = true;
+    }
+    if (!installation.projects().empty()) {
+        // Relative exports and graph files must survive repairs, updates and rollback.
+        std::error_code ec;
+        std::filesystem::current_path(installation.projects(), ec);
+        if (ec) {
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Seedxel", ec.message().c_str(), nullptr);
+            return 1;
+        }
     }
 
     SDL_Window* window = SDL_CreateWindow(
@@ -251,7 +276,6 @@ int main(int, char**) {
         SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!window) {
         std::cerr << "SDL_CreateWindow failed: " << SDL_GetError() << '\n';
-        SDL_Quit();
         return 1;
     }
 
@@ -264,7 +288,6 @@ int main(int, char**) {
     if (!session.init_gpu(inst_exts, true, &gpu_err)) {
         std::cerr << "Vulkan init failed: " << gpu_err << '\n';
         SDL_DestroyWindow(window);
-        SDL_Quit();
         return 1;
     }
     session.create_demo_graph();
@@ -273,7 +296,6 @@ int main(int, char**) {
     if (!SDL_Vulkan_CreateSurface(window, session.gpu().instance(), nullptr, &surface)) {
         std::cerr << "SDL_Vulkan_CreateSurface failed: " << SDL_GetError() << '\n';
         SDL_DestroyWindow(window);
-        SDL_Quit();
         return 1;
     }
 
@@ -306,6 +328,7 @@ int main(int, char**) {
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
+    if (!installation.settings().empty()) io.IniFilename = installation.settings().c_str();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
 
@@ -344,6 +367,7 @@ int main(int, char**) {
     // Phase 10: Undo/Redo history, CyUI::FilePicker Save/Load .sxg, and Interactive Paint Brush Override
     sx::graph::GraphHistory history;
     history.reset(session.graph());
+    auto saved_graph = session.graph().to_json();
     bool show_file_picker = false;
     bool file_picker_save_mode = false;
     cyui::FilePickerState fp_state;
@@ -569,14 +593,29 @@ int main(int, char**) {
 
     bool running = true;
     while (running) {
+        installation.poll();
+        bool close_requested = false;
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             ImGui_ImplSDL3_ProcessEvent(&ev);
-            if (ev.type == SDL_EVENT_QUIT) running = false;
+            if (ev.type == SDL_EVENT_QUIT) close_requested = true;
             if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
                 ev.window.windowID == SDL_GetWindowID(window)) {
-                running = false;
+                close_requested = true;
             }
+        }
+        if (close_requested) {
+            if (installation.projects().empty()) break;
+            const auto graph = session.graph().to_json();
+            std::string draft;
+            if (auto* node = session.graph().find_node(wrangle_loaded_node)) {
+                const auto code = node->params.find("code");
+                if (code != node->params.end() && std::holds_alternative<std::string>(code->second) &&
+                    std::get<std::string>(code->second) != wrangle_editor.text())
+                    draft = wrangle_editor.text();
+            }
+            if ((graph == saved_graph && draft.empty()) || installation.save_recovery(graph.dump(2), draft)) break;
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Seedxel", installation.message().c_str(), window);
         }
 
         if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
@@ -740,11 +779,24 @@ int main(int, char**) {
                 ImGui::EndMenu();
             }
             if (ImGui::BeginMenu("Help")) {
+                if (ImGui::MenuItem("Check for updates...", nullptr, false,
+                                    installation.managed() && !installation.busy())) installation.open_updates();
+                if (installation.managed()) {
+                    bool automatic = installation.automatic();
+                    if (ImGui::MenuItem("Check automatically at startup", nullptr, &automatic))
+                        installation.set_automatic(automatic);
+                } else {
+                    ImGui::TextDisabled("Updates require a CyInstaller installation or portable bundle.");
+                }
+                if (!updated_from.empty()) ImGui::Text("Updated from %s", updated_from.c_str());
+                if (!installation.message().empty()) ImGui::TextWrapped("%s", installation.message().c_str());
+                ImGui::Separator();
                 if (ImGui::MenuItem("Studio manual", "F1")) status_message = open_manual(false);
                 if (ImGui::MenuItem("Manuel du Studio (FR)")) status_message = open_manual(true);
                 ImGui::EndMenu();
             }
             ImGui::Separator();
+            if (!installation.message().empty()) ImGui::TextUnformatted(installation.message().c_str());
             ImGui::Text("GPU: %s | %s", session.gpu().info().device_name.c_str(), status_message.c_str());
             ImGui::EndMainMenuBar();
         }
@@ -1271,7 +1323,11 @@ int main(int, char**) {
                         std::ofstream out(chosen);
                         if (out) {
                             out << session.graph().to_json().dump(2) << '\n';
-                            status_message = "Saved graph -> " + chosen;
+                            out.close();
+                            if (out) {
+                                saved_graph = session.graph().to_json();
+                                status_message = "Saved graph -> " + chosen;
+                            } else status_message = "Save failed: " + chosen;
                         } else {
                             status_message = "Save failed: " + chosen;
                         }
@@ -1288,6 +1344,7 @@ int main(int, char**) {
                                     history.reset(session.graph());
                                     camera_auto_frame = true;
                                     needs_cook = true;
+                                    saved_graph = session.graph().to_json();
                                     status_message = "Loaded graph <- " + chosen;
                                 } else {
                                     status_message = "Load error: " + lerr;
@@ -1396,6 +1453,13 @@ int main(int, char**) {
         if (err == VK_ERROR_OUT_OF_DATE_KHR || err == VK_SUBOPTIMAL_KHR) {
             rebuild_swapchain = true;
         }
+        if (err == VK_SUCCESS && last_cook.ok) {
+            installation.first_frame();
+            if (request_update && !installation.busy()) {
+                request_update = false;
+                installation.open_updates();
+            }
+        }
         wd.SemaphoreIndex = (wd.SemaphoreIndex + 1) % wd.SemaphoreCount;
     }
 
@@ -1407,6 +1471,5 @@ int main(int, char**) {
     vkDestroyCommandPool(session.gpu().device(), upload_pool, nullptr);
     ImGui_ImplVulkanH_DestroyWindow(session.gpu().instance(), session.gpu().device(), &wd, nullptr);
     SDL_DestroyWindow(window);
-    SDL_Quit();
     return 0;
 }

@@ -15,9 +15,14 @@ target_link_libraries(sx_gpu PUBLIC
 if(SEEDXEL_HAS_CYVEYL)
     target_compile_definitions(sx_gpu PRIVATE SEEDXEL_HAS_CYVEYL=1)
 endif()
-target_compile_definitions(sx_gpu PRIVATE
-    SEEDXEL_DEFAULT_SLANGC_PATH="${SLANGC_EXECUTABLE}"
-    SEEDXEL_DEFAULT_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders"
-)
+if(SEEDXEL_PACKAGE_BUILD)
+    target_compile_definitions(sx_gpu PRIVATE
+        SEEDXEL_DEFAULT_SLANGC_PATH="slang/bin/slangc${CMAKE_EXECUTABLE_SUFFIX}"
+        SEEDXEL_DEFAULT_SHADER_DIR="shaders")
+else()
+    target_compile_definitions(sx_gpu PRIVATE
+        SEEDXEL_DEFAULT_SLANGC_PATH="${SLANGC_EXECUTABLE}"
+        SEEDXEL_DEFAULT_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
+endif()
 
 seedxel_apply_warnings(sx_gpu)

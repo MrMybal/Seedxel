@@ -94,7 +94,7 @@ def check_local_http(generate, glb, png):
             thread.join()
 
 
-def exercise(invoke, work):
+def exercise(invoke, work, bundled=False):
     def call(name, **args):
         result = invoke(name, args)
         assert result.get("ok", True), (name, result.get("error"))
@@ -146,7 +146,9 @@ def exercise(invoke, work):
     assert cook(add("city.to_mesh", root, pierce_openings=True))["mesh"]["triangles"] > 0
 
     print("Testing Python bridge, modular kit, trees, PBR maps and animation files")
-    worker = dict(worker_script=str(WORKERS / "seedxel_genai_worker.py"), python_exe=sys.executable)
+    worker = dict(python_exe=sys.executable)
+    if not bundled:
+        worker["worker_script"] = str(WORKERS / "seedxel_genai_worker.py")
     generated = cook(add("ai.generative_bridge", task="mesh_asset_gen", backend="python_worker", **worker))
     meta = generated["metadata"]
     assert meta["genai_backend"] == "python_worker_glb_synth", meta
@@ -206,7 +208,7 @@ def exercise(invoke, work):
                   sample_count=1, patches_per_sample=32, export_previews=False)
     model = str(work / "tiny model.sxnn.json")
     trainer = add("ai.train_external", dataset, python_exe=sys.executable, epochs=2, hidden=8,
-                  trainer_script=str(WORKERS / "train_seedxel_model.py"), model_out=model)
+                  trainer_script="" if bundled else str(WORKERS / "train_seedxel_model.py"), model_out=model)
     assert cook(trainer)["metadata"]["trained_model"] == model
     assert cook(add("ai.neural_infer", terrain, model_path=model))["neural_infer"]["output_layer"] == "height"
 
@@ -267,6 +269,7 @@ def exercise(invoke, work):
 
 def main():
     cli = Path(sys.argv[1]).resolve()
+    bundled = (cli.parent.parent / "_cyinstall" / "app-install.json").is_file()
     with tempfile.TemporaryDirectory(prefix="seedxel mcp ") as folder:
         with subprocess.Popen([cli, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               text=True, encoding="utf-8") as process:
@@ -274,7 +277,7 @@ def main():
                 client = McpClient(process)
                 tools = client.request("tools/list", {})["tools"]
                 print("MCP stdio:", len(tools), "tools")
-                operators = exercise(client.invoke, Path(folder))
+                operators = exercise(client.invoke, Path(folder), bundled)
             finally:
                 process.stdin.close()
                 if process.wait(timeout=20):
@@ -291,7 +294,7 @@ def main():
         session.create_unified_world_demo_graph()
         assert session.invoke("graph.get")["output_node"]
         with tempfile.TemporaryDirectory(prefix="seedxel sdk ") as folder:
-            sdk_operators = exercise(session.invoke, Path(folder))
+            sdk_operators = exercise(session.invoke, Path(folder), bundled)
             assert sdk_operators == operators
             if session.invoke("gpu.info")["available"]:
                 info = json.loads(session.render_3d_view(str(Path(folder) / "sdk.png"), 192, 128,

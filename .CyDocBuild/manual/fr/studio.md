@@ -4,7 +4,7 @@ title: Travailler dans Studio
 description: Modifiez un graphe, choisissez sa sortie et déplacez la caméra.
 section: Guide d’utilisation
 order: 1
-sourceRevision: 1
+sourceRevision: 2
 ---
 
 ## Ouvrir un graphe {#graph}
@@ -26,3 +26,11 @@ Activez **3D Perspective** dans **Viewport Preview**. Faites glisser la souris e
 Tapez `help` dans **AI Copilot & MCP Console** et appuyez sur Entrée. Ce panneau reconnaît un ensemble limité de commandes et de noms d’opérateurs. `monde complet` charge une scène, `hiver` ajoute un nœud saisonnier et `ops` liste les opérateurs disponibles. Enregistrez avant de changer de scène.
 
 Le panneau **Wrangle Code Editor** permet d’ajouter des nœuds Slang ou Python. **Apply & Cook** exécute le code modifié. Examinez les graphes et les scripts avant de les ouvrir, car Python utilise les permissions de votre compte.
+
+## Installer et mettre à jour Seedxel {#updates}
+
+Lancez l’installeur hors ligne de votre plateforme, installez le paquet Debian ou extrayez tout le ZIP portable dans un dossier accessible en écriture. Lancez `bin/seedxel-studio`. Gardez `_cyinstall` à côté de `bin`. Déplacez le dossier complet pour transporter une copie portable. Ses réglages se trouvent dans `UserData/config` et son dossier de travail par défaut est `Projects`.
+
+Enregistrez le graphe avant la mise à jour. Choisissez **Help → Check for updates…** ou lancez `CyInstallerUpdate` dans une copie portable. La recherche automatique est désactivée par défaut. Activez-la dans **Help** pour une vérification quotidienne. Les mises à jour en ligne exigent des versions GitHub accessibles publiquement. Si l’accès est privé, utilisez un installeur hors ligne plus récent ou extrayez le nouveau ZIP portable à part et copiez vos dossiers `Projects` et `UserData` une fois Studio fermé.
+
+Studio confirme son démarrage après avoir affiché sa première image. Si une mise à jour empêche le démarrage, suivez la procédure de récupération proposée au prochain lancement. À la fermeture, une copie gérée enregistre les modifications non sauvegardées dans un fichier `Recovery-*.sxg` du dossier des projets. Si vous modifiiez du code dans le panneau Wrangle, cherchez aussi le fichier `.draft.txt` associé.

@@ -1,5 +1,6 @@
 add_executable(seedxel-studio
     src/main.cpp
+    src/installation.cpp
 )
 target_link_libraries(seedxel-studio PRIVATE
     Seedxel::Mcp

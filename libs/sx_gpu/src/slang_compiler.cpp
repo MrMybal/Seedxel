@@ -1,5 +1,6 @@
 #include "sx/gpu/slang_compiler.hpp"
 #include "sx/core/hash.hpp"
+#include "sx/core/runtime.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -116,7 +117,8 @@ SlangCompiler::SlangCompiler(std::string slangc_path, std::string cache_dir)
         if (const char* env = std::getenv("SEEDXEL_SLANGC")) {
             slangc_path_ = env;
         } else {
-            slangc_path_ = SEEDXEL_DEFAULT_SLANGC_PATH;
+            const std::filesystem::path compiler(SEEDXEL_DEFAULT_SLANGC_PATH);
+            slangc_path_ = runtime_file(std::filesystem::path("slang/bin") / compiler.filename(), compiler).string();
         }
     }
     if (cache_dir_.empty()) {
@@ -128,7 +130,7 @@ std::string SlangCompiler::default_shader_dir() {
     if (const char* env = std::getenv("SEEDXEL_SHADER_DIR")) {
         return env;
     }
-    return SEEDXEL_DEFAULT_SHADER_DIR;
+    return runtime_file("shaders", SEEDXEL_DEFAULT_SHADER_DIR).string();
 }
 
 bool SlangCompiler::load_spirv_file(const std::string& path,
