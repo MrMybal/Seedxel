@@ -21,4 +21,9 @@ public:
     // - Imports ZoneGraph/NPC Smart Objects
     UFUNCTION(BlueprintCallable, Category = "Seedxel|Editor")
     static bool ImportPackageToActor(ASeedxelWorldActor* TargetActor, FString& OutSummary);
+
+    // Inspects a Seedxel multi-material PBR glTF 2.0 (.glb) export and returns its named PBR material slots
+    // (Terrain, AsphaltRoad, GlassSkyscraper, MasonryFacade, VehicleClearcoat, NeonSignage, etc.) for UE 5.5+ Interchange import.
+    UFUNCTION(BlueprintCallable, Category = "Seedxel|Editor")
+    static bool InspectMultiMaterialGLB(const FString& GlbPath, TArray<FString>& OutMaterialSlots, FString& OutSummary);
 };

@@ -11,7 +11,7 @@ target_link_libraries(seedxel-studio PRIVATE
     CyUI::FilePicker
     CyUI::Terminal
     SDL3::SDL3
-    volk::volk
+    ${SEEDXEL_VOLK_TARGET}
 )
 set_target_properties(seedxel-studio PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"

@@ -16,5 +16,7 @@
 - **Foliage** uses HISM components grouped by cell and prototype, with canopy and near tags and per-layer cull distances.
 - **Collision** uses simplified building boxes.
 - **Navigation** populates the actor’s smart object points from the navigation JSON.
+- **Multi-Material PBR GLB Inspector** (`USeedxelPackageImporter::InspectMultiMaterialGLB`) inspects Seedxel's 13-slot embedded-texture PBR `.glb` scenes for UE 5.5+ Interchange import.
+- **Real-Time Live-Link (`USeedxelLiveLinkClient`)** connects over localhost TCP/JSON (`127.0.0.1:47821`) to Seedxel Studio (`Live-Link UE5` button) and automatically syncs scene updates in the editor.
 
 The importer replaces previously generated components on the actor. Landscape, building placements and optional PCG descriptions are separate data for project-specific integration.

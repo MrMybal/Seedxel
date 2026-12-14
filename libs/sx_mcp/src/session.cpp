@@ -13,6 +13,9 @@
 #include "sx/ops/world_ops.hpp"
 #include "sx/viewport/renderer_3d.hpp"
 
+#include <algorithm>
+#include <filesystem>
+
 namespace sx::mcp {
 
 namespace {
@@ -95,15 +98,25 @@ nlohmann::json cook_report_to_json(const graph::CookReport& report) {
         };
     }
     if (report.output.curves && !report.output.curves->empty()) {
-        std::size_t bridges = 0;
+        std::size_t bridges = 0, tunnels = 0, elevated = 0, rail = 0, roundabouts = 0;
         for (const auto& e : report.output.curves->edges) {
             if (e.is_bridge) ++bridges;
+            if (e.is_tunnel) ++tunnels;
+            if (e.is_elevated) ++elevated;
+            if (e.road_class == RoadClass::Rail) ++rail;
+        }
+        for (const auto& n : report.output.curves->nodes) {
+            if (n.is_roundabout) ++roundabouts;
         }
         j["curves"] = {
             {"nodes", report.output.curves->nodes.size()},
             {"edges", report.output.curves->edges.size()},
             {"intersections", report.output.curves->intersection_count()},
             {"bridges", bridges},
+            {"tunnels", tunnels},
+            {"elevated", elevated},
+            {"rail", rail},
+            {"roundabouts", roundabouts},
             {"total_length_m", report.output.curves->total_length()},
         };
     }
@@ -118,6 +131,9 @@ nlohmann::json cook_report_to_json(const graph::CookReport& report) {
     }
     if (report.output.city && !report.output.city->empty()) {
         j["city"] = {
+            {"districts", report.output.city->districts.size()},
+            {"blocks", report.output.city->blocks.size()},
+            {"parcels", report.output.city->parcels.size()},
             {"buildings", report.output.city->buildings.size()},
             {"rooms", report.output.city->total_rooms()},
             {"furniture", report.output.city->total_furniture()},
@@ -213,6 +229,7 @@ Session::Session() : registry_(graph::OperatorRegistry::create_default()) {
     ops::register_sdf_operators(registry_);
     ops::register_geo_operators(registry_);
     ops::register_sim_operators(registry_);
+    register_mcp_operations(operations_);
 }
 
 bool Session::init_gpu(const std::vector<const char*>& extra_instance_extensions,
@@ -264,7 +281,10 @@ void Session::create_city_demo_graph() {
     const auto n_micro = graph_.add_node("details.micro_scatter_cm", registry_, "MicroDetailsCM", 1710.0f, 120.0f);
 
     graph_.set_param(n_terrain, "amplitude", 90.0); // Gentler basin for richer city layout
-    graph_.set_param(n_city, "max_buildings", int64_t{220}); // Populate downtown, avenues & residential districts
+    graph_.set_param(n_city, "max_buildings", int64_t{340}); // Dense downtown skyline, avenues & residential districts
+    graph_.set_param(n_city, "lot_spacing_m", 16.5);
+    graph_.set_param(n_foliage, "canopy_candidates", int64_t{22000});
+    graph_.set_param(n_foliage, "tree_min_radius_m", 5.2);
     graph_.connect(n_terrain, 0, n_erode, 0);
     graph_.connect(n_erode, 0, n_masks, 0);
     graph_.connect(n_masks, 0, n_roads, 0);
@@ -289,32 +309,52 @@ void Session::create_sdf_demo_graph() {
 void Session::create_unified_world_demo_graph() {
     graph_ = graph::Graph{};
     const auto n_terrain = graph_.add_node("terrain.generate_gpu", registry_, "AlpineBasin", 30.0f, 120.0f);
-    const auto n_erode   = graph_.add_node("terrain.erode_gpu", registry_, "ErosionGPU", 230.0f, 120.0f);
-    const auto n_masks   = graph_.add_node("terrain.masks_gpu", registry_, "MasksGPU", 430.0f, 120.0f);
-    const auto n_water   = graph_.add_node("water.hydrology_rivers_lakes", registry_, "RiversAndLakes", 630.0f, 120.0f);
-    const auto n_biome   = graph_.add_node("biome.climate_seasons", registry_, "AlpineAutumn", 830.0f, 120.0f);
-    const auto n_roads   = graph_.add_node("roads.generate_network", registry_, "RoadNetwork", 1030.0f, 120.0f);
-    const auto n_grade   = graph_.add_node("roads.grade_terrain", registry_, "GradeTerrain", 1230.0f, 120.0f);
-    const auto n_city    = graph_.add_node("city.generate_buildings", registry_, "CityBuildings", 1430.0f, 120.0f);
-    const auto n_nav     = graph_.add_node("nav.build_city_graph", registry_, "CyVekyrNav", 1630.0f, 120.0f);
-    const auto n_fol     = graph_.add_node("foliage.ecosystem", registry_, "ForestFoliage", 1830.0f, 120.0f);
-    const auto n_micro   = graph_.add_node("details.micro_scatter_cm", registry_, "MicroDetailsCM", 2030.0f, 120.0f);
-    const auto n_cga     = graph_.add_node("geo.for_each_building", registry_, "CGAPitchedRoofs", 2230.0f, 120.0f);
+    const auto n_erode   = graph_.add_node("terrain.erode_gpu", registry_, "ErosionGPU", 200.0f, 120.0f);
+    const auto n_geo     = graph_.add_node("terrain.geology_strata", registry_, "GeologyStrata", 370.0f, 120.0f);
+    const auto n_bedrock = graph_.add_node("terrain.bedrock_erosion_and_waterfalls", registry_, "BedrockAndWaterfalls", 540.0f, 120.0f);
+    const auto n_masks   = graph_.add_node("terrain.masks_gpu", registry_, "MasksGPU", 710.0f, 120.0f);
+    const auto n_water   = graph_.add_node("water.hydrology_rivers_lakes", registry_, "RiversAndLakes", 880.0f, 120.0f);
+    const auto n_biome   = graph_.add_node("biome.climate_seasons", registry_, "AlpineAutumn", 1050.0f, 120.0f);
+    const auto n_roads   = graph_.add_node("roads.generate_network", registry_, "TensorRoadNetwork", 1220.0f, 120.0f);
+    const auto n_highway = graph_.add_node("roads.generate_highway_and_tunnels", registry_, "ViaductAndTunnels", 1390.0f, 120.0f);
+    const auto n_rail    = graph_.add_node("roads.generate_rail_and_quays", registry_, "RailAndQuays", 1560.0f, 120.0f);
+    const auto n_grade   = graph_.add_node("roads.grade_terrain", registry_, "GradeTerrain", 1730.0f, 120.0f);
+    const auto n_city    = graph_.add_node("city.generate_buildings", registry_, "CityBlocksDistricts", 1900.0f, 120.0f);
+    const auto n_cga_g   = graph_.add_node("city.apply_cga_grammar", registry_, "CGAGrammarRules", 2070.0f, 120.0f);
+    const auto n_rural   = graph_.add_node("world.generate_countryside", registry_, "CountrysideFieldsPylons", 2240.0f, 120.0f);
+    const auto n_nav     = graph_.add_node("nav.build_city_graph", registry_, "CyVekyrNav", 2410.0f, 120.0f);
+    const auto n_fol     = graph_.add_node("foliage.ecosystem", registry_, "EcologicalFoliage", 2580.0f, 120.0f);
+    const auto n_micro   = graph_.add_node("details.micro_scatter_cm", registry_, "MicroDetailsCM", 2750.0f, 120.0f);
+    const auto n_cga     = graph_.add_node("geo.for_each_building", registry_, "CGAPitchedRoofs", 2920.0f, 120.0f);
 
-    graph_.set_param(n_terrain, "amplitude", 115.0);
+    graph_.set_param(n_terrain, "amplitude", 125.0);
+    graph_.set_param(n_terrain, "ridge_weight", 0.55);
+    graph_.set_param(n_geo, "strata_strength", 0.28);
     graph_.set_param(n_water, "river_count", int64_t{2});
-    graph_.set_param(n_water, "lake_level_ratio", 0.16);
-    graph_.set_param(n_biome, "season", int64_t{2}); // Crisp Alpine Autumn with snowy peaks
-    graph_.set_param(n_city, "max_buildings", int64_t{220});
+    graph_.set_param(n_water, "lake_level_ratio", 0.14);
+    graph_.set_param(n_biome, "season", int64_t{2}); // Crisp Alpine Autumn with snowy high peaks
+    graph_.set_param(n_highway, "clearance_m", 12.0);
+    graph_.set_param(n_highway, "tunnel_cover_m", 5.5);
+    graph_.set_param(n_highway, "corridor_z_ratio", 0.26);
+    graph_.set_param(n_city, "max_buildings", int64_t{360});
+    graph_.set_param(n_city, "lot_spacing_m", 16.5);
+    graph_.set_param(n_fol, "canopy_candidates", int64_t{24000});
+    graph_.set_param(n_fol, "tree_min_radius_m", 5.2);
 
     graph_.connect(n_terrain, 0, n_erode, 0);
-    graph_.connect(n_erode, 0, n_masks, 0);
+    graph_.connect(n_erode, 0, n_geo, 0);
+    graph_.connect(n_geo, 0, n_bedrock, 0);
+    graph_.connect(n_bedrock, 0, n_masks, 0);
     graph_.connect(n_masks, 0, n_water, 0);
     graph_.connect(n_water, 0, n_biome, 0);
     graph_.connect(n_biome, 0, n_roads, 0);
-    graph_.connect(n_roads, 0, n_grade, 0);
+    graph_.connect(n_roads, 0, n_highway, 0);
+    graph_.connect(n_highway, 0, n_rail, 0);
+    graph_.connect(n_rail, 0, n_grade, 0);
     graph_.connect(n_grade, 0, n_city, 0);
-    graph_.connect(n_city, 0, n_nav, 0);
+    graph_.connect(n_city, 0, n_cga_g, 0);
+    graph_.connect(n_cga_g, 0, n_rural, 0);
+    graph_.connect(n_rural, 0, n_nav, 0);
     graph_.connect(n_nav, 0, n_fol, 0);
     graph_.connect(n_fol, 0, n_micro, 0);
     graph_.connect(n_micro, 0, n_cga, 0);
@@ -341,6 +381,7 @@ std::string Session::execute_copilot_command(const std::string& command, bool* o
         return "Added node #" + std::to_string(nid) + " [" + op_type + "] -> set as output.";
     };
 
+    if (registry_.find(command)) return append_op(command, command);
     if (low.find("help") != std::string::npos || low == "?") {
         return "Seedxel AI Copilot commands (EN/FR):\n"
                "  unified / monde complet  -> Load full unified showcase world\n"
@@ -405,9 +446,6 @@ std::string Session::execute_copilot_command(const std::string& command, bool* o
         if (out_graph_changed) *out_graph_changed = true;
         return "Created in-process C++20 CyNNL Training Studio node (#" + std::to_string(nt) + ").";
     }
-    if (registry_.find(command)) {
-        return append_op(command, command);
-    }
     return "Unrecognized Copilot command '" + command + "'. Type 'help' to see available commands or an exact operator type.";
 }
 
@@ -437,6 +475,7 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
             const auto& info = gpu_.info();
             return Json{
                 {"available", info.available},
+                {"cyveyl_available", viewport::Vulkan3DRenderer::is_cyveyl_available()},
                 {"device_name", info.device_name},
                 {"vulkan_version",
                  std::to_string(info.api_version_major) + "." +
@@ -467,6 +506,7 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
                         {"name", p.name},
                         {"label", p.label},
                         {"description", p.description},
+                        {"type", dp.is_number_integer() ? "integer" : dp.type_name()},
                         {"default", dp},
                     });
                 }
@@ -493,8 +533,54 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
     });
 
     out_registry.add({
+        "graph.reset",
+        "Replace the graph with an empty graph or a built-in scene. Save graph.get first to keep edits.",
+        {{"type", "object"}, {"properties", {
+            {"scene", {{"type", "string"}, {"enum", {"empty", "terrain", "world", "city", "sdf", "unified"}}}}
+        }}, {"required", {"scene"}}, {"additionalProperties", false}},
+        {{"type", "object"}}, false,
+        [this](const Json& args, const CallContext&) {
+            const auto scene = args.at("scene").get<std::string>();
+            if (scene == "unified") create_unified_world_demo_graph();
+            else if (scene == "city") create_city_demo_graph();
+            else if (scene == "world") create_world_demo_graph();
+            else if (scene == "sdf") create_sdf_demo_graph();
+            else if (scene == "terrain") create_demo_graph();
+            else graph_ = graph::Graph{};
+            return Json{{"nodes", graph_.nodes().size()}, {"output_node", graph_.output_node()}};
+        },
+    });
+
+    out_registry.add({
+        "graph.set_output",
+        "Select the default node for cooking, preview and export.",
+        {{"type", "object"}, {"properties", {{"node_id", {{"type", "integer"}, {"minimum", 1}}}}},
+         {"required", {"node_id"}}, {"additionalProperties", false}},
+        {{"type", "object"}}, false,
+        [this](const Json& args, const CallContext&) {
+            const auto id = args.at("node_id").get<graph::NodeId>();
+            if (!graph_.find_node(id)) throw Error("NotFound", "Unknown output node");
+            graph_.set_output_node(id);
+            return Json{{"output_node", id}};
+        },
+    });
+
+    out_registry.add({
+        "graph.command",
+        "Run a Studio copilot command (English or French). Use help for commands. May replace the graph.",
+        {{"type", "object"}, {"properties", {{"command", {{"type", "string"}}}}},
+         {"required", {"command"}}, {"additionalProperties", false}},
+        {{"type", "object"}}, false,
+        [this](const Json& args, const CallContext&) {
+            bool changed = false;
+            const auto message = execute_copilot_command(args.at("command").get<std::string>(), &changed);
+            return Json{{"message", message}, {"changed", changed}, {"output_node", graph_.output_node()}};
+        },
+    });
+
+    out_registry.add({
         "graph.add_node",
-        "Adds a new procedural node to the graph and returns its assigned node id.",
+        "Add a node and select it as output. Use graph.list_operators for valid parameters. JSON parameters accept arrays or objects.",
         {{"type", "object"},
          {"properties",
           {{"type", {{"type", "string"}}},
@@ -511,6 +597,13 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
             const std::string name = args.value("name", std::string{});
             const float px = args.value("pos_x", 0.0f);
             const float py = args.value("pos_y", 0.0f);
+            if (const auto* def = registry_.find(type); def && args.contains("params")) {
+                for (const auto& entry : args["params"].items()) {
+                    if (std::none_of(def->params.begin(), def->params.end(),
+                                     [&](const auto& spec) { return spec.name == entry.key(); }))
+                        throw Error("InvalidArguments", "Unknown parameter for " + type + ": " + entry.key());
+                }
+            }
             const auto id = graph_.add_node(type, registry_, name, px, py);
             if (id == 0) {
                 throw Error("InvalidArguments", "Unknown operator type: " + type);
@@ -539,6 +632,9 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
         [this](const Json& args, const CallContext&) {
             const auto id = args.at("node_id").get<graph::NodeId>();
             const std::string param = args.at("param").get<std::string>();
+            const auto* node = graph_.find_node(id);
+            if (node && !node->params.contains(param))
+                throw Error("InvalidArguments", "Unknown parameter for " + node->type + ": " + param);
             if (!graph_.set_param(id, param, json_to_param_value(args.at("value")))) {
                 throw Error("NotFound", "Node not found: " + std::to_string(id));
             }
@@ -761,16 +857,120 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
     });
 
     out_registry.add({
+        "live_link.control",
+        "Start the local Unreal Live Link server (port 47821, or 0 for an available port), poll clients or stop.",
+        {{"type", "object"}, {"properties", {
+            {"action", {{"type", "string"}, {"enum", {"start", "poll", "stop"}}}},
+            {"port", {{"type", "integer"}, {"minimum", 0}, {"maximum", 65535}}}
+        }}, {"required", {"action"}}, {"additionalProperties", false}},
+        {{"type", "object"}}, false,
+        [this](const Json& args, const CallContext&) {
+            const auto action = args.at("action").get<std::string>();
+            if (action == "start") {
+                std::string err;
+                if (live_link_.is_running()) throw Error("LiveLinkError", "Server already started");
+                if (!live_link_.start(args.value("port", uint16_t{47821}), &err))
+                    throw Error("LiveLinkError", err);
+            } else if (action == "stop") {
+                live_link_.stop();
+            } else {
+                live_link_.poll(this);
+            }
+            return Json{{"running", live_link_.is_running()}, {"port", live_link_.bound_port()},
+                        {"clients", live_link_.client_count()}};
+        },
+    });
+
+    out_registry.add({
+        "io.inspect_scene_glb",
+        "List named material slots, textures and embedded images in a binary glTF scene before import.",
+        {{"type", "object"}, {"properties", {{"path", {{"type", "string"}, {"minLength", 1}}}}},
+         {"required", {"path"}}, {"additionalProperties", false}},
+        {{"type", "object"}}, true,
+        [](const Json& args, const CallContext&) {
+            io::GlbSceneInfo info;
+            std::string err;
+            if (!io::inspect_scene_glb(args.at("path").get<std::string>(), info, &err))
+                throw Error("FileError", err);
+            return Json{{"material_slots", info.material_slots}, {"textures", info.textures},
+                        {"embedded_images", info.embedded_images}};
+        },
+    });
+
+    out_registry.add({
+        "io.export_scene_glb",
+        "Export the complete viewport scene without a screenshot. Set publish to notify connected Live Link clients.",
+        {{"type", "object"}, {"properties", {
+            {"target_node", {{"type", "integer"}, {"minimum", 0}}},
+            {"path", {{"type", "string"}, {"minLength", 1}}},
+            {"terrain_stride", {{"type", "integer"}, {"minimum", 1}, {"maximum", 1024}}},
+            {"publish", {{"type", "boolean"}}},
+            {"scene_name", {{"type", "string"}}}
+        }}, {"required", {"path"}}, {"additionalProperties", false}},
+        {{"type", "object"}}, false,
+        [this](const Json& args, const CallContext&) {
+            const bool publish = args.value("publish", false);
+            if (publish && !live_link_.is_running()) throw Error("LiveLinkError", "Start Live Link before publishing");
+            const auto path = args.at("path").get<std::string>();
+            const auto report = cook(args.value("target_node", graph::NodeId{0}));
+            if (!report.ok) throw Error("CookError", report.error);
+            std::size_t vertices = 0, triangles = 0;
+            std::string err;
+            if (!viewport::Vulkan3DRenderer::export_scene_glb(report.output, eval_context(), path,
+                    args.value("terrain_stride", 2u), &vertices, &triangles, &err)) throw Error("FileError", err);
+            Json result{{"ok", true}, {"path", path}, {"vertices", vertices}, {"triangles", triangles}};
+            if (publish) {
+                live_link_.poll(this);
+                LiveLinkSceneUpdate update;
+                update.revision = ++revision_;
+                update.scene_name = args.value("scene_name", std::filesystem::path(path).stem().string());
+                update.glb_path = std::filesystem::absolute(path).string();
+                update.triangles = triangles;
+                if (report.output.city) update.buildings = report.output.city->buildings.size();
+                if (report.output.instances) update.instances = report.output.instances->count();
+                if (report.output.game_package && !report.output.game_package->manifest_path.empty())
+                    update.world_package_path = std::filesystem::absolute(report.output.game_package->manifest_path).string();
+                result["delivered"] = live_link_.broadcast_scene_update(update);
+                result["revision"] = update.revision;
+            }
+            return result;
+        },
+    });
+
+    out_registry.add({
         "graph.render_3d_view",
-        "Renders a true 3D perspective Vulkan + Slang screenshot (Lit / World Normals / Depth) headlessly to PNG for visual inspection by AI agents.",
+        "Render a PNG via Cyveyl or native Vulkan. Set auto_frame=false for manual target and distance. Time of day is 0 for day, 1 for sunset or 2 for night. Inspect backend and used_camera in the result.",
         {{"type", "object"},
          {"properties",
           {{"path", {{"type", "string"}}},
-           {"width", {{"type", "integer"}}},
-           {"height", {{"type", "integer"}}},
-           {"mode", {{"type", "integer"}}},
+           {"width", {{"type", "integer"}, {"minimum", 1}, {"maximum", 8192}}},
+           {"height", {{"type", "integer"}, {"minimum", 1}, {"maximum", 8192}}},
+           {"mode", {{"type", "integer"}, {"minimum", 0}, {"maximum", 2}}},
+           {"backend", {{"type", "string"}, {"enum", {"auto", "native", "cyveyl"}}}},
+           {"cyveyl_mode", {{"type", "string"}, {"enum", {"raster_pure", "raster_forward", "hybrid",
+                                                           "pathtrace_realtime", "pathtrace_offline"}}}},
+           {"pathtrace_spp", {{"type", "integer"}, {"minimum", 1}, {"maximum", 4096}}},
+           {"volumetric_fog", {{"type", "boolean"}}},
+           {"volumetric_clouds", {{"type", "boolean"}}},
            {"yaw_rad", {{"type", "number"}}},
            {"pitch_rad", {{"type", "number"}}},
+           {"enable_ddgi", {{"type", "boolean"}}},
+           {"enable_shadows", {{"type", "boolean"}}},
+           {"shadow_map_size", {{"type", "integer"}, {"minimum", 1}, {"maximum", 8192}}},
+           {"terrain_stride", {{"type", "integer"}, {"minimum", 1}, {"maximum", 1024}}},
+           {"auto_frame", {{"type", "boolean"}}},
+           {"target_x", {{"type", "number"}}},
+           {"target_y", {{"type", "number"}}},
+           {"target_z", {{"type", "number"}}},
+           {"target_y_bias", {{"type", "number"}}},
+           {"distance", {{"type", "number"}, {"exclusiveMinimum", 0}}},
+           {"distance_scale", {{"type", "number"}, {"exclusiveMinimum", 0}}},
+           {"fov_deg", {{"type", "number"}, {"exclusiveMinimum", 0}, {"exclusiveMaximum", 180}}},
+           {"near_plane", {{"type", "number"}, {"exclusiveMinimum", 0}}},
+           {"far_plane", {{"type", "number"}, {"exclusiveMinimum", 0}}},
+           {"time_of_day", {{"type", "integer"}, {"minimum", 0}, {"maximum", 2}}},
+           {"rain_wetness", {{"type", "number"}, {"minimum", 0}, {"maximum", 1}}},
+           {"export_glb", {{"type", "string"}}},
            {"target_node", {{"type", "integer"}}}}},
          {"required", {"path"}},
          {"additionalProperties", false}},
@@ -785,9 +985,42 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
             opts.width = args.value("width", 1024u);
             opts.height = args.value("height", 768u);
             opts.mode = args.value("mode", 0u);
+            const std::string backend_s = args.value("backend", std::string("auto"));
+            if (backend_s == "cyveyl") opts.backend = viewport::RenderBackend::Cyveyl;
+            else if (backend_s == "native") opts.backend = viewport::RenderBackend::NativeVulkan;
+            else opts.backend = viewport::RenderBackend::Auto;
+
+            const std::string cmode = args.value("cyveyl_mode", std::string("raster_pure"));
+            if (cmode == "raster_forward") opts.cyveyl_mode = viewport::CyveylMode::RasterForward;
+            else if (cmode == "hybrid") opts.cyveyl_mode = viewport::CyveylMode::Hybrid;
+            else if (cmode == "pathtrace_realtime") opts.cyveyl_mode = viewport::CyveylMode::PathTraceRealtime;
+            else if (cmode == "pathtrace_offline") opts.cyveyl_mode = viewport::CyveylMode::PathTraceOffline;
+            else opts.cyveyl_mode = viewport::CyveylMode::RasterPure;
+
+            opts.pathtrace_spp = args.value("pathtrace_spp", 8u);
+            opts.enable_volumetric_fog = args.value("volumetric_fog", false);
+            opts.enable_volumetric_clouds = args.value("volumetric_clouds", false);
             opts.camera.yaw_rad = args.value("yaw_rad", 0.65f);
             opts.camera.pitch_rad = args.value("pitch_rad", 0.45f);
-            opts.auto_frame = true;
+            opts.distance_scale = args.value("distance_scale", 1.0f);
+            opts.time_of_day = args.value("time_of_day", 0u);
+            opts.rain_wetness = args.value("rain_wetness", 0.0f);
+            opts.enable_ddgi = args.value("enable_ddgi", opts.enable_ddgi);
+            opts.enable_shadows = args.value("enable_shadows", opts.enable_shadows);
+            opts.shadow_map_size = args.value("shadow_map_size", opts.shadow_map_size);
+            opts.terrain_stride = args.value("terrain_stride", opts.terrain_stride);
+            opts.auto_frame = args.value("auto_frame", true);
+            opts.target_y_bias = args.value("target_y_bias", 0.0f);
+            auto& camera = opts.camera;
+            camera.target.x = args.value("target_x", camera.target.x);
+            camera.target.y = args.value("target_y", camera.target.y);
+            camera.target.z = args.value("target_z", camera.target.z);
+            camera.distance = args.value("distance", camera.distance);
+            camera.fov_deg = args.value("fov_deg", camera.fov_deg);
+            camera.near_plane = args.value("near_plane", camera.near_plane);
+            camera.far_plane = args.value("far_plane", camera.far_plane);
+            if (camera.near_plane >= camera.far_plane)
+                throw Error("InvalidArguments", "near_plane must be smaller than far_plane");
 
             std::vector<uint8_t> rgba;
             const auto st = viewport::Vulkan3DRenderer::render_scene_rgba8(report.output, eval_context(), opts, rgba);
@@ -798,11 +1031,24 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
             if (!write_png_rgba8(out_path, st.width, st.height, rgba.data(), &err)) {
                 throw Error("FileError", err);
             }
-            return Json{
+            Json res{
                 {"ok", true},
                 {"path", out_path},
                 {"width", st.width},
                 {"height", st.height},
+                {"backend", st.backend_name},
+                {"cache_hit", st.cache_hit},
+                {"bound_pbr_textures", st.bound_pbr_textures},
+                {"used_camera", {
+                    {"target", {st.used_camera.target.x, st.used_camera.target.y, st.used_camera.target.z}},
+                    {"distance", st.used_camera.distance}, {"fov_deg", st.used_camera.fov_deg},
+                    {"yaw_rad", st.used_camera.yaw_rad}, {"pitch_rad", st.used_camera.pitch_rad},
+                    {"near_plane", st.used_camera.near_plane}, {"far_plane", st.used_camera.far_plane},
+                }},
+                {"used_cyveyl", st.used_cyveyl},
+                {"cyveyl_mode", st.cyveyl_mode_name},
+                {"used_ray_tracing", st.used_ray_tracing},
+                {"cyprisme_meshlets", st.cyprisme_meshlets},
                 {"vertices", st.vertices},
                 {"triangles", st.triangles},
                 {"instances_submitted", st.instances_submitted},
@@ -811,7 +1057,18 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
                 {"used_indirect_instancing", st.used_indirect_instancing},
                 {"gpu_ms", st.gpu_ms},
                 {"mode", opts.mode},
+                {"time_of_day", opts.time_of_day},
+                {"rain_wetness", opts.rain_wetness},
             };
+            const std::string glb_out = args.value("export_glb", std::string{});
+            if (!glb_out.empty()) {
+                std::size_t gv = 0, gt = 0;
+                if (!viewport::Vulkan3DRenderer::export_scene_glb(report.output, eval_context(), glb_out, args.value("terrain_stride", 2u), &gv, &gt, &err)) {
+                    throw Error("FileError", err);
+                }
+                res["exported_glb"] = {{"path", glb_out}, {"vertices", gv}, {"triangles", gt}};
+            }
+            return res;
         },
     });
 }

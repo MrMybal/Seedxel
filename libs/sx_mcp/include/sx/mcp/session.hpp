@@ -4,6 +4,8 @@
 #include "sx/gpu/vulkan_context.hpp"
 #include "sx/graph/graph.hpp"
 
+#include "sx/mcp/live_link.hpp"
+
 #include <cymcp/mcp.hpp>
 
 #include <string>
@@ -41,6 +43,9 @@ public:
     graph::EvalContext eval_context() const;
     graph::CookReport cook(graph::NodeId target = 0);
 
+    // The local SDK and stdio server share the same operation contracts and session state.
+    cymcp::Registry& operations() { return operations_; }
+
     // Registers all Seedxel AI/MCP operations into a CyMCPSDK Registry.
     void register_mcp_operations(cymcp::Registry& out_registry);
 
@@ -49,6 +54,9 @@ private:
     gpu::SlangCompiler slang_;
     graph::OperatorRegistry registry_;
     graph::Graph graph_;
+    LiveLinkServer live_link_;
+    uint64_t revision_ = 0;
+    cymcp::Registry operations_{cymcp::Policy::allow_all()};
 };
 
 nlohmann::json cook_report_to_json(const graph::CookReport& report);

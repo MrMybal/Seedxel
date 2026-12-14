@@ -206,3 +206,61 @@ bool USeedxelPackageImporter::ImportPackageToActor(ASeedxelWorldActor* TargetAct
         CollidersSpawned, HismCellsSpawned, InstancesSpawned, TargetActor->ImportedSmartObjects.Num());
     return true;
 }
+
+bool USeedxelPackageImporter::InspectMultiMaterialGLB(const FString& GlbPath,
+                                                      TArray<FString>& OutMaterialSlots,
+                                                      FString& OutSummary)
+{
+    OutMaterialSlots.Reset();
+    TArray<uint8> Bytes;
+    if (!FFileHelper::LoadFileToArray(Bytes, *GlbPath) || Bytes.Num() < 28)
+    {
+        OutSummary = FString::Printf(TEXT("Failed to read GLB file: %s"), *GlbPath);
+        return false;
+    }
+
+    const uint32* Header = reinterpret_cast<const uint32*>(Bytes.GetData());
+    if (Header[0] != 0x46546C67u || Header[1] != 2u)
+    {
+        OutSummary = TEXT("Not a valid binary glTF 2.0 (.glb) file.");
+        return false;
+    }
+
+    const uint32 JsonLen = Header[3];
+    const uint32 JsonTag = Header[4];
+    if (JsonTag != 0x4E4F534Au || Bytes.Num() < static_cast<int32>(20u + JsonLen))
+    {
+        OutSummary = TEXT("GLB missing valid JSON chunk.");
+        return false;
+    }
+
+    FUTF8ToTCHAR Converter(reinterpret_cast<const ANSICHAR*>(Bytes.GetData() + 20), static_cast<int32>(JsonLen));
+    const FString JsonStr(Converter.Length(), Converter.Get());
+    TSharedPtr<FJsonObject> Root;
+    TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(JsonStr);
+    if (!FJsonSerializer::Deserialize(Reader, Root) || !Root.IsValid())
+    {
+        OutSummary = TEXT("Failed to parse glTF JSON chunk.");
+        return false;
+    }
+
+    const TArray<TSharedPtr<FJsonValue>>* Mats = nullptr;
+    if (Root->TryGetArrayField(TEXT("materials"), Mats) && Mats)
+    {
+        for (const TSharedPtr<FJsonValue>& MVal : *Mats)
+        {
+            const TSharedPtr<FJsonObject> MObj = MVal->AsObject();
+            if (MObj.IsValid())
+            {
+                FString Name;
+                if (MObj->TryGetStringField(TEXT("name"), Name))
+                {
+                    OutMaterialSlots.Add(Name);
+                }
+            }
+        }
+    }
+
+    OutSummary = FString::Printf(TEXT("Valid Seedxel glTF 2.0 GLB with %d named PBR material slots."), OutMaterialSlots.Num());
+    return true;
+}

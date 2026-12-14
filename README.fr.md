@@ -34,10 +34,11 @@ Les mêmes outils permettent de créer un paysage hivernal. La démo d’hydrolo
 
 [![Cours d’eau et lacs de la démonstration hivernale](Documentation/DocData/assets/winter.png)](Documentation/DocData/assets/winter.png)
 
-- **Terrains et volumes** — Générez des champs de hauteur et simulez leur érosion avec Vulkan et Slang. Sculptez des masques ou formez des grottes et des arches avec des champs de distance signée.
-- **Villes et végétation** — Générez des routes, bâtiments modulaires, plans de pièces, données de navigation, peuplements végétaux et détails de surface.
-- **Échanges** — Exportez les altitudes en EXR, les maillages en GLB et un monde découpé en cellules pour le plugin indépendant SeedxelUE.
-- **Automatisation** — Exécutez les graphes avec la CLI, MCP sur les flux standard ou Python. Générez des échantillons puis entraînez un modèle d’érosion avec les scripts fournis.
+- **Terrains et volumes** — Simulez l’érosion du sol et du socle rocheux, faites apparaître les strates et les éboulis et générez des cascades. Peignez des masques dans la vue 3D, chargez le terrain par tuiles ou sculptez des grottes avec des champs de distance signée.
+- **Villes et paysages** — Tracez des routes ou générez des réseaux avec ronds-points, viaducs, tunnels, voies ferrées et quais. Appliquez des règles CGA aux îlots et aux façades modulaires percées de portes et fenêtres. Placez des fermes, des pylônes et des arbres à plusieurs niveaux de détail.
+- **Rendu et simulation** — Visualisez la scène avec Vulkan ou le moteur optionnel Cyveyl, réglez la lumière et la pluie, puis simulez la circulation, la foule, les fluides, les tissus ou la fracturation. Exportez les animations en USD et en textures d’animation de sommets.
+- **Échanges** — Importez des fichiers FBX et Blender, échangez des maillages GLB, OBJ et USDA et exportez des cartes EXR ou une scène GLB avec textures PBR. Envoyez les mises à jour au plugin Unreal Engine 5.5+ par Live Link sur `127.0.0.1:47821`.
+- **Automatisation** — Lancez `seedxel-cli mcp` sur les flux standard ou appelez `session.invoke("graph.list_operators")` dans le SDK Python. Le [guide des agents](Documentation/Documentation.html#/fr/automation) couvre l’édition, le rendu et Live Link. Le [guide Python](Documentation/Documentation.html#/fr/python) explique comment utiliser les modèles facultatifs.
 
 ---
 

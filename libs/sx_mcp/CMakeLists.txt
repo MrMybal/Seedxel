@@ -1,5 +1,6 @@
 add_library(sx_mcp STATIC
     src/session.cpp
+    src/live_link.cpp
 )
 add_library(Seedxel::Mcp ALIAS sx_mcp)
 
@@ -20,5 +21,8 @@ target_link_libraries(sx_mcp PUBLIC
     CyMCP::Core
     CyMCP::MCP
 )
+if(WIN32)
+    target_link_libraries(sx_mcp PUBLIC ws2_32)
+endif()
 
 seedxel_apply_warnings(sx_mcp)

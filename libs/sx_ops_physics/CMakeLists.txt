@@ -8,6 +8,7 @@ target_include_directories(sx_ops_physics PUBLIC
 )
 target_link_libraries(sx_ops_physics PUBLIC
     Seedxel::Graph
+    Seedxel::Io
 )
 
 if(SEEDXEL_HAS_CYPHYS AND TARGET Cyphys::Runtime)

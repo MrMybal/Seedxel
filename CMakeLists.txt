@@ -26,6 +26,7 @@ option(SEEDXEL_ENABLE_HTTP_MCP "Enable CyMCPSDK HTTP/AI/Local modules when libcu
 option(SEEDXEL_WITH_CYSKALYR "Enable read-only CySkalyr SIMD math adapter" ON)
 option(SEEDXEL_WITH_CYPHYS "Enable read-only Cyphys physics & destruction adapter" ON)
 option(SEEDXEL_WITH_CYPRISM "Enable read-only Cyprism meshlet adapter" ON)
+option(SEEDXEL_WITH_CYVEYL "Enable read-only Cyveyl 2.4.0 AAA Vulkan/OpenPBR/PathTracing renderer backend" ON)
 option(SEEDXEL_WITH_CYVEKYR "Enable read-only CyVekyr navigation adapter" ON)
 option(SEEDXEL_WITH_CYKINE "Enable read-only CyKine skeletal animation adapter" ON)
 option(SEEDXEL_WITH_CYNNL "Enable read-only CyNNL neural training & inference adapter" ON)
@@ -106,6 +107,20 @@ seedxel_add_slang_shader(
 )
 seedxel_add_slang_shader(
     TARGET seedxel_shaders
+    SOURCE "${PROJECT_SOURCE_DIR}/shaders/sky_dome.slang"
+    ENTRY vertexMain
+    OUTPUT "${CMAKE_BINARY_DIR}/shaders/sky_dome.vert.spv"
+    EXTRA_ARGS -matrix-layout-column-major
+)
+seedxel_add_slang_shader(
+    TARGET seedxel_shaders
+    SOURCE "${PROJECT_SOURCE_DIR}/shaders/sky_dome.slang"
+    ENTRY fragmentMain
+    OUTPUT "${CMAKE_BINARY_DIR}/shaders/sky_dome.frag.spv"
+    EXTRA_ARGS -matrix-layout-column-major
+)
+seedxel_add_slang_shader(
+    TARGET seedxel_shaders
     SOURCE "${PROJECT_SOURCE_DIR}/shaders/viewport_3d.slang"
     ENTRY vertexMain
     OUTPUT "${CMAKE_BINARY_DIR}/shaders/viewport_3d.vert.spv"
@@ -144,6 +159,12 @@ seedxel_add_slang_shader(
     SOURCE "${PROJECT_SOURCE_DIR}/shaders/instance_cull.slang"
     ENTRY computeMain
     OUTPUT "${CMAKE_BINARY_DIR}/shaders/instance_cull.comp.spv"
+)
+seedxel_add_slang_shader(
+    TARGET seedxel_shaders
+    SOURCE "${PROJECT_SOURCE_DIR}/shaders/bloom_post.slang"
+    ENTRY computeMain
+    OUTPUT "${CMAKE_BINARY_DIR}/shaders/bloom_post.comp.spv"
 )
 
 # --- Applications ---

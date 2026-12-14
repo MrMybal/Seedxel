@@ -33,6 +33,21 @@ bool write_png_rgba8(const std::string& path,
     return true;
 }
 
+bool encode_png_rgba8(uint32_t width,
+                      uint32_t height,
+                      const uint8_t* rgba,
+                      std::vector<uint8_t>& out_png) {
+    if (!rgba || width == 0 || height == 0) return false;
+    out_png.clear();
+    auto writer = [](void* ctx, void* data, int size) {
+        auto* dst = static_cast<std::vector<uint8_t>*>(ctx);
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        dst->insert(dst->end(), bytes, bytes + size);
+    };
+    const int stride = static_cast<int>(width * 4u);
+    return stbi_write_png_to_func(writer, &out_png, static_cast<int>(width), static_cast<int>(height), 4, rgba, stride) != 0;
+}
+
 bool write_pfm_f32(const std::string& path,
                    uint32_t width,
                    uint32_t height,

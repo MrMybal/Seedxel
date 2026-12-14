@@ -7,15 +7,35 @@
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
+#include <mutex>
 
 namespace nb = nanobind;
 
 namespace {
 
+std::string json_text(const nb::object& obj) {
+    return nb::cast<std::string>(nb::module_::import_("json").attr("dumps")(obj));
+}
+
+nb::object json_object(const cymcp::Json& value) {
+    return nb::module_::import_("json").attr("loads")(value.dump());
+}
+
+cymcp::Json invoke_operation(sx::mcp::Session& session, const std::string& name, const cymcp::Json& args) {
+    // Let Python workers (including an in-process HTTP server) make progress
+    // during a cook. Serialize access to the shared Vulkan dispatch table.
+    static std::mutex operations_mutex;
+    nb::gil_scoped_release release;
+    std::lock_guard lock(operations_mutex);
+    return session.operations().invoke(name, args);
+}
+
 sx::graph::ParamValue py_to_param(const nb::object& obj) {
     if (nb::isinstance<nb::bool_>(obj)) return nb::cast<bool>(obj);
     if (nb::isinstance<nb::int_>(obj)) return nb::cast<int64_t>(obj);
     if (nb::isinstance<nb::float_>(obj)) return nb::cast<double>(obj);
+    if (nb::isinstance<nb::dict>(obj) || nb::isinstance<nb::list>(obj) || nb::isinstance<nb::tuple>(obj))
+        return json_text(obj);
     return nb::cast<std::string>(nb::str(obj));
 }
 
@@ -23,6 +43,11 @@ sx::graph::ParamValue py_to_param(const nb::object& obj) {
 
 NB_MODULE(seedxel, m) {
     m.doc() = "Seedxel procedural world creation engine (C++20 / Vulkan 1.3 / Slang / Zero-Copy NumPy & DLPack)";
+
+    // Release the shared GPU renderer while the interpreter and driver DLLs
+    // are still alive. The C runtime exit handler can run too late for a .pyd.
+    nb::module_::import_("atexit").attr("register")(
+        nb::cpp_function(&sx::viewport::Vulkan3DRenderer::shutdown_backends));
 
     nb::class_<sx::mcp::Session>(m, "Session")
         .def(nb::init<>())
@@ -42,6 +67,13 @@ NB_MODULE(seedxel, m) {
             };
             return j.dump();
         })
+        .def("describe", [](sx::mcp::Session& s) {
+            return json_object(s.operations().describe());
+        }, "Return all Seedxel operation definitions and schemas.")
+        .def("invoke", [](sx::mcp::Session& s, const std::string& name, const nb::dict& arguments) {
+            return json_object(invoke_operation(s, name, cymcp::Json::parse(json_text(arguments))));
+        }, nb::arg("name"), nb::arg("arguments") = nb::dict(), "Call a Seedxel operation with MCP arguments.")
+        .def("create_unified_world_demo_graph", &sx::mcp::Session::create_unified_world_demo_graph)
         .def("create_demo_graph", &sx::mcp::Session::create_demo_graph)
         .def("create_world_demo_graph", &sx::mcp::Session::create_world_demo_graph)
         .def("create_city_demo_graph", &sx::mcp::Session::create_city_demo_graph)
@@ -53,23 +85,14 @@ NB_MODULE(seedxel, m) {
                                   uint32_t mode,
                                   float yaw_rad,
                                   float pitch_rad,
-                                  uint64_t target) {
-            const auto report = s.cook(target);
-            if (!report.ok) throw std::runtime_error(report.error);
-            sx::viewport::Render3DOptions opts;
-            opts.width = width;
-            opts.height = height;
-            opts.mode = mode;
-            opts.camera.yaw_rad = yaw_rad;
-            opts.camera.pitch_rad = pitch_rad;
-            std::vector<uint8_t> rgba;
-            const auto st = sx::viewport::Vulkan3DRenderer::render_scene_rgba8(report.output, s.eval_context(), opts, rgba);
-            if (!st.ok) throw std::runtime_error(st.error);
-            std::string err;
-            if (!sx::write_png_rgba8(path, st.width, st.height, rgba.data(), &err)) throw std::runtime_error(err);
-            return nlohmann::json{{"ok", true}, {"path", path}, {"triangles", st.triangles}, {"gpu_ms", st.gpu_ms}}.dump();
+                                  uint64_t target, const nb::kwargs& options) {
+            auto args = cymcp::Json::parse(json_text(options));
+            args.update({{"path", path}, {"width", width}, {"height", height}, {"mode", mode},
+                         {"yaw_rad", yaw_rad}, {"pitch_rad", pitch_rad}});
+            if (!args.contains("target_node")) args["target_node"] = target;
+            return invoke_operation(s, "graph.render_3d_view", args).dump();
         }, nb::arg("path"), nb::arg("width") = 1024, nb::arg("height") = 768, nb::arg("mode") = 0,
-           nb::arg("yaw_rad") = 0.65f, nb::arg("pitch_rad") = 0.45f, nb::arg("target") = 0)
+           nb::arg("yaw_rad") = 0.65f, nb::arg("pitch_rad") = 0.45f, nb::arg("target") = 0, nb::arg("options"))
         .def("add_node", [](sx::mcp::Session& s,
                             const std::string& type,
                             const std::string& name,

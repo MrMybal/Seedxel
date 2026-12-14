@@ -5,7 +5,7 @@ description: Écrivez un aperçu du terrain et entraînez un petit modèle d’�
 section: Guide d’utilisation
 parent: automation
 order: 6
-sourceRevision: 1
+sourceRevision: 2
 ---
 
 ## Créer un aperçu {#preview}
@@ -28,6 +28,27 @@ print(session.render_preview("height.png", viz_mode=1))
 
 Ouvrez `height.png` pour voir la carte d’altitude. `session.graph_json()` renvoie le graphe modifiable sous forme de texte et `session.load_graph_json(text)` le restaure. Avec NumPy, `session.heightfield_array("height")` expose un tableau de flottants en lecture seule, indexé par ligne et colonne. Faites une copie avant de le modifier.
 
+## Utiliser les opérations MCP en Python {#operations}
+
+Reprenez la session précédente. Le SDK appelle les mêmes opérations dans le processus Python. `describe()` renvoie leurs schémas et `invoke()` renvoie un objet Python.
+
+```python
+session.create_unified_world_demo_graph()
+tools = session.describe()
+operators = session.invoke("graph.list_operators")["operators"]
+report = session.invoke("graph.cook")
+if not report["ok"]:
+    raise RuntimeError(report["error"])
+print(report["city"]["districts"], report["curves"]["rail"])
+view = session.invoke("graph.render_3d_view", {
+    "path": "sunset.png", "backend": "native", "time_of_day": 1,
+    "rain_wetness": 0.4, "terrain_stride": 2
+})
+print(view["backend"], view["used_camera"])
+```
+
+Si vous utilisez déjà `session.render_3d_view()`, cette méthode renvoie toujours le résultat en texte JSON et accepte les nouveaux réglages par arguments nommés. Consultez le [guide des agents](doc:automation#world) pour les branches et Live Link.
+
 ## Entraîner un modèle d’érosion {#train}
 
 Lancez cet exemple à la racine du projet, avec la CLI dans le PATH. Le script d’entraînement lit directement les échantillons générés et fonctionne sans l’extension Python.
@@ -39,3 +60,11 @@ seedxel-cli infer model.sxnn.json --out prediction.png --seed 9999
 ```
 
 Vérifiez la présence de `samples/training_patches.bin` avant l’entraînement. Consultez `training_metrics.jsonl` à côté du modèle pour comparer les erreurs d’entraînement et de validation à chaque époque. Ce petit jeu de données sert à découvrir le parcours. Comparez les prédictions à l’érosion sur des terrains inédits avant de les exploiter.
+
+## Utiliser un script local {#workers}
+
+Partez de la racine du projet ou du paquet, ou indiquez des chemins absolus pour `worker_script`, `trainer_script` et `python_exe`. Utilisez uniquement des scripts et des modèles de confiance. Reliez `ai.generate_dataset` à `ai.train_external` et indiquez dans `model_out` un chemin accessible en écriture pour le fichier `.sxnn.json`. Passez ce chemin dans `model_path` sur un nœud `ai.neural_infer` relié à un terrain. L’entraînement utilise PyTorch si disponible et une régression linéaire sinon. L’option `onnx_out` nécessite l’exporteur ONNX de PyTorch.
+
+Le nœud `ai.generative_bridge` indique le moteur utilisé dans `metadata.genai_backend` et les détails dans `genai_notes`. Pour `heightfield_superres`, choisissez `onnx_external`, reliez un champ de hauteur et installez NumPy, ONNX Runtime et OpenEXR 3.3 ou ultérieur. Le modèle doit accepter un seul tenseur float32 de forme `[1, 1, H, W]` et produire une carte agrandie selon `scale_factor`. Le modèle issu de l’entraînement sur les échantillons de terrain utilise un autre format d’entrée.
+
+Pour `mesh_asset_gen` ou `texture_pbr_gen`, choisissez `python_worker` pour la génération locale ou `http_local` pour un service compatible avec `/generate_glb` ou `/sdapi/v1/txt2img`. Si le script échoue, vérifiez quel générateur de secours a produit le résultat avant de l’utiliser.

@@ -9,9 +9,12 @@ target_include_directories(sx_gpu PUBLIC
 )
 target_link_libraries(sx_gpu PUBLIC
     Seedxel::Core
-    volk::volk
+    ${SEEDXEL_VOLK_TARGET}
     seedxel_vma
 )
+if(SEEDXEL_HAS_CYVEYL)
+    target_compile_definitions(sx_gpu PRIVATE SEEDXEL_HAS_CYVEYL=1)
+endif()
 target_compile_definitions(sx_gpu PRIVATE
     SEEDXEL_DEFAULT_SLANGC_PATH="${SLANGC_EXECUTABLE}"
     SEEDXEL_DEFAULT_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders"

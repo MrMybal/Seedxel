@@ -34,10 +34,11 @@ The same terrain tools can produce a winter landscape. The hydrology demo routes
 
 [![Channels and lakes in the winter terrain demo](Documentation/DocData/assets/winter.png)](Documentation/DocData/assets/winter.png)
 
-- **Terrain and volumes** — Generate and erode heightfields with Vulkan and Slang, sculpt masks, or build caves and arches with signed distance fields.
-- **Cities and vegetation** — Generate roads, modular buildings, room layouts, navigation data, plant distributions and small surface details.
-- **Interchange** — Write EXR elevation maps, GLB meshes and segmented world data for the separate SeedxelUE plugin.
-- **Automation** — Run graphs through the CLI, MCP over stdio or Python. Generate training samples and fit an erosion model with the included scripts.
+- **Terrain and volumes** — Simulate erosion in soil and bedrock, expose rock strata and talus, and generate waterfalls. Paint masks in the viewport, stream terrain tiles or sculpt caves with signed distance fields.
+- **Cities and landscapes** — Draw roads or generate networks with roundabouts, viaducts, tunnels, railways and quays. Apply CGA rules to city blocks and modular façades with door and window openings. Place farms, pylons and trees with several levels of detail.
+- **Rendering and simulation** — Inspect a scene with native Vulkan or optional Cyveyl, adjust the light and rain, and simulate traffic, crowds, fluids, cloth or fracture. Export animated USD and vertex animation textures.
+- **Interchange** — Read FBX and Blender files, exchange GLB, OBJ and USDA meshes, and export EXR maps or a GLB scene with PBR textures. Send scene updates to the Unreal Engine 5.5+ plugin over Live Link on `127.0.0.1:47821`.
+- **Automation** — Launch `seedxel-cli mcp` over stdio or call `session.invoke("graph.list_operators")` in the Python SDK. The [agent guide](Documentation/Documentation.html#/en/automation) covers editing, rendering and Live Link. The [Python guide](Documentation/Documentation.html#/en/python) covers the optional model workers.
 
 ---
 

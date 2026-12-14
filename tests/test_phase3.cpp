@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 
@@ -101,17 +102,70 @@ void test_fracture_and_rbd_destruction() {
         if (dist > 0.25f) ++moved_pieces;
         if (p.is_static_anchor && dist < 1e-4f) ++anchored_standing;
     }
-    require(moved_pieces > 5, "Dynamic fractured pieces must displace under blast + gravity");
+    require(moved_pieces > 5,
+            "Dynamic fractured pieces must displace under blast + gravity (moved=" + std::to_string(moved_pieces) +
+                ", broken=" + std::to_string(ds.broken_constraint_count()) + "/" + std::to_string(ds.constraints.size()) +
+                ", pieces=" + std::to_string(ds.pieces.size()) + ")");
     require(anchored_standing > 0, "Static foundation anchor pieces must remain standing");
 
     const auto ruins_glb = (std::filesystem::temp_directory_path() / "seedxel_phase3_ruins.glb").string();
     std::string err;
     require(sx::io::write_mesh_glb(ruins_glb, *ds.baked_ruins_mesh, &err), "Ruins GLB export failed: " + err);
 
-    std::cout << "[PASS] Voronoi/Block Fracture & RBD Destruction (Pieces=" << ds.pieces.size()
+    // Verify advanced 3D Voronoi fracture telemetry (interior cut relief, convex hulls, bent rebar, dynamic re-fracture!)
+    require(ds.interior_cut_triangles > 200u, "Expected rough interior fracture cut triangles > 200");
+    require(ds.rebar_bar_count > 0u, "Concrete fracture must emit exposed bent steel rebar rods");
+    require(!ds.pieces[0].convex_hull_points.empty(), "Each Voronoi shard must expose convex_hull_points for UE5 Chaos");
+#ifdef SEEDXEL_HAS_CYPHYS
+    require(ds.impact_refracture_events > 0u,
+            "Dynamic CyPhys RBD collapse must trigger >= 1 mid-sim impact re-fracture event");
+#endif
+
+    // Verify Animated OpenUSD (.usda TimeSamples) + UE5 Rigid-Body VAT Pack exporter!
+    const auto anim_prefix = (std::filesystem::temp_directory_path() / "seedxel_phase3_rbd").string();
+    const auto n_exp = session.graph().add_node("physics.export_destruction_anim", session.registry(), "ExportAnim");
+    session.graph().set_param(n_exp, "output_prefix", anim_prefix);
+    session.graph().connect(n_destr, 0, n_exp, 0);
+    const auto exp_rep = session.cook(n_exp);
+    require(exp_rep.ok, "physics.export_destruction_anim failed: " + exp_rep.error);
+    const std::string usda_path = exp_rep.output.metadata.at("exported_anim_usda");
+    const std::string vat_pos = exp_rep.output.metadata.at("exported_vat_pos");
+    const std::string vat_rot = exp_rep.output.metadata.at("exported_vat_rot");
+    const std::string vat_meta = exp_rep.output.metadata.at("exported_vat_meta");
+    const std::string vat_glb = exp_rep.output.metadata.at("exported_vat_rest_glb");
+    require(std::filesystem::exists(usda_path) && std::filesystem::file_size(usda_path) > 5000u, "Animated USD missing");
+    require(std::filesystem::exists(vat_pos) && std::filesystem::exists(vat_rot) &&
+                std::filesystem::exists(vat_meta) && std::filesystem::exists(vat_glb),
+            "UE5 VAT pack files missing");
+    {
+        std::ifstream uf(usda_path);
+        std::string hdr(512, '\0');
+        uf.read(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        require(hdr.find("startTimeCode = 0") != std::string::npos && hdr.find("endTimeCode") != std::string::npos,
+                "Animated USD must contain TimeSamples header");
+    }
+
+    // Verify all 3 additional Material Fracture patterns (anisotropic wood splinters, radial spiderweb glass, running-bond brick)
+    // plus direct arbitrary PolyMesh fracture (use_input_mesh = 1)!
+    for (const std::string& mat_mode : {std::string("wood"), std::string("glass"), std::string("brick")}) {
+        const auto n_mf = session.graph().add_node("physics.material_fracture", session.registry(), "MF_" + mat_mode);
+        session.graph().set_param(n_mf, "material", mat_mode);
+        session.graph().set_param(n_mf, "piece_count", int64_t{48});
+        session.graph().set_param(n_mf, "use_input_mesh", int64_t{mat_mode == "wood" ? 1 : 0});
+        session.graph().connect(mat_mode == "wood" ? n_destr : city_rep.target_node, 0, n_mf, 0);
+        const auto mf_rep = session.cook(n_mf);
+        require(mf_rep.ok && mf_rep.output.destruction && mf_rep.output.destruction->pieces.size() >= 12u &&
+                    mf_rep.output.destruction->interior_cut_triangles > 40u,
+                "physics.material_fracture failed for material=" + mat_mode + ": " + mf_rep.error);
+    }
+
+    std::cout << "[PASS] 3D Voronoi Material Fracture & Dynamic RBD (Pieces=" << ds.pieces.size()
               << ", BrokenConstraints=" << ds.broken_constraint_count() << "/" << ds.constraints.size()
+              << ", DynamicReFractures=" << ds.impact_refracture_events
+              << ", InteriorCutTris=" << ds.interior_cut_triangles
+              << ", RebarRods=" << ds.rebar_bar_count
               << ", Displaced=" << moved_pieces << ", Debris=" << ds.debris_positions.size()
-              << ", RuinsMesh=" << ds.baked_ruins_mesh->triangle_count() << " tris)\n";
+              << ", RuinsMesh=" << ds.baked_ruins_mesh->triangle_count() << " tris + Animated USD & UE5 VAT)\n";
 }
 
 } // namespace

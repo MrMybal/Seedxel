@@ -22,6 +22,35 @@ enum class BuildingZone : uint8_t {
     Residential = 2,
     Industrial = 3,
     Park = 4,
+    Historic = 5,
+};
+
+enum class BuildingFootprintShape : uint8_t {
+    Rectangular = 0,
+    LShape = 1,
+    UShapeCourtyard = 2,
+    Cylindrical = 3,
+    SteppedTower = 4,
+    IndustrialHall = 5,
+    Polygonal = 6,
+};
+
+enum class RoofStyle : uint8_t {
+    FlatParapet = 0,
+    Gable = 1,
+    Hip = 2,
+    Mansard = 3,
+    DomeCrown = 4,
+    Sawtooth = 5,
+};
+
+enum class CivicLandmarkKind : uint8_t {
+    None = 0,
+    Cathedral = 1,
+    CityHall = 2,
+    Stadium = 3,
+    TrainStation = 4,
+    ConstructionSite = 5,
 };
 
 enum class RoomType : uint8_t {
@@ -65,6 +94,7 @@ struct RoomSpec {
     float height_m = 3.0f;
     std::vector<uint32_t> connected_rooms;
     std::vector<InteriorFurniture> furniture;
+    std::vector<Vec3f> polygon; // Exact polygon-clipped room boundary in world XZ (walkable corners!)
 
     float area_m2() const { return (max_x - min_x) * (max_z - min_z); }
     Vec3f local_center(float floor_y) const {
@@ -91,6 +121,20 @@ struct ModularPlacement {
 struct BuildingSpec {
     uint32_t id = 0;
     BuildingZone zone = BuildingZone::Residential;
+    BuildingFootprintShape shape = BuildingFootprintShape::Rectangular;
+    RoofStyle roof_style = RoofStyle::FlatParapet;
+    CivicLandmarkKind civic_kind = CivicLandmarkKind::None;
+    uint32_t district_id = 0;
+    uint32_t block_id = 0;
+    uint32_t parcel_id = 0;
+    bool is_corner = false;
+    bool is_landmark = false;
+    bool has_balconies = false;
+    bool has_ground_arcades = false;
+    bool has_dormers = false;
+    bool has_corner_turret = false;
+    float wing_ratio = 0.55f;
+    uint32_t setback_floors = 0;
     Vec3f center{0.0f, 0.0f, 0.0f}; // World center on ground
     float yaw_rad = 0.0f;           // Rotation so local +Z faces the street!
     float width_m = 12.0f;          // Along street frontage (local X)
@@ -102,8 +146,42 @@ struct BuildingSpec {
     std::vector<OpeningSpec> exterior_openings;
     std::vector<FloorPlan> floorplans;
     std::vector<ModularPlacement> placements;
+    std::vector<Vec3f> footprint_polygon; // Optional exact world-space CCW polygon (wall-to-wall Haussmann / chamfered lots)
 
     Vec3f local_to_world(const Vec3f& local) const;
+};
+
+struct UrbanDistrict {
+    uint32_t id = 0;
+    BuildingZone zone = BuildingZone::Residential;
+    Vec3f center{0.0f, 0.0f, 0.0f};
+    float radius_m = 120.0f;
+    std::string name;
+};
+
+struct CityBlock {
+    uint32_t id = 0;
+    uint32_t district_id = 0;
+    BuildingZone zone = BuildingZone::Residential;
+    std::vector<Vec3f> polygon;
+    Vec3f centroid{0.0f, 0.0f, 0.0f};
+    float area_m2 = 0.0f;
+    float target_elevation = 0.0f;
+    bool is_park = false;
+};
+
+struct CityParcel {
+    uint32_t id = 0;
+    uint32_t block_id = 0;
+    uint32_t district_id = 0;
+    BuildingZone zone = BuildingZone::Residential;
+    Vec3f center{0.0f, 0.0f, 0.0f};
+    float yaw_rad = 0.0f;
+    float width_m = 12.0f;
+    float depth_m = 12.0f;
+    bool is_corner = false;
+    bool has_courtyard = false;
+    std::vector<Vec3f> polygon; // Optional exact world-space CCW parcel polygon
 };
 
 struct StreetProp {
@@ -112,9 +190,45 @@ struct StreetProp {
     float yaw_rad = 0.0f;
 };
 
+struct WaterfrontPier {
+    Vec3f start{0.0f, 0.0f, 0.0f};
+    Vec3f end{0.0f, 0.0f, 0.0f};
+    float width_m = 5.0f;
+    bool has_lighthouse = false;
+};
+
+struct AgriculturalField {
+    uint32_t id = 0;
+    std::vector<Vec3f> polygon;
+    Vec3f centroid{0.0f, 0.0f, 0.0f};
+    uint8_t crop_type = 0; // 0=GoldenWheat, 1=PloughedEarth, 2=GreenPasture, 3=TerracedVineyard, 4=Orchard
+    float row_yaw_rad = 0.0f;
+    bool is_vineyard = false;
+};
+
+struct PowerPylon {
+    Vec3f pos{0.0f, 0.0f, 0.0f};
+    float yaw_rad = 0.0f;
+    float height_m = 22.0f;
+};
+
+struct WaterfallFeature {
+    Vec3f top_pos{0.0f, 0.0f, 0.0f};
+    Vec3f bottom_pos{0.0f, 0.0f, 0.0f};
+    float width_m = 8.0f;
+    float drop_m = 10.0f;
+};
+
 struct CityLayout {
+    std::vector<UrbanDistrict> districts;
+    std::vector<CityBlock> blocks;
+    std::vector<CityParcel> parcels;
     std::vector<BuildingSpec> buildings;
     std::vector<StreetProp> street_props;
+    std::vector<WaterfrontPier> waterfront_piers;
+    std::vector<AgriculturalField> agricultural_fields;
+    std::vector<PowerPylon> power_pylons;
+    std::vector<WaterfallFeature> waterfalls;
     uint32_t window_partition_conflicts = 0; // Must be 0!
 
     bool empty() const { return buildings.empty(); }
@@ -218,6 +332,21 @@ struct FracturePiece {
     Vec3f final_rot_rad{0.0f, 0.0f, 0.0f};
     Vec3f final_velocity{0.0f, 0.0f, 0.0f};
     bool is_sleeping = false;
+
+    // Advanced 3D Voronoi / Material Fracture geometry (local piece space, centered at COM)
+    std::vector<Vec3f> local_positions;
+    std::vector<Vec3f> local_normals;
+    std::vector<Vec2f> local_uvs;
+    std::vector<Vec3f> local_colors; // Distinguishes exterior facade vs rough fractured interior core
+    std::vector<uint32_t> local_indices;
+    std::vector<uint8_t> tri_is_interior; // 1 = newly cut fracture plane, 0 = original exterior surface
+    std::vector<Vec3f> convex_hull_points; // Ready for UE5 Chaos Geometry Collection & CyPhys hulls
+
+    // Hierarchical dynamic fracture state
+    uint32_t cluster_id = 0;
+    uint32_t fracture_level = 1; // 1 = primary Voronoi chunk, 2 = secondary impact-shattered shard
+    int32_t dynamic_release_frame = 0; // Frame when piece broke free (>0 = mid-sim impact re-fracture)
+    bool has_rebar = false;
 };
 
 struct BreakableConstraint {
@@ -242,6 +371,12 @@ struct DestructionScene {
     std::vector<Vec3f> debris_positions;
     std::shared_ptr<const PolyMesh> baked_ruins_mesh;
     bool used_cyphys = false;
+
+    // Advanced fracture telemetry
+    std::string fracture_pattern = "voronoi_concrete";
+    uint32_t impact_refracture_events = 0;
+    uint32_t interior_cut_triangles = 0;
+    uint32_t rebar_bar_count = 0;
 
     bool empty() const { return pieces.empty(); }
     std::size_t broken_constraint_count() const;

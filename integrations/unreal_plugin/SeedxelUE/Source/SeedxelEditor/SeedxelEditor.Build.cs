@@ -16,6 +16,8 @@ public class SeedxelEditor : ModuleRules
             "UnrealEd",
             "Json",
             "JsonUtilities",
+            "Sockets",
+            "Networking",
             "SeedxelRuntime"
         });
     }

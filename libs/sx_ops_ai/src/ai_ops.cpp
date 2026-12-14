@@ -3,6 +3,7 @@
 #include "sx/io/exchange.hpp"
 
 #include <nlohmann/json.hpp>
+#include <cymcp/process.hpp>
 
 #ifdef SEEDXEL_HAS_CYNNL
 #include <cynnl/core/network.hpp>
@@ -16,10 +17,36 @@
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+#include <random>
 
 namespace sx::ops {
 
 namespace {
+// Keep child output separate from the MCP stdio transport. Paths are literal arguments.
+bool run_python(const std::string& interpreter, std::vector<std::string> arguments, std::string& error) {
+    try {
+        cymcp::ProcessOptions opts;
+#ifdef _WIN32
+        opts.executable = interpreter.empty() ? "python" : interpreter;
+#else
+        opts.executable = interpreter.empty() ? "python3" : interpreter;
+#endif
+        opts.arguments = std::move(arguments);
+        cymcp::Process worker(opts);
+        worker.close_input();
+        cymcp::ProcessLine line;
+        std::string detail;
+        while (worker.next(line)) {
+            if (line.stderr_stream && !line.text.empty()) detail = line.text.substr(0, 512);
+        }
+        if (worker.wait() == 0) return true;
+        error = detail.empty() ? "Python worker failed" : detail;
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    return false;
+}
+
 
 // Deterministic 8-channel spatial neighborhood feature extractor (shared identically between
 // Data Factory training export and native C++ / CyNNL runtime inference!).
@@ -754,6 +781,333 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
             return res;
         },
         nullptr,
+    });
+
+    // 5. ai.generative_bridge (External Diffusion / PyTorch / ONNX / ComfyUI / 3D Mesh-Gen Bridge)
+    registry.register_op({
+        "ai.generative_bridge",
+        "AI",
+        "Local Python, Diffusers, ONNX or HTTP worker supporting heightfield_superres, mesh_asset_gen (.glb), and texture_pbr_gen, with deterministic offline fallback.",
+        1,
+        1,
+        {
+            {"task", "Task", "Generative task: heightfield_superres, mesh_asset_gen, or texture_pbr_gen", std::string("heightfield_superres")},
+            {"backend", "Backend", "Execution backend: python_worker, onnx_external, http_local, or procedural_fallback", std::string("procedural_fallback")},
+            {"prompt", "Prompt", "Text prompt conditioning the external generative model", std::string("haussmann limestone facade with ornate wrought-iron balcony")},
+            {"model_path", "Model / Checkpoint Path", "Optional local .onnx, .safetensors, or HuggingFace model ID", std::string{}},
+            {"endpoint_url", "HTTP Endpoint URL", "Local HTTP base URL serving /sdapi/v1/txt2img or /generate_glb", std::string("http://127.0.0.1:8188")},
+            {"worker_script", "Python Worker Script", "Path to seedxel_genai_worker.py (auto-resolved if empty)", std::string("scripts/genai_bridge/seedxel_genai_worker.py")},
+            {"python_exe", "Python Executable", "Python interpreter path (empty = auto)", std::string{}},
+            {"scale_factor", "Super-Res Scale", "Upscaling factor for heightfield_superres (2 or 4)", int64_t{2}},
+            {"seed", "Seed", "Deterministic RNG seed", int64_t{2026}},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
+            OpResult res;
+            const auto t0 = std::chrono::steady_clock::now();
+
+            const std::string task = to_lower_copy(param_str(node, "task", "heightfield_superres"));
+            const std::string backend = to_lower_copy(param_str(node, "backend", "procedural_fallback"));
+            const std::string prompt = param_str(node, "prompt", "alpine cliff rock detail");
+            const std::string model_path = param_str(node, "model_path", "");
+            const std::string endpoint_url = param_str(node, "endpoint_url", "http://127.0.0.1:8188");
+            const std::string worker_script = param_str(node, "worker_script", "scripts/genai_bridge/seedxel_genai_worker.py");
+            const std::string python_exe = param_str(node, "python_exe", "");
+            const uint32_t scale_f = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "scale_factor", 2), 1, 4));
+            const uint32_t seed = static_cast<uint32_t>(param_i64(node, "seed", 2026));
+
+            if (!inputs.empty()) res.output = inputs[0];
+
+            if (backend != "procedural_fallback" && backend != "python_worker" &&
+                backend != "onnx_external" && backend != "http_local") {
+                res.error = "Unknown generative backend: " + backend;
+                return res;
+            }
+
+            // Jobs may share a seed, but must never read another job's files.
+            std::error_code ec;
+            const auto temp = std::filesystem::temp_directory_path(ec);
+            if (ec) { res.error = ec.message(); return res; }
+            const auto job_dir = temp / ("seedxel_genai_" + std::to_string(seed) + "_" +
+                                         std::to_string(std::random_device{}()));
+            if (!std::filesystem::create_directory(job_dir, ec)) {
+                res.error = "Cannot create isolated worker directory: " + job_dir.string();
+                return res;
+            }
+
+            const std::filesystem::path req_path = job_dir / "request.json";
+            const std::filesystem::path resp_path = job_dir / "response.json";
+            const std::filesystem::path in_hf_path = job_dir / "input_height.exr";
+            const std::filesystem::path out_hf_path = job_dir / "output_height.exr";
+            const std::filesystem::path out_glb_path = job_dir / "generated_asset.glb";
+            const std::filesystem::path out_tex_path = job_dir / "generated_albedo.png";
+
+            // Export upstream heightfield when present so external Python/ONNX/Diffusion models can condition on it
+            bool has_input_hf = (!inputs.empty() && inputs[0].heightfield && !inputs[0].heightfield->empty());
+            FloatColumnPtr in_hcol;
+            if (has_input_hf) {
+                in_hcol = resolve_heightfield_cpu(*inputs[0].heightfield, "height", ctx, &res.pcie_download_bytes, &res.error);
+                if (!in_hcol) return res;
+                if (backend != "procedural_fallback" &&
+                    !io::write_exr_f32(in_hf_path.string(), inputs[0].heightfield->width,
+                                       inputs[0].heightfield->height, in_hcol->data(), &res.error)) return res;
+            }
+
+            bool worker_succeeded = false;
+            std::string worker_backend_used = "procedural_fallback";
+            std::string worker_notes;
+
+            if (backend == "python_worker" || backend == "onnx_external" || backend == "http_local") {
+                const std::filesystem::path script_p = worker_script.empty()
+                    ? "scripts/genai_bridge/seedxel_genai_worker.py" : worker_script;
+                if (!std::filesystem::is_regular_file(script_p, ec)) {
+                    worker_notes = "Worker script not found: " + script_p.string();
+                } else {
+                    nlohmann::json req{
+                        {"schema", "seedxel.genai_bridge.v1"},
+                        {"task", task},
+                        {"backend", backend},
+                        {"prompt", prompt},
+                        {"model_path", model_path},
+                        {"endpoint_url", endpoint_url},
+                        {"scale_factor", scale_f},
+                        {"seed", seed},
+                        {"input_height_exr", has_input_hf ? in_hf_path.string() : ""},
+                        {"output_height_exr", out_hf_path.string()},
+                        {"output_mesh_glb", out_glb_path.string()},
+                        {"output_texture_png", out_tex_path.string()},
+                        {"response_json", resp_path.string()},
+                    };
+                    {
+                        std::ofstream ro(req_path);
+                        ro << req.dump(2) << '\n';
+                        ro.close();
+                        if (!ro) { res.error = "Failed writing worker request"; return res; }
+                    }
+
+                    if (run_python(python_exe, {script_p.string(), "--request", req_path.string()}, worker_notes)
+                        && std::filesystem::exists(resp_path, ec)) {
+                        try {
+                            std::ifstream ri(resp_path);
+                            nlohmann::json rj;
+                            ri >> rj;
+                            worker_notes = rj.value("notes", std::string{});
+                            if (rj.value("ok", false)) {
+                                worker_succeeded = true;
+                                worker_backend_used = rj.value("backend_used", backend);
+                            }
+                        } catch (const std::exception& e) {
+                            worker_notes = e.what();
+                            worker_succeeded = false;
+                        }
+                    }
+                }
+            }
+
+            // Consume external worker outputs OR run built-in deterministic fallback so DAG always produces valid geometry!
+            if (task == "heightfield_superres") {
+                bool loaded = false;
+                if (worker_succeeded && std::filesystem::exists(out_hf_path, ec)) {
+                    uint32_t ow = 0, oh = 0;
+                    std::vector<float> odata;
+                    std::string herr;
+                    if (io::read_heightfield_file(out_hf_path.string(), ow, oh, odata, &herr) && ow > 0 && oh > 0) {
+                        auto hf = std::make_shared<Heightfield>();
+                        hf->width = ow;
+                        hf->height = oh;
+                        hf->world_size_x = has_input_hf ? inputs[0].heightfield->world_size_x : 1000.0f;
+                        hf->world_size_z = has_input_hf ? inputs[0].heightfield->world_size_z : 1000.0f;
+                        hf->set_layer("height", std::move(odata));
+                        res.output.heightfield = std::move(hf);
+                        loaded = true;
+                    }
+                }
+                if (!loaded) {
+                    worker_backend_used = "procedural_fallback";
+                    // Built-in bicubic + spectral detail neural-surrogate super-resolution fallback
+                    const uint32_t sw = has_input_hf ? inputs[0].heightfield->width : 64u;
+                    const uint32_t sh = has_input_hf ? inputs[0].heightfield->height : 64u;
+                    const uint32_t ow = std::min<uint32_t>(2048u, sw * scale_f);
+                    const uint32_t oh = std::min<uint32_t>(2048u, sh * scale_f);
+                    std::vector<float> out_h(static_cast<std::size_t>(ow) * oh, 0.0f);
+                    for (uint32_t y = 0; y < oh; ++y) {
+                        const float fy = static_cast<float>(y) / static_cast<float>(std::max(1u, oh - 1u)) * static_cast<float>(sh - 1u);
+                        const uint32_t y0 = static_cast<uint32_t>(fy);
+                        const uint32_t y1 = std::min(sh - 1u, y0 + 1u);
+                        const float ty = fy - static_cast<float>(y0);
+                        for (uint32_t x = 0; x < ow; ++x) {
+                            const float fx = static_cast<float>(x) / static_cast<float>(std::max(1u, ow - 1u)) * static_cast<float>(sw - 1u);
+                            const uint32_t x0 = static_cast<uint32_t>(fx);
+                            const uint32_t x1 = std::min(sw - 1u, x0 + 1u);
+                            const float tx = fx - static_cast<float>(x0);
+                            float base_v = 0.0f;
+                            if (in_hcol) {
+                                const float v00 = (*in_hcol)[static_cast<std::size_t>(y0) * sw + x0];
+                                const float v10 = (*in_hcol)[static_cast<std::size_t>(y0) * sw + x1];
+                                const float v01 = (*in_hcol)[static_cast<std::size_t>(y1) * sw + x0];
+                                const float v11 = (*in_hcol)[static_cast<std::size_t>(y1) * sw + x1];
+                                base_v = (v00 * (1.0f - tx) + v10 * tx) * (1.0f - ty) +
+                                         (v01 * (1.0f - tx) + v11 * tx) * ty;
+                            }
+                            // Multi-octave high-frequency rock micro-relief synthesized from prompt seed
+                            const float wx = static_cast<float>(x) * 0.17f;
+                            const float wz = static_cast<float>(y) * 0.17f;
+                            const float detail = (std::sin(wx * 1.9f + wz * 1.3f) * std::cos(wx * 0.8f - wz * 2.1f) +
+                                                  0.5f * std::sin(wx * 4.3f - wz * 3.7f)) * 0.65f;
+                            out_h[static_cast<std::size_t>(y) * ow + x] = base_v + detail;
+                        }
+                    }
+                    auto hf = std::make_shared<Heightfield>();
+                    hf->width = ow;
+                    hf->height = oh;
+                    hf->world_size_x = has_input_hf ? inputs[0].heightfield->world_size_x : 1000.0f;
+                    hf->world_size_z = has_input_hf ? inputs[0].heightfield->world_size_z : 1000.0f;
+                    hf->set_layer("height", std::move(out_h));
+                    res.output.heightfield = std::move(hf);
+                }
+            } else if (task == "mesh_asset_gen") {
+                auto mesh = std::make_shared<PolyMesh>();
+                bool loaded = false;
+                if (worker_succeeded && std::filesystem::exists(out_glb_path, ec)) {
+                    std::string merr;
+                    loaded = io::read_mesh_universal(out_glb_path.string(), *mesh, &merr);
+                }
+                if (!loaded) {
+                    worker_backend_used = "procedural_fallback";
+                    // Built-in architectural facade bay fallback mesh so downstream ModularKit always works!
+                    auto p = std::make_shared<std::vector<Vec3f>>();
+                    auto n = std::make_shared<std::vector<Vec3f>>();
+                    auto uv = std::make_shared<std::vector<Vec2f>>();
+                    auto idx = std::make_shared<std::vector<uint32_t>>();
+                    auto add_box = [&](float cx, float cy, float cz, float w, float h, float d) {
+                        const float hx = w * 0.5f, hy = h * 0.5f, hz = d * 0.5f;
+                        const Vec3f faces[6][4] = {
+                            {{cx-hx,cy-hy,cz+hz},{cx+hx,cy-hy,cz+hz},{cx+hx,cy+hy,cz+hz},{cx-hx,cy+hy,cz+hz}},
+                            {{cx+hx,cy-hy,cz-hz},{cx-hx,cy-hy,cz-hz},{cx-hx,cy+hy,cz-hz},{cx+hx,cy+hy,cz-hz}},
+                            {{cx+hx,cy-hy,cz+hz},{cx+hx,cy-hy,cz-hz},{cx+hx,cy+hy,cz-hz},{cx+hx,cy+hy,cz+hz}},
+                            {{cx-hx,cy-hy,cz-hz},{cx-hx,cy-hy,cz+hz},{cx-hx,cy+hy,cz+hz},{cx-hx,cy+hy,cz-hz}},
+                            {{cx-hx,cy+hy,cz+hz},{cx+hx,cy+hy,cz+hz},{cx+hx,cy+hy,cz-hz},{cx-hx,cy+hy,cz-hz}},
+                            {{cx-hx,cy-hy,cz-hz},{cx+hx,cy-hy,cz-hz},{cx+hx,cy-hy,cz+hz},{cx-hx,cy-hy,cz+hz}},
+                        };
+                        const Vec3f ns[6] = {{0,0,1},{0,0,-1},{1,0,0},{-1,0,0},{0,1,0},{0,-1,0}};
+                        for (int f = 0; f < 6; ++f) {
+                            const uint32_t b = static_cast<uint32_t>(p->size());
+                            for (int k = 0; k < 4; ++k) {
+                                p->push_back(faces[f][k]);
+                                n->push_back(ns[f]);
+                                uv->push_back({(k == 1 || k == 2) ? 1.0f : 0.0f, (k >= 2) ? 1.0f : 0.0f});
+                            }
+                            idx->push_back(b); idx->push_back(b+1); idx->push_back(b+2);
+                            idx->push_back(b); idx->push_back(b+2); idx->push_back(b+3);
+                        }
+                    };
+                    // Ornate modular facade bay: stone wall + cornice + recessed sill + side pilasters
+                    add_box(0.0f, 1.6f, 0.0f, 4.0f, 3.2f, 0.40f);
+                    add_box(0.0f, 3.1f, 0.14f, 4.15f, 0.28f, 0.35f);
+                    add_box(0.0f, 0.85f, 0.18f, 1.95f, 0.16f, 0.28f);
+                    add_box(-1.82f, 1.6f, 0.10f, 0.36f, 3.2f, 0.26f);
+                    add_box( 1.82f, 1.6f, 0.10f, 0.36f, 3.2f, 0.26f);
+                    mesh->positions = p; mesh->normals = n; mesh->uvs = uv; mesh->indices = idx;
+                    mesh->material_name = "GenAI_FacadeBay";
+                    mesh->residency = BufferResidency::CpuOnly;
+                    if (!io::write_mesh_glb(out_glb_path.string(), *mesh, &res.error)) return res;
+                }
+                res.output.mesh = std::move(mesh);
+                res.output.metadata["genai_output_glb"] = out_glb_path.string();
+            } else if (task == "texture_pbr_gen") {
+                if (!worker_succeeded || !std::filesystem::exists(out_tex_path, ec)) {
+                    worker_backend_used = "procedural_fallback";
+                    // Synthesize deterministic 256x256 stone/facade PBR albedo texture PNG
+                    const uint32_t tw = 256, th = 256;
+                    std::vector<uint8_t> rgba(static_cast<std::size_t>(tw) * th * 4u, 255u);
+                    for (uint32_t y = 0; y < th; ++y) {
+                        for (uint32_t x = 0; x < tw; ++x) {
+                            const float n1 = 0.5f + 0.5f * std::sin(static_cast<float>(x) * 0.09f) * std::cos(static_cast<float>(y) * 0.09f);
+                            const bool mortar = ((y % 32) < 2) || (((x + (y / 32) * 32) % 64) < 2);
+                            const float v = mortar ? 0.55f : (0.76f + 0.18f * n1);
+                            const std::size_t o = (static_cast<std::size_t>(y) * tw + x) * 4u;
+                            rgba[o + 0] = static_cast<uint8_t>(std::clamp(v * 232.0f, 0.0f, 255.0f));
+                            rgba[o + 1] = static_cast<uint8_t>(std::clamp(v * 222.0f, 0.0f, 255.0f));
+                            rgba[o + 2] = static_cast<uint8_t>(std::clamp(v * 204.0f, 0.0f, 255.0f));
+                            rgba[o + 3] = 255u;
+                        }
+                    }
+                    if (!sx::write_png_rgba8(out_tex_path.string(), tw, th, rgba.data(), &res.error)) return res;
+                }
+                res.output.metadata["genai_output_texture"] = out_tex_path.string();
+            } else {
+                res.error = "Unsupported ai.generative_bridge task: " + task;
+                return res;
+            }
+
+            const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            auto report = std::make_shared<NeuralInferReport>();
+            report->model_name = model_path.empty() ? ("genai_" + task) : std::filesystem::path(model_path).filename().string();
+            report->model_path = model_path;
+            report->task = task;
+            report->output_layer = worker_backend_used;
+            report->elements_processed = res.output.heightfield
+                                       ? static_cast<std::size_t>(res.output.heightfield->width) * res.output.heightfield->height
+                                       : (res.output.mesh ? res.output.mesh->vertex_count() : 65536u);
+            report->infer_ms = elapsed_ms;
+            res.output.neural_report = std::move(report);
+            res.output.metadata["genai_task"] = task;
+            res.output.metadata["genai_backend"] = worker_backend_used;
+            res.output.metadata["genai_prompt"] = prompt;
+            res.output.metadata["genai_notes"] = worker_notes;
+            res.ok = true;
+            return res;
+        },
+        [](const NodeInstance& node) {
+            return io::file_mtime_token(param_str(node, "model_path")) + "|" +
+                   io::file_mtime_token(param_str(node, "worker_script"));
+        },
+    });
+
+    registry.register_op({
+        "ai.train_external",
+        "AI",
+        "Train a terrain surrogate on ai.generate_dataset patches using the supplied Python trainer. "
+        "Exports a .sxnn.json for ai.neural_infer and optionally an ONNX file with PyTorch.",
+        1, 1,
+        {
+            {"patches_bin", "Training patches", "training_patches.bin, or connect ai.generate_dataset", std::string{}},
+            {"model_out", "Model", "Destination .sxnn.json path", std::string("terrain.sxnn.json")},
+            {"onnx_out", "ONNX", "Optional ONNX path (requires PyTorch)", std::string{}},
+            {"epochs", "Epochs", "Number of training passes", int64_t{80}},
+            {"hidden", "Hidden units", "Width of the PyTorch network", int64_t{32}},
+            {"python_exe", "Python executable", "Python interpreter path (empty = auto)", std::string{}},
+            {"trainer_script", "Trainer", "Path to the Seedxel trainer",
+                std::string("scripts/genai_bridge/train_seedxel_model.py")},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext&) -> OpResult {
+            OpResult res;
+            if (!inputs.empty()) res.output = inputs.front();
+            auto patches = param_str(node, "patches_bin");
+            if (patches.empty() && res.output.dataset_report) patches = res.output.dataset_report->patches_bin_path;
+            const auto model = param_str(node, "model_out");
+            const auto onnx = param_str(node, "onnx_out");
+            if (patches.empty() || model.empty()) {
+                res.error = "Provide training patches and a destination model path";
+                return res;
+            }
+            std::vector<std::string> args{
+                param_str(node, "trainer_script"), "--patches", patches, "--out-sxnn", model,
+                "--epochs", std::to_string(param_i64(node, "epochs", 80)),
+                "--hidden", std::to_string(param_i64(node, "hidden", 32)),
+            };
+            if (!onnx.empty()) args.insert(args.end(), {"--out-onnx", onnx});
+            if (!run_python(param_str(node, "python_exe"), std::move(args), res.error)) return res;
+            NeuralModelSpec spec;
+            if (!load_sxnn_model(model, spec, &res.error)) return res;
+            res.output.metadata["trained_model"] = model;
+            if (!onnx.empty()) res.output.metadata["trained_onnx"] = onnx;
+            res.ok = true;
+            return res;
+        },
+        [](const NodeInstance& node) {
+            return io::file_mtime_token(param_str(node, "patches_bin")) + "|" +
+                   io::file_mtime_token(param_str(node, "trainer_script"));
+        },
     });
 }
 

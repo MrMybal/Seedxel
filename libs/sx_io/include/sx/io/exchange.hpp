@@ -33,6 +33,41 @@ bool write_mesh_glb(const std::string& path,
                     const PolyMesh& mesh,
                     std::string* error_out = nullptr);
 
+struct GlbMaterialGroup {
+    std::string name;
+    float base_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float metallic = 0.0f;
+    float roughness = 0.8f;
+    float emissive[3] = {0.0f, 0.0f, 0.0f};
+    std::vector<Vec3f> positions;
+    std::vector<Vec3f> normals;
+    std::vector<Vec2f> uvs;
+    std::vector<Vec3f> colors; // Linear RGB vertex colors (COLOR_0)
+    std::vector<uint32_t> indices;
+    std::vector<uint8_t> albedo_png; // Optional embedded PNG baseColorTexture
+    std::vector<uint8_t> normal_png; // Optional embedded PNG tangent-space normalTexture
+};
+
+// Synthesizes crisp procedural PBR Albedo + Tangent-Space Normal PNG textures ("asphalt", "masonry", "glass", "roof", "concrete").
+bool synthesize_procedural_pbr_pngs(const std::string& material_preset,
+                                    uint32_t size,
+                                    std::vector<uint8_t>& out_albedo_png,
+                                    std::vector<uint8_t>& out_normal_png);
+
+// Multi-material PBR glTF 2.0 (.glb) exporter (named materials + COLOR_0 vertex colors for UE5/Blender/MeshShade).
+bool write_multi_material_glb(const std::string& path,
+                              const std::vector<GlbMaterialGroup>& groups,
+                              std::string* error_out = nullptr);
+
+struct GlbSceneInfo {
+    std::vector<std::string> material_slots;
+    std::size_t embedded_images = 0;
+    std::size_t textures = 0;
+};
+
+// Inspect the glTF JSON chunk without loading vertex or texture buffers.
+bool inspect_scene_glb(const std::string& path, GlbSceneInfo& info, std::string* error_out = nullptr);
+
 bool read_mesh_glb(const std::string& path,
                    PolyMesh& out_mesh,
                    std::string* error_out = nullptr);
@@ -59,6 +94,26 @@ bool write_mesh_usda(const std::string& path,
 bool read_mesh_usda(const std::string& path,
                     PolyMesh& out_mesh,
                     std::string* error_out = nullptr);
+
+// Animated OpenUSD (.usda TimeSamples) writer for DestructionScene multi-frame rigid-body playback (Houdini / UE5 / Blender).
+bool write_destruction_animated_usda(const std::string& path,
+                                     const DestructionScene& scene,
+                                     std::string* error_out = nullptr);
+
+struct VatExportResult {
+    std::string pos_texture_path;
+    std::string rot_texture_path;
+    std::string metadata_json_path;
+    std::string rest_glb_path;
+    uint32_t piece_count = 0;
+    uint32_t frame_count = 0;
+};
+
+// Exports a UE5 Rigid-Body VAT (Vertex Animation Texture) + Chaos Convex Hull JSON + Multi-Material Rest GLB pack.
+bool write_destruction_vat_pack(const std::string& output_prefix,
+                                const DestructionScene& scene,
+                                VatExportResult* out_result = nullptr,
+                                std::string* error_out = nullptr);
 
 // Blender (.blend) headless conversion via installed Blender CLI with automatic mtime cache.
 bool read_mesh_blend(const std::string& path,
@@ -97,11 +152,15 @@ std::shared_ptr<PolyMesh> heightfield_to_polymesh(const Heightfield& hf,
                                                   const std::vector<float>& heights,
                                                   uint32_t stride = 1);
 
-// Reads/writes Modular Asset Kit manifests (.sxkit.json) referencing MeshShade GLB pieces.
+// Reads/writes Modular Asset Kit manifests (.sxkit.json) or scans an asset folder (.glb/.fbx/.obj/.usda/.blend).
 bool load_modular_kit(const std::string& kit_json_path,
                       ModularKit& out_kit,
                       bool load_piece_meshes = true,
                       std::string* error_out = nullptr);
+
+bool load_modular_kit_directory(const std::string& directory_path,
+                                ModularKit& out_kit,
+                                std::string* error_out = nullptr);
 
 bool save_modular_kit(const std::string& kit_json_path,
                       const ModularKit& kit,

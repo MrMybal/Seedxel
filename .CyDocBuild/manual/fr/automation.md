@@ -4,7 +4,7 @@ title: Automatiser une session
 description: Découvrez les paramètres des opérateurs et conservez un graphe en mémoire avec MCP.
 section: Guide d’utilisation
 order: 5
-sourceRevision: 1
+sourceRevision: 2
 ---
 
 ## Explorer les opérations {#discover}
@@ -28,3 +28,19 @@ Chaque processus `invoke` démarre avec son propre graphe de démonstration. Pou
 Utilisez un dossier de travail dédié. La session peut écrire des exports et exécuter le code des graphes. Chargez uniquement des graphes de confiance et limitez l’accès du client aux fichiers nécessaires.
 
 Pour piloter un graphe dans un script, consultez les [sessions Python](doc:python#preview).
+
+## Modifier un monde avec un agent {#world}
+
+Conservez l’objet renvoyé par `graph.get` avant de remplacer un graphe. Pour le restaurer, passez cet objet dans l’argument `graph` de `graph.load_json`. Effectuez les appels suivants dans la même session en remplaçant les identifiants d’exemple par ceux des résultats.
+
+1. Appelez `graph.reset` avec `{"scene":"unified"}` et conservez `output_node`. La scène comprend strates rocheuses, cascades, routes, voies ferrées, quartiers, règles de construction et terres agricoles.
+2. Appelez `graph.add_node` avec `{"type":"edit.paint_zone_mask","params":{"strokes_json":[{"x":420,"z":460,"radius":45,"zone":"Park","strength":1}]}}`. Le nouveau nœud devient la sortie.
+3. Reliez la sortie précédente au nouveau nœud avec `graph.connect` et `{"from_node":18,"to_node":19}`. Lancez `graph.cook` et vérifiez `metadata.paint_strokes_applied`. Pour tracer une route, recommencez avec `edit.draw_road_spline` et un tableau `points_json` d’objets contenant `x` et `z`.
+4. Appelez `graph.render_3d_view` avec `{"path":"night.png","time_of_day":2,"rain_wetness":0.5}`. Examinez `backend`, `cyveyl_mode` et `used_camera`. Vérifiez les moteurs disponibles avec `gpu.info`. Pour régler la cible et la distance à la main, passez `auto_frame` à `false`.
+5. Appelez `graph.set_output` avec `{"node_id":18}` pour revenir à la branche précédente. Passez `target_node` au calcul ou au rendu pour évaluer une autre branche ponctuellement.
+
+Consultez `graph.list_operators` pour retrouver les paramètres de `city.assemble_modular_kit`, `foliage.generate_tree_mesh`, `mat.generate_pbr_textures`, `sim.fluid_3d_eulerian`, `sim.crowd_and_traffic` et `physics.material_fracture`. Reliez `physics.export_destruction_anim` à une scène de destruction simulée pour produire un fichier USD et des textures d’animation de sommets. Les métadonnées du calcul indiquent les chemins des fichiers.
+
+## Publier une scène en local {#live}
+
+Appelez `io.export_scene_glb` avec `{"path":"town.glb"}` pour exporter la scène complète. Passez le même chemin à `io.inspect_scene_glb` pour vérifier les noms des matériaux et le nombre d’images intégrées avant l’import. Pour avertir Unreal, lancez `live_link.control` avec `{"action":"start"}`, connectez le plugin à `127.0.0.1:47821` puis appelez le même outil avec `{"action":"poll"}`. Ajoutez `"publish":true` aux arguments de l’export. Vérifiez `delivered` et `revision`. La session traite les demandes entrantes lors de la consultation ou de la publication. Fermez la connexion avec `{"action":"stop"}`.

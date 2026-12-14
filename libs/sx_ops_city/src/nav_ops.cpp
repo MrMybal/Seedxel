@@ -75,7 +75,7 @@ void register_nav_operators(graph::OperatorRegistry& reg) {
 
             // 2. Generate vehicle lanes + left/right pedestrian sidewalks along every road edge!
             for (const auto& edge : net.edges) {
-                if (edge.samples.size() < 2) continue;
+                if (edge.samples.size() < 2 || edge.road_class == RoadClass::River || edge.road_class == RoadClass::Rail) continue;
                 const uint8_t veh_mask = (edge.road_class == RoadClass::Highway || edge.road_class == RoadClass::Avenue)
                                              ? (NavAgent_Vehicle | NavAgent_HeavyVehicle)
                                              : NavAgent_Vehicle;

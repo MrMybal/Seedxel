@@ -17,12 +17,15 @@ enum class RoadClass : uint8_t {
     Alley = 3,
     River = 4,
     Path = 5,
+    Rail = 6,
 };
 
 struct CurveNode {
     uint32_t id = 0;
     Vec3f position{0.0f, 0.0f, 0.0f};
     std::vector<uint32_t> incident_edges;
+    bool is_roundabout = false;
+    float roundabout_radius_m = 0.0f;
 
     bool is_intersection() const { return incident_edges.size() >= 3; }
     uint32_t degree() const { return static_cast<uint32_t>(incident_edges.size()); }
@@ -39,6 +42,9 @@ struct CurveEdge {
     float speed_limit_kmh = 50.0f;
     bool is_bridge = false;
     bool is_tunnel = false;
+    bool is_elevated = false;
+    bool is_waterfront_quay = false;
+    float deck_clearance_m = 0.0f;
     std::vector<Vec3f> samples;   // Polyline points from start_node to end_node
 
     float total_width() const { return width + 2.0f * sidewalk_width; }

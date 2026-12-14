@@ -135,6 +135,11 @@ void register_world_operators(graph::OperatorRegistry& registry) {
             FloatColumnPtr road_mask_col = hf.layer("road_mask");
             FloatColumnPtr road_dist_col = hf.layer("road_dist");
             FloatColumnPtr bldg_mask_col = hf.layer("building_mask");
+            FloatColumnPtr water_mask_col = hf.layer("water_mask");
+            FloatColumnPtr urban_mask_col = hf.layer("urban_mask");
+            FloatColumnPtr park_mask_col = hf.layer("park_mask");
+            FloatColumnPtr talus_mask_col = hf.layer("talus_mask");
+            FloatColumnPtr moist_col = hf.layer("moisture");
 
             const uint32_t seed = static_cast<uint32_t>(param_i64(node, "seed", 777));
             const uint32_t canopy_n = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "canopy_candidates", 12000), 0, 500000));
@@ -182,6 +187,7 @@ void register_world_operators(graph::OperatorRegistry& registry) {
                 if (road_mask_col && (*road_mask_col)[idx] > 0.05f) return true;
                 if (road_dist_col && (*road_dist_col)[idx] < extra_margin) return true;
                 if (bldg_mask_col && (*bldg_mask_col)[idx] > 0.1f) return true;
+                if (water_mask_col && (*water_mask_col)[idx] > 0.05f) return true;
                 return false;
             };
 
@@ -200,7 +206,7 @@ void register_world_operators(graph::OperatorRegistry& registry) {
                 grid.insert(wx, wz, proto.footprint_radius * scale, proto.stratum);
             };
 
-            // --- Stratum 0: Canopy Trees ---
+            // --- Stratum 0: Canopy Trees (Ecological Zonation: Urban Parks, Riparian Banks, Old-Growth Core vs Forest Edge!) ---
             for (uint32_t i = 0; i < canopy_n; ++i) {
                 const float u = hash_unit_f32(seed, i, 11u);
                 const float v = hash_unit_f32(seed, i, 13u);
@@ -210,21 +216,38 @@ void register_world_operators(graph::OperatorRegistry& registry) {
 
                 if (is_blocked_by_road(idx, road_setback)) continue;
 
+                const bool in_park = (park_mask_col && (*park_mask_col)[idx] > 0.35f);
+                const bool in_paved_urban = (!in_park && urban_mask_col && (*urban_mask_col)[idx] > 0.55f);
+                // Keep paved downtown/historic urban stone blocks clean of wild forest pines!
+                if (in_paved_urban) continue;
+                // Exclude tall trees from rocky cliff talus scree aprons!
+                if (talus_mask_col && (*talus_mask_col)[idx] > 0.55f) continue;
+
                 const float h = (*hcol)[idx];
-                if (h > treeline || h < 5.0f) continue;
+                if (!in_park && (h > treeline || h < 5.0f)) continue;
+
+                const float moist = moist_col ? (*moist_col)[idx] : (flow_col ? std::clamp((*flow_col)[idx] * 0.45f, 0.0f, 1.0f) : 0.4f);
+                const bool is_riparian = (!in_park && moist > 0.62f);
+
+                // Organic forest grove clumping (dense old-growth woodland patches + sunlit clearings)
+                const float gx_n = u * 9.0f, gy_n = v * 9.0f;
+                const float grove = 0.5f + 0.35f * std::sin(gx_n * 1.3f + std::cos(gy_n * 1.1f)) +
+                                    0.25f * std::cos(gy_n * 1.9f - gx_n * 0.8f);
+                if (!in_park && !is_riparian && hash_unit_f32(seed, i, 19u) > std::clamp(grove + 0.15f, 0.12f, 0.98f)) continue;
 
                 float slope_n = 0.0f;
                 const Vec3f n = compute_normal_and_slope(static_cast<int32_t>(gx), static_cast<int32_t>(gy), slope_n);
                 if (slope_n > max_tree_slope_norm) continue;
 
-                const float moisture = flow_col ? std::clamp((*flow_col)[idx] * 0.45f, 0.0f, 1.0f) : 0.4f;
-                const float suitability = (1.0f - slope_n / std::max(1e-3f, max_tree_slope_norm)) * 0.65f + moisture * 0.35f;
+                const float suitability = in_park ? 0.92f
+                                        : ((1.0f - slope_n / std::max(1e-3f, max_tree_slope_norm)) * 0.65f + moist * 0.35f);
                 if (hash_unit_f32(seed, i, 17u) > suitability) continue;
 
                 const float wx = u * hf.world_size_x;
                 const float wz = v * hf.world_size_z;
-                const uint32_t proto_id = (h > treeline * 0.62f) ? 0u : 1u; // AlpinePine high, ValleyOak low
-                const float r = inst->prototypes[proto_id].footprint_radius;
+                // Species zonation: Urban Parks & Riparian banks -> lush ValleyOak (1); High altitude -> AlpinePine (0)
+                const uint32_t proto_id = (in_park || is_riparian || h <= treeline * 0.62f) ? 1u : 0u;
+                const float r = inst->prototypes[proto_id].footprint_radius * (in_park ? 1.25f : 1.0f);
                 if (grid.has_conflict(wx, wz, r, 0u)) continue;
 
                 emit_instance(wx, h, wz, n, proto_id, 0.5f + 0.5f * suitability, i);
@@ -274,10 +297,11 @@ void register_world_operators(graph::OperatorRegistry& registry) {
                 const float wx = u * hf.world_size_x;
                 const float wz = v * hf.world_size_z;
 
-                // Steep slopes get ScreeBoulders; gentle slopes get GrassTufts.
-                const bool is_rock = (slope_n > max_tree_slope_norm * 0.85f);
+                // Steep slopes & cliff talus aprons get ScreeBoulders; gentle slopes get GrassTufts.
+                const bool on_talus = (talus_mask_col && (*talus_mask_col)[idx] > 0.30f);
+                const bool is_rock = on_talus || (slope_n > max_tree_slope_norm * 0.85f);
                 const uint32_t proto_id = is_rock ? 4u : 3u;
-                const float prob = is_rock ? std::min(0.85f, slope_n * 1.4f) : 0.45f;
+                const float prob = is_rock ? std::min(0.92f, slope_n * 1.4f + (on_talus ? 0.45f : 0.0f)) : 0.45f;
                 if (hash_unit_f32(seed, id, 41u) > prob) continue;
                 if (grid.has_conflict(wx, wz, inst->prototypes[proto_id].footprint_radius, 2u)) continue;
 

@@ -8,6 +8,7 @@ target_include_directories(sx_ops_ai PUBLIC
 )
 target_link_libraries(sx_ops_ai PUBLIC
     Seedxel::Graph
+    PRIVATE CyMCP::Platform
 )
 
 if(SEEDXEL_HAS_CYNNL AND TARGET cynnl_core)

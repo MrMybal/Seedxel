@@ -1,6 +1,8 @@
 #include "sx/ops/world_ops.hpp"
 #include "sx/core/image_io.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -140,6 +142,7 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                 float cur_elev = best_h;
                 CurveEdge re;
                 re.id = static_cast<uint32_t>(curves->edges.size());
+                re.road_class = RoadClass::River;
                 re.width = width_m;
 
                 for (uint32_t step = 0; step < W * 2u; ++step) {
@@ -285,15 +288,15 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                     const float sun_n = std::clamp(n.x * sun_dir.x + n.y * sun_dir.y + n.z * sun_dir.z, 0.0f, 1.0f);
                     insolation[idx] = sun_n;
 
-                    // Standard atmospheric lapse rate (~6.5 C per 1000m, boosted for game-scale peaks)
+                    // Atmospheric lapse rate: valleys remain warmer so dark granite cliffs & forest valleys show through!
                     const float h = (*hcol)[idx];
-                    const float temp = base_t + season_offset - h * 0.095f + (sun_n - 0.5f) * 3.5f;
+                    const float temp = base_t + season_offset - h * 0.085f + (sun_n - 0.5f) * 4.5f;
                     temperature[idx] = temp;
 
-                    // Snow collects where cold (< 1.5C) and slope is not sheer vertical cliff
-                    const float cold = std::clamp((1.5f - temp) / 6.0f, 0.0f, 1.0f);
-                    const float flat = std::clamp((n.y - 0.55f) / 0.35f, 0.0f, 1.0f);
-                    const float sn = std::clamp(cold * flat * snow_k, 0.0f, 1.0f);
+                    // Realistic snow deposition: snow SLIDES OFF steep granite cliff faces (n.y < 0.78)!
+                    const float cold = std::clamp((1.0f - temp) / 7.5f, 0.0f, 1.0f);
+                    const float flat = std::clamp((n.y - 0.74f) / 0.18f, 0.0f, 1.0f);
+                    const float sn = std::clamp(cold * flat * flat * snow_k, 0.0f, 1.0f);
                     snow_mask[idx] = sn;
                     snow_sum += sn;
 
@@ -510,6 +513,539 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
             res.output = inputs[0];
             res.output.mesh = std::move(m);
             res.output.metadata["ivy_vines_grown"] = std::to_string(vine_count);
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 6. terrain.geology_strata (Sedimentary Rock Terraces, Tectonic Fault Uplift & Physical Cliff Talus Scree Aprons!)
+    reg.register_op({
+        "terrain.geology_strata",
+        "Terrain",
+        "Applies geological sedimentary rock strata benches, subtle tectonic fault uplift, and physical talus/scree rock debris aprons at cliff bases (outputs 'talus_mask').",
+        1,
+        1,
+        {
+            {"strata_strength", "Strata Terrace Strength", "Intensity of sedimentary horizontal rock benches (0..1)", 0.35},
+            {"strata_step_m", "Strata Step Height (m)", "Vertical spacing between geological strata ledges", 14.0},
+            {"fault_angle_deg", "Tectonic Fault Angle (deg)", "Strike orientation of geological fault plane", 32.0},
+            {"fault_uplift_m", "Fault Uplift (m)", "Vertical uplift displacement across the tectonic fault", 10.0},
+            {"talus_iterations", "Talus Repose Steps", "Number of thermal talus/scree deposition steps", int64_t{8}},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
+            OpResult res;
+            if (inputs.empty() || !inputs[0].heightfield || inputs[0].heightfield->empty()) {
+                res.error = "terrain.geology_strata requires a Heightfield on input 0";
+                return res;
+            }
+            const auto& in_hf = *inputs[0].heightfield;
+            auto hcol = resolve_heightfield_cpu(in_hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            if (!hcol) return res;
+
+            const uint32_t W = in_hf.width, H = in_hf.height;
+            const float cell_x = in_hf.cell_size_x(), cell_z = in_hf.cell_size_z();
+            const float s_str = static_cast<float>(std::clamp(param_f64(node, "strata_strength", 0.35), 0.0, 1.0));
+            const float s_step = static_cast<float>(std::clamp(param_f64(node, "strata_step_m", 14.0), 3.0, 60.0));
+            constexpr float kPi = 3.14159265358979323846f;
+            const float f_ang = static_cast<float>(param_f64(node, "fault_angle_deg", 32.0)) * (kPi / 180.0f);
+            const float f_lift = static_cast<float>(std::clamp(param_f64(node, "fault_uplift_m", 10.0), -40.0, 40.0));
+            const int talus_iters = static_cast<int>(std::clamp<int64_t>(param_i64(node, "talus_iterations", 8), 0, 40));
+
+            std::vector<float> heights = *hcol;
+            std::vector<float> talus_mask(static_cast<std::size_t>(W) * H, 0.0f);
+            const float nx = std::cos(f_ang), nz = std::sin(f_ang);
+            const float cx_mid = in_hf.world_size_x * 0.5f, cz_mid = in_hf.world_size_z * 0.5f;
+
+            // 1. Tectonic fault uplift + sedimentary strata benching
+            for (uint32_t y = 0; y < H; ++y) {
+                const float wz = static_cast<float>(y) * cell_z;
+                for (uint32_t x = 0; x < W; ++x) {
+                    const float wx = static_cast<float>(x) * cell_x;
+                    const std::size_t idx = static_cast<std::size_t>(y) * W + x;
+                    float h = heights[idx];
+
+                    // Smooth S-curve tectonic fault displacement
+                    const float signed_d = (wx - cx_mid) * nx + (wz - cz_mid) * nz;
+                    const float fault_t = 0.5f + 0.5f * std::tanh(signed_d / 85.0f);
+                    h += fault_t * f_lift;
+
+                    // Sedimentary rock strata ledges (stronger at mid-to-high elevations)
+                    const float warp = 2.8f * std::sin(wx * 0.012f + wz * 0.009f);
+                    const float phase = (h + warp) / s_step;
+                    const float terr = (std::floor(phase) + std::pow(phase - std::floor(phase), 1.85f)) * s_step - warp;
+                    h = h * (1.0f - s_str * 0.55f) + terr * (s_str * 0.55f);
+                    heights[idx] = h;
+                }
+            }
+
+            // 2. Physical Talus / Scree Apron Deposition at steep cliff bases (angle of repose ~33 deg)
+            const float max_diff = std::tan(33.0f * kPi / 180.0f) * std::min(cell_x, cell_z);
+            std::vector<float> delta(heights.size(), 0.0f);
+            for (int it = 0; it < talus_iters; ++it) {
+                std::fill(delta.begin(), delta.end(), 0.0f);
+                for (uint32_t y = 1; y + 1 < H; ++y) {
+                    for (uint32_t x = 1; x + 1 < W; ++x) {
+                        const std::size_t idx = static_cast<std::size_t>(y) * W + x;
+                        const float hc = heights[idx];
+                        const std::size_t nb[4] = {idx - 1, idx + 1, idx - W, idx + W};
+                        float excess_sum = 0.0f;
+                        float ex[4] = {0, 0, 0, 0};
+                        for (int k = 0; k < 4; ++k) {
+                            const float d = hc - heights[nb[k]] - max_diff;
+                            if (d > 0.0f) { ex[k] = d; excess_sum += d; }
+                        }
+                        if (excess_sum > 1e-4f) {
+                            const float move = std::min(excess_sum * 0.22f, max_diff * 0.5f);
+                            delta[idx] -= move;
+                            for (int k = 0; k < 4; ++k) {
+                                if (ex[k] > 0.0f) {
+                                    const float dep = move * (ex[k] / excess_sum);
+                                    delta[nb[k]] += dep;
+                                    talus_mask[nb[k]] = std::min(1.0f, talus_mask[nb[k]] + dep * 0.35f);
+                                }
+                            }
+                        }
+                    }
+                }
+                for (std::size_t i = 0; i < heights.size(); ++i) heights[i] += delta[i];
+            }
+
+            std::size_t talus_cells = 0;
+            for (float v : talus_mask) if (v > 0.2f) ++talus_cells;
+
+            auto out_hf = std::make_shared<Heightfield>(in_hf);
+            out_hf->set_layer("height", std::move(heights));
+            out_hf->set_layer("talus_mask", std::move(talus_mask));
+            res.output = inputs[0];
+            res.output.heightfield = std::move(out_hf);
+            res.output.metadata["geology_talus_cells"] = std::to_string(talus_cells);
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 4. terrain.bedrock_erosion_and_waterfalls (Two-Layer Hard Bedrock + Soft Soil Erosion & Cliff Waterfalls!)
+    reg.register_op({
+        "terrain.bedrock_erosion_and_waterfalls",
+        "Terrain",
+        "Simulates differential two-layer erosion (hard stratified bedrock vs soft erodible soil) producing exposed canyon cliffs, 'bedrock_mask', 'soil_depth', and 'waterfall_mask' on steep flow drops.",
+        1,
+        1,
+        {
+            {"soil_depth_m", "Initial Soil Depth (m)", "Nominal soft regolith thickness over bedrock", 4.5},
+            {"erosion_steps", "Differential Steps", "Number of coupled soil/bedrock incision passes", int64_t{10}},
+            {"canyon_strength", "Canyon Incision", "Strength of channel scouring through soft soil to bedrock", 0.55},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
+            OpResult res;
+            if (inputs.empty() || !inputs[0].heightfield || inputs[0].heightfield->empty()) {
+                res.error = "terrain.bedrock_erosion_and_waterfalls requires a Heightfield on input 0";
+                return res;
+            }
+            const auto& in_hf = *inputs[0].heightfield;
+            auto hcol = resolve_heightfield_cpu(in_hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            if (!hcol) return res;
+            FloatColumnPtr flow_col;
+            if (in_hf.hybrid_layer("flow")) {
+                flow_col = resolve_heightfield_cpu(in_hf, "flow", ctx, &res.pcie_download_bytes);
+            }
+
+            const uint32_t W = in_hf.width, H = in_hf.height;
+            const std::size_t N = static_cast<std::size_t>(W) * H;
+            const float cell_x = in_hf.cell_size_x(), cell_z = in_hf.cell_size_z();
+            const float init_soil = static_cast<float>(std::clamp(param_f64(node, "soil_depth_m", 4.5), 0.5, 20.0));
+            const int steps = static_cast<int>(std::clamp<int64_t>(param_i64(node, "erosion_steps", 10), 1, 40));
+            const float canyon_k = static_cast<float>(std::clamp(param_f64(node, "canyon_strength", 0.55), 0.0, 1.5));
+
+            std::vector<float> bedrock(N), soil(N, init_soil);
+            for (uint32_t y = 0; y < H; ++y) {
+                for (uint32_t x = 0; x < W; ++x) {
+                    const std::size_t idx = static_cast<std::size_t>(y) * W + x;
+                    const float h = (*hcol)[idx];
+                    // Steeper slopes start with thinner soil mantle over hard bedrock strata
+                    const float hL = (*hcol)[static_cast<std::size_t>(y) * W + (x > 0 ? x - 1 : x)];
+                    const float hR = (*hcol)[static_cast<std::size_t>(y) * W + (x + 1 < W ? x + 1 : x)];
+                    const float hD = (*hcol)[static_cast<std::size_t>(y > 0 ? y - 1 : y) * W + x];
+                    const float hU = (*hcol)[static_cast<std::size_t>(y + 1 < H ? y + 1 : y) * W + x];
+                    const float gx = (hR - hL) / (2.0f * cell_x);
+                    const float gz = (hU - hD) / (2.0f * cell_z);
+                    const float sl = std::sqrt(gx * gx + gz * gz);
+                    const float s_d = init_soil * std::clamp(1.0f - sl * 1.15f, 0.12f, 1.0f);
+                    soil[idx] = s_d;
+                    bedrock[idx] = h - s_d;
+                }
+            }
+
+            // Coupled differential erosion: soft soil scours 6x faster than hard bedrock strata -> exposes crisp rock benches & canyon walls!
+            std::vector<float> d_soil(N, 0.0f);
+            for (int it = 0; it < steps; ++it) {
+                std::fill(d_soil.begin(), d_soil.end(), 0.0f);
+                for (uint32_t y = 1; y + 1 < H; ++y) {
+                    for (uint32_t x = 1; x + 1 < W; ++x) {
+                        const std::size_t idx = static_cast<std::size_t>(y) * W + x;
+                        const float hc = bedrock[idx] + soil[idx];
+                        const std::size_t nb[4] = {idx - 1, idx + 1, idx - W, idx + W};
+                        std::size_t best_nb = idx;
+                        float max_drop = 0.0f;
+                        for (int k = 0; k < 4; ++k) {
+                            const float dh = hc - (bedrock[nb[k]] + soil[nb[k]]);
+                            if (dh > max_drop) { max_drop = dh; best_nb = nb[k]; }
+                        }
+                        if (max_drop > 0.25f) {
+                            const float fl = flow_col ? std::clamp((*flow_col)[idx] * 0.5f, 0.1f, 3.0f) : 0.4f;
+                            const float scour = std::min(soil[idx], max_drop * 0.14f * canyon_k * fl);
+                            d_soil[idx] -= scour;
+                            d_soil[best_nb] += scour * 0.65f; // 35% carried downstream, 65% deposited as valley alluvium
+                            if (soil[idx] < 0.25f) {
+                                // Hard bedrock erodes slowly, preserving crisp stratigraphic canyon steps
+                                bedrock[idx] -= max_drop * 0.022f * canyon_k * fl;
+                            }
+                        }
+                    }
+                }
+                for (std::size_t i = 0; i < N; ++i) soil[i] = std::max(0.0f, soil[i] + d_soil[i]);
+            }
+
+            std::vector<float> heights(N), bedrock_mask(N, 0.0f), waterfall_mask(N, 0.0f);
+            std::size_t exposed_bedrock_cells = 0;
+            std::size_t waterfall_cells = 0;
+            for (std::size_t i = 0; i < N; ++i) {
+                heights[i] = bedrock[i] + soil[i];
+                const float bm = std::clamp(1.0f - soil[i] / std::max(0.5f, init_soil * 0.55f), 0.0f, 1.0f);
+                bedrock_mask[i] = bm;
+                if (bm > 0.5f) ++exposed_bedrock_cells;
+            }
+            for (uint32_t y = 2; y + 2 < H; ++y) {
+                for (uint32_t x = 2; x + 2 < W; ++x) {
+                    const std::size_t idx = static_cast<std::size_t>(y) * W + x;
+                    const float fl = flow_col ? (*flow_col)[idx] : 0.0f;
+                    const float gx = (heights[idx + 1] - heights[idx - 1]) / (2.0f * cell_x);
+                    const float gz = (heights[idx + W] - heights[idx - W]) / (2.0f * cell_z);
+                    const float sl = std::sqrt(gx * gx + gz * gz);
+                    if (sl > 0.42f && (fl > 1.15f || bedrock_mask[idx] > 0.72f)) {
+                        waterfall_mask[idx] = std::clamp(sl * (fl > 0.5f ? 1.0f : 0.5f), 0.0f, 1.0f);
+                        if (waterfall_mask[idx] > 0.55f) ++waterfall_cells;
+                    }
+                }
+            }
+
+            auto out_hf = std::make_shared<Heightfield>(in_hf);
+            out_hf->set_layer("height", std::move(heights));
+            out_hf->set_layer("bedrock_mask", std::move(bedrock_mask));
+            out_hf->set_layer("soil_depth", std::move(soil));
+            out_hf->set_layer("waterfall_mask", std::move(waterfall_mask));
+            res.output = inputs[0];
+            res.output.heightfield = std::move(out_hf);
+            res.output.metadata["bedrock_exposed_cells"] = std::to_string(exposed_bedrock_cells);
+            res.output.metadata["waterfall_cells"] = std::to_string(waterfall_cells);
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 5. world.generate_countryside (Voronoi Agricultural Fields + Terraced Vineyards + High-Voltage Power Pylons + Waterfalls!)
+    reg.register_op({
+        "world.generate_countryside",
+        "World",
+        "Generates peri-urban Voronoi agricultural patchwork fields (wheat, ploughed loam, pasture, terraced slope vineyards), rural hedgerows, high-voltage power transmission pylons, and extracts cliff waterfalls.",
+        1,
+        1,
+        {
+            {"field_count", "Agricultural Field Count", "Number of Voronoi countryside parcels around the city", int64_t{26}},
+            {"pylon_spacing_m", "Power Pylon Spacing (m)", "Distance between high-voltage transmission towers", 105.0},
+            {"seed", "Seed", "Deterministic RNG seed", int64_t{7070}},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
+            OpResult res;
+            if (inputs.empty() || !inputs[0].heightfield || inputs[0].heightfield->empty()) {
+                res.error = "world.generate_countryside requires a Heightfield on input 0";
+                return res;
+            }
+            const auto& in_hf = *inputs[0].heightfield;
+            auto hcol = resolve_heightfield_cpu(in_hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            if (!hcol) return res;
+
+            const uint32_t W = in_hf.width, H = in_hf.height;
+            const std::size_t N = static_cast<std::size_t>(W) * H;
+            const float cell_x = in_hf.cell_size_x(), cell_z = in_hf.cell_size_z();
+            const uint32_t field_n = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "field_count", 26), 4, 120));
+            const float pylon_sp = static_cast<float>(std::clamp(param_f64(node, "pylon_spacing_m", 105.0), 40.0, 250.0));
+            const uint32_t seed = static_cast<uint32_t>(param_i64(node, "seed", 7070));
+
+            FloatColumnPtr urban_mask = in_hf.layer("urban_mask");
+            FloatColumnPtr bldg_mask = in_hf.layer("building_mask");
+            FloatColumnPtr road_mask = in_hf.layer("road_mask");
+            FloatColumnPtr water_mask = in_hf.layer("water_mask");
+            FloatColumnPtr wf_mask = in_hf.layer("waterfall_mask");
+
+            auto city = inputs[0].city ? std::make_shared<CityLayout>(*inputs[0].city) : std::make_shared<CityLayout>();
+            std::vector<float> heights = *hcol;
+            std::vector<float> crop_mask(N, 0.0f); // Encodes crop_type/5.0 for terrain shader patchwork!
+
+            auto sample_grid = [&](const std::vector<float>* col, float wx, float wz) -> float {
+                if (!col || col->size() != N) return 0.0f;
+                const uint32_t gx = static_cast<uint32_t>(std::clamp(wx / in_hf.world_size_x, 0.0f, 1.0f) * static_cast<float>(W - 1u));
+                const uint32_t gy = static_cast<uint32_t>(std::clamp(wz / in_hf.world_size_z, 0.0f, 1.0f) * static_cast<float>(H - 1u));
+                return (*col)[static_cast<std::size_t>(gy) * W + gx];
+            };
+            auto slope_at = [&](float wx, float wz) -> float {
+                const uint32_t gx = static_cast<uint32_t>(std::clamp(wx / in_hf.world_size_x, 0.0f, 1.0f) * static_cast<float>(W - 1u));
+                const uint32_t gy = static_cast<uint32_t>(std::clamp(wz / in_hf.world_size_z, 0.0f, 1.0f) * static_cast<float>(H - 1u));
+                const uint32_t x0 = gx > 0 ? gx - 1 : gx, x1 = gx + 1 < W ? gx + 1 : gx;
+                const uint32_t y0 = gy > 0 ? gy - 1 : gy, y1 = gy + 1 < H ? gy + 1 : gy;
+                const float dx = (heights[static_cast<std::size_t>(gy) * W + x1] - heights[static_cast<std::size_t>(gy) * W + x0]) / (2.0f * cell_x);
+                const float dz = (heights[static_cast<std::size_t>(y1) * W + gx] - heights[static_cast<std::size_t>(y0) * W + gx]) / (2.0f * cell_z);
+                return std::sqrt(dx * dx + dz * dz);
+            };
+
+            // 1. Place Peri-Urban Agricultural Parcels (Golden Wheat, Ploughed Loam, Pasture & Slope Terraced Vineyards!)
+            const float cx_mid = in_hf.world_size_x * 0.5f, cz_mid = in_hf.world_size_z * 0.5f;
+            city->agricultural_fields.clear();
+            for (uint32_t i = 0; i < field_n * 3u && city->agricultural_fields.size() < field_n; ++i) {
+                const float ang = hash_unit_f32(seed, i, 1u) * 6.2831853f;
+                const float rad = 260.0f + hash_unit_f32(seed, i, 2u) * (std::min(in_hf.world_size_x, in_hf.world_size_z) * 0.46f - 260.0f);
+                const float fx = cx_mid + std::cos(ang) * rad;
+                const float fz = cz_mid + std::sin(ang) * rad;
+                if (fx < 55.0f || fx > in_hf.world_size_x - 55.0f || fz < 55.0f || fz > in_hf.world_size_z - 55.0f) continue;
+                if (sample_grid(urban_mask.get(), fx, fz) > 0.10f) continue;
+                if (sample_grid(bldg_mask.get(), fx, fz) > 0.05f) continue;
+                if (sample_grid(road_mask.get(), fx, fz) > 0.10f) continue;
+                if (sample_grid(water_mask.get(), fx, fz) > 0.05f) continue;
+                const float sl = slope_at(fx, fz);
+                if (sl > 0.44f) continue;
+
+                bool too_close = false;
+                for (const auto& ef : city->agricultural_fields) {
+                    const float dx = fx - ef.centroid.x, dz = fz - ef.centroid.z;
+                    if (dx * dx + dz * dz < 68.0f * 68.0f) { too_close = true; break; }
+                }
+                if (too_close) continue;
+
+                AgriculturalField fld;
+                fld.id = static_cast<uint32_t>(city->agricultural_fields.size()) + 1u;
+                const float fy = sample_grid(&heights, fx, fz);
+                fld.centroid = {fx, fy, fz};
+                fld.is_vineyard = (sl > 0.16f);
+                fld.crop_type = fld.is_vineyard ? 3u : static_cast<uint8_t>(i % 3u);
+                fld.row_yaw_rad = hash_unit_f32(seed, i, 3u) * 3.14159f;
+
+                const float fw = 34.0f + hash_unit_f32(seed, i, 4u) * 24.0f;
+                const float fd = 28.0f + hash_unit_f32(seed, i, 5u) * 22.0f;
+                const float c = std::cos(fld.row_yaw_rad), s = std::sin(fld.row_yaw_rad);
+                const float corners[4][2] = {{-fw * 0.5f, -fd * 0.5f}, {fw * 0.5f, -fd * 0.5f}, {fw * 0.5f, fd * 0.5f}, {-fw * 0.5f, fd * 0.5f}};
+                for (const auto& co : corners) {
+                    const float px = fx + co[0] * c - co[1] * s;
+                    const float pz = fz + co[0] * s + co[1] * c;
+                    fld.polygon.push_back({px, sample_grid(&heights, px, pz), pz});
+                }
+
+                // Stamp crop_mask + gentle hillside vineyard terracing!
+                const float max_r = std::max(fw, fd) * 0.65f;
+                const int32_t x0 = std::max(0, static_cast<int32_t>(std::floor((fx - max_r) / cell_x)));
+                const int32_t x1 = std::min(static_cast<int32_t>(W) - 1, static_cast<int32_t>(std::ceil((fx + max_r) / cell_x)));
+                const int32_t z0 = std::max(0, static_cast<int32_t>(std::floor((fz - max_r) / cell_z)));
+                const int32_t z1 = std::min(static_cast<int32_t>(H) - 1, static_cast<int32_t>(std::ceil((fz + max_r) / cell_z)));
+                for (int32_t gz = z0; gz <= z1; ++gz) {
+                    const float wz = static_cast<float>(gz) * cell_z - fz;
+                    for (int32_t gx = x0; gx <= x1; ++gx) {
+                        const float wx = static_cast<float>(gx) * cell_x - fx;
+                        const float lx = wx * c + wz * s;
+                        const float lz = -wx * s + wz * c;
+                        if (std::abs(lx) <= fw * 0.5f && std::abs(lz) <= fd * 0.5f) {
+                            const std::size_t gidx = static_cast<std::size_t>(gz) * W + static_cast<std::size_t>(gx);
+                            if (urban_mask && (*urban_mask)[gidx] > 0.15f) continue;
+                            if (bldg_mask && (*bldg_mask)[gidx] > 0.10f) continue;
+                            if (road_mask && (*road_mask)[gidx] > 0.15f) continue;
+                            if (water_mask && (*water_mask)[gidx] > 0.08f) continue;
+                            crop_mask[gidx] = static_cast<float>(fld.crop_type + 1u) * 0.25f;
+                            if (fld.is_vineyard) {
+                                // Subtle agricultural hillside terraces (2.2m steps)
+                                const float step = 2.2f;
+                                const float th = std::floor(heights[gidx] / step) * step + step * 0.5f;
+                                heights[gidx] = heights[gidx] * 0.78f + th * 0.22f;
+                            }
+                        }
+                    }
+                }
+                city->agricultural_fields.push_back(std::move(fld));
+            }
+
+            // 2. High-Voltage Steel Lattice Power Transmission Line sweeping across the rural hills!
+            city->power_pylons.clear();
+            const float px_start = 48.0f, px_end = in_hf.world_size_x - 48.0f;
+            const float pz_base = in_hf.world_size_z * 0.87f;
+            const int n_pylons = std::max(4, static_cast<int>((px_end - px_start) / pylon_sp));
+            for (int pi = 0; pi <= n_pylons; ++pi) {
+                const float t = static_cast<float>(pi) / static_cast<float>(n_pylons);
+                const float px = px_start + t * (px_end - px_start);
+                const float pz = std::clamp(pz_base - std::sin(t * 3.14159f) * 58.0f, 36.0f, in_hf.world_size_z - 36.0f);
+                if (sample_grid(water_mask.get(), px, pz) > 0.15f) continue;
+                if (sample_grid(bldg_mask.get(), px, pz) > 0.15f) continue;
+                const float py = sample_grid(&heights, px, pz);
+                city->power_pylons.push_back({{px, py, pz}, 0.0f, 22.0f});
+            }
+            for (std::size_t i = 0; i < city->power_pylons.size(); ++i) {
+                const std::size_t nxt = (i + 1 < city->power_pylons.size()) ? (i + 1) : (i > 0 ? i - 1 : 0);
+                if (nxt != i) {
+                    const Vec3f d = city->power_pylons[nxt].pos - city->power_pylons[i].pos;
+                    city->power_pylons[i].yaw_rad = std::atan2(d.x, d.z);
+                }
+            }
+
+            // 3. Extract 3D Cliff Waterfalls from steep flow/river drops!
+            city->waterfalls.clear();
+            if (wf_mask) {
+                for (uint32_t y = 8; y + 8 < H && city->waterfalls.size() < 4u; y += 8) {
+                    for (uint32_t x = 8; x + 8 < W && city->waterfalls.size() < 4u; x += 8) {
+                        const std::size_t idx = static_cast<std::size_t>(y) * W + x;
+                        if ((*wf_mask)[idx] < 0.58f) continue;
+                        const float wx = static_cast<float>(x) * cell_x;
+                        const float wz = static_cast<float>(y) * cell_z;
+                        if (urban_mask && (*urban_mask)[idx] > 0.2f) continue;
+                        // Trace steepest descent 6 cells to find plunge pool base
+                        uint32_t bx = x, by = y;
+                        for (int s = 0; s < 7; ++s) {
+                            float best_h = heights[static_cast<std::size_t>(by) * W + bx];
+                            uint32_t nx = bx, ny = by;
+                            for (int dy = -1; dy <= 1; ++dy) {
+                                for (int dx = -1; dx <= 1; ++dx) {
+                                    const uint32_t cx2 = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(bx) + dx, 1, static_cast<int>(W) - 2));
+                                    const uint32_t cy2 = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(by) + dy, 1, static_cast<int>(H) - 2));
+                                    const float nh = heights[static_cast<std::size_t>(cy2) * W + cx2];
+                                    if (nh < best_h) { best_h = nh; nx = cx2; ny = cy2; }
+                                }
+                            }
+                            if (nx == bx && ny == by) break;
+                            bx = nx; by = ny;
+                        }
+                        const float top_h = heights[idx];
+                        const float bot_h = heights[static_cast<std::size_t>(by) * W + bx];
+                        const float drop = top_h - bot_h;
+                        if (drop < 5.5f) continue;
+                        bool far_ok = true;
+                        for (const auto& ew : city->waterfalls) {
+                            const float ddx = wx - ew.top_pos.x, ddz = wz - ew.top_pos.z;
+                            if (ddx * ddx + ddz * ddz < 85.0f * 85.0f) { far_ok = false; break; }
+                        }
+                        if (!far_ok) continue;
+                        city->waterfalls.push_back({
+                            {wx, top_h + 0.4f, wz},
+                            {static_cast<float>(bx) * cell_x, bot_h + 0.3f, static_cast<float>(by) * cell_z},
+                            7.5f,
+                            drop,
+                        });
+                    }
+                }
+            }
+
+            auto out_hf = std::make_shared<Heightfield>(in_hf);
+            out_hf->set_layer("height", std::move(heights));
+            out_hf->set_layer("crop_mask", std::move(crop_mask));
+            res.output = inputs[0];
+            res.output.heightfield = std::move(out_hf);
+            res.output.city = std::move(city);
+            res.output.metadata["countryside_fields"] = std::to_string(res.output.city->agricultural_fields.size());
+            res.output.metadata["countryside_pylons"] = std::to_string(res.output.city->power_pylons.size());
+            res.output.metadata["countryside_waterfalls"] = std::to_string(res.output.city->waterfalls.size());
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 6. edit.paint_zone_mask (Interactive Viewport / MCP Brush Painting for Zones, Parks, Water & Sculpting!)
+    reg.register_op({
+        "edit.paint_zone_mask",
+        "Edit",
+        "Applies interactive JSON brush strokes (Park, Downtown, Forest, Water, Raise, Lower) onto heightfield layers with smooth falloff for live Studio/MCP editing.",
+        1,
+        1,
+        {
+            {"strokes_json", "Brush Strokes JSON", "JSON array of {x, z, radius, zone, strength} strokes", std::string("[]")},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
+            OpResult res;
+            if (inputs.empty() || !inputs[0].heightfield || inputs[0].heightfield->empty()) {
+                res.error = "edit.paint_zone_mask requires a Heightfield on input 0";
+                return res;
+            }
+            const auto& in_hf = *inputs[0].heightfield;
+            auto hcol = resolve_heightfield_cpu(in_hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            if (!hcol) return res;
+
+            nlohmann::json strokes;
+            try {
+                strokes = nlohmann::json::parse(param_str(node, "strokes_json", "[]"));
+            } catch (const std::exception& e) {
+                res.error = std::string("Invalid strokes_json: ") + e.what();
+                return res;
+            }
+            if (!strokes.is_array()) {
+                res.error = "strokes_json must be a JSON array";
+                return res;
+            }
+
+            const uint32_t W = in_hf.width, H = in_hf.height;
+            const std::size_t N = static_cast<std::size_t>(W) * H;
+            const float cx = in_hf.cell_size_x(), cz = in_hf.cell_size_z();
+
+            std::vector<float> heights = *hcol;
+            std::vector<float> park_m = in_hf.layer("park_mask") ? *in_hf.layer("park_mask") : std::vector<float>(N, 0.0f);
+            std::vector<float> urban_m = in_hf.layer("urban_mask") ? *in_hf.layer("urban_mask") : std::vector<float>(N, 0.0f);
+            std::vector<float> water_m = in_hf.layer("water_mask") ? *in_hf.layer("water_mask") : std::vector<float>(N, 0.0f);
+
+            std::size_t applied = 0;
+            for (const auto& js : strokes) {
+                if (!js.is_object()) continue;
+                const float sx = js.value("x", in_hf.world_size_x * 0.5f);
+                const float sz = js.value("z", in_hf.world_size_z * 0.5f);
+                const float rad = std::clamp(js.value("radius", 36.0f), 4.0f, 300.0f);
+                const float str = std::clamp(js.value("strength", 1.0f), 0.05f, 5.0f);
+                const std::string zone = js.value("zone", std::string("Park"));
+
+                const int32_t x0 = std::max(0, static_cast<int32_t>(std::floor((sx - rad) / cx)));
+                const int32_t x1 = std::min(static_cast<int32_t>(W) - 1, static_cast<int32_t>(std::ceil((sx + rad) / cx)));
+                const int32_t z0 = std::max(0, static_cast<int32_t>(std::floor((sz - rad) / cz)));
+                const int32_t z1 = std::min(static_cast<int32_t>(H) - 1, static_cast<int32_t>(std::ceil((sz + rad) / cz)));
+                for (int32_t gz = z0; gz <= z1; ++gz) {
+                    const float wz = static_cast<float>(gz) * cz;
+                    for (int32_t gx = x0; gx <= x1; ++gx) {
+                        const float wx = static_cast<float>(gx) * cx;
+                        const float d = std::sqrt((wx - sx) * (wx - sx) + (wz - sz) * (wz - sz));
+                        if (d > rad) continue;
+                        const float t = 1.0f - (d / rad);
+                        const float fall = t * t * (3.0f - 2.0f * t);
+                        const std::size_t idx = static_cast<std::size_t>(gz) * W + static_cast<std::size_t>(gx);
+                        if (zone == "Park" || zone == "Forest") {
+                            park_m[idx] = std::max(park_m[idx], std::min(1.0f, fall * str));
+                            urban_m[idx] *= (1.0f - fall * 0.85f);
+                        } else if (zone == "Downtown" || zone == "Historic") {
+                            urban_m[idx] = std::max(urban_m[idx], std::min(1.0f, fall * str));
+                            park_m[idx] *= (1.0f - fall * 0.85f);
+                        } else if (zone == "Water") {
+                            water_m[idx] = std::max(water_m[idx], std::min(1.0f, fall * str));
+                            heights[idx] -= fall * 2.5f * str;
+                        } else if (zone == "Raise") {
+                            heights[idx] += fall * 8.0f * str;
+                        } else if (zone == "Lower") {
+                            heights[idx] -= fall * 8.0f * str;
+                        }
+                    }
+                }
+                ++applied;
+            }
+
+            auto out_hf = std::make_shared<Heightfield>(in_hf);
+            out_hf->set_layer("height", std::move(heights));
+            out_hf->set_layer("park_mask", std::move(park_m));
+            out_hf->set_layer("urban_mask", std::move(urban_m));
+            out_hf->set_layer("water_mask", std::move(water_m));
+            res.output = inputs[0];
+            res.output.heightfield = std::move(out_hf);
+            res.output.metadata["paint_strokes_applied"] = std::to_string(applied);
             res.ok = true;
             return res;
         },

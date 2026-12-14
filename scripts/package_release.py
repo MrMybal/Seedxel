@@ -87,6 +87,10 @@ def main() -> int:
             shutil.copy2(module, py_dir)
     for script in (repo / "python" / "seedxel_ai").glob("*.py"):
         shutil.copy2(script, py_dir / "seedxel_ai")
+    workers = app_dir / "scripts" / "genai_bridge"
+    workers.mkdir(parents=True)
+    for script in (repo / "scripts" / "genai_bridge").glob("*.py"):
+        shutil.copy2(script, workers)
     shutil.copytree(repo / "assets" / "presets", app_dir / "assets" / "presets", dirs_exist_ok=True)
     shutil.copytree(repo / "Documentation", app_dir / "Documentation")
     for name in ("LICENSE", "README.md", "README.fr.md", "VERSION.md", "VERSION.fr.md"):

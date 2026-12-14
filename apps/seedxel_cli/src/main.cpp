@@ -25,7 +25,7 @@ void print_usage() {
         << "  seedxel-cli export-ue5 --out-dir <pkg_dir> [--pcg-dir <pcg_dir>]\n"
         << "  seedxel-cli dataset --out-dir <dir> [--count 8] [--res 128]\n"
         << "  seedxel-cli infer <model.sxnn.json> [--out preview.png] [--seed 9999]\n"
-        << "  seedxel-cli render-3d <unified|city|world|sdf|ruins|graph.sxg> --out render3d.png [--width 1024] [--height 768] [--mode 0..2] [--yaw 0.65] [--pitch 0.45]\n"
+        << "  seedxel-cli render-3d <unified|city|world|sdf|ruins|graph.sxg> --out render3d.png [--width 1024] [--height 768] [--mode 0..2] [--yaw 0.65] [--pitch 0.45] [--zoom 1] [--target-y 0] [--time day|sunset|night] [--rain 0..1] [--shadow-size 3072] [--export-glb scene.glb]\n"
         << "  seedxel-cli cook <graph.sxg> [--preview preview.png] [--viz 0..4] [--exr height.exr] [--glb mesh.glb]\n"
         << "  seedxel-cli invoke <operation> <args.json>\n"
         << "  seedxel-cli mcp                         (MCP server over stdio)\n";
@@ -38,8 +38,7 @@ int main(int argc, char** argv) {
     std::string gpu_err;
     session.init_gpu({}, false, &gpu_err);
 
-    cymcp::Registry operations(cymcp::Policy::allow_all());
-    session.register_mcp_operations(operations);
+    auto& operations = session.operations();
 
     const std::string command = (argc > 1) ? argv[1] : "help";
 
@@ -106,7 +105,8 @@ int main(int argc, char** argv) {
         if (command == "mcp") {
             session.create_demo_graph();
             cymcp::McpServer server(operations, "Seedxel");
-            server.serve_stdio(std::cin, std::cout);
+            // One mutable graph and one GPU context per server.
+            server.serve_stdio(std::cin, std::cout, 1);
             return 0;
         }
 
@@ -346,15 +346,27 @@ int main(int argc, char** argv) {
             }
             const std::string target = argv[2];
             std::string out_png = "seedxel_render3d.png";
+            std::string out_glb;
             sx::viewport::Render3DOptions ropts;
             for (int i = 3; i < argc; ++i) {
                 const std::string_view arg(argv[i]);
                 if (arg == "--out" && i + 1 < argc) out_png = argv[++i];
+                else if (arg == "--export-glb" && i + 1 < argc) out_glb = argv[++i];
                 else if (arg == "--width" && i + 1 < argc) ropts.width = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
                 else if (arg == "--height" && i + 1 < argc) ropts.height = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
                 else if (arg == "--mode" && i + 1 < argc) ropts.mode = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
                 else if (arg == "--yaw" && i + 1 < argc) ropts.camera.yaw_rad = std::strtof(argv[++i], nullptr);
                 else if (arg == "--pitch" && i + 1 < argc) ropts.camera.pitch_rad = std::strtof(argv[++i], nullptr);
+                else if (arg == "--zoom" && i + 1 < argc) ropts.distance_scale = std::strtof(argv[++i], nullptr);
+                else if (arg == "--target-y" && i + 1 < argc) ropts.target_y_bias = std::strtof(argv[++i], nullptr);
+                else if (arg == "--shadow-size" && i + 1 < argc) ropts.shadow_map_size = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+                else if (arg == "--rain" && i + 1 < argc) ropts.rain_wetness = std::strtof(argv[++i], nullptr);
+                else if (arg == "--time" && i + 1 < argc) {
+                    const std::string_view tv(argv[++i]);
+                    if (tv == "sunset" || tv == "golden" || tv == "1") ropts.time_of_day = 1;
+                    else if (tv == "night" || tv == "2") ropts.time_of_day = 2;
+                    else ropts.time_of_day = 0;
+                }
             }
 
             if (target == "city") {
@@ -398,7 +410,7 @@ int main(int argc, char** argv) {
                 std::cerr << "3D Render failed: " << (st.ok ? err : st.error) << '\n';
                 return 1;
             }
-            std::cout << nlohmann::json{
+            nlohmann::json out_j = {
                 {"ok", true},
                 {"scene", target},
                 {"path", out_png},
@@ -412,7 +424,20 @@ int main(int argc, char** argv) {
                 {"used_indirect_instancing", st.used_indirect_instancing},
                 {"gpu_ms", st.gpu_ms},
                 {"mode", ropts.mode},
-            }.dump(2) << '\n';
+                {"time_of_day", ropts.time_of_day},
+                {"rain_wetness", ropts.rain_wetness},
+            };
+            if (!out_glb.empty()) {
+                std::size_t gv = 0, gt = 0;
+                std::string gerr;
+                if (!sx::viewport::Vulkan3DRenderer::export_scene_glb(
+                        report.output, session.eval_context(), out_glb, 2u, &gv, &gt, &gerr)) {
+                    std::cerr << "AAA GLB export failed: " << gerr << '\n';
+                    return 1;
+                }
+                out_j["exported_glb"] = {{"path", out_glb}, {"vertices", gv}, {"triangles", gt}};
+            }
+            std::cout << out_j.dump(2) << '\n';
             return 0;
         }
 

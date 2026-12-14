@@ -2,6 +2,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 
@@ -37,7 +39,9 @@ bool load_modular_kit(const std::string& kit_json_path,
         for (const auto& jp : j["pieces"]) {
             ModularPieceDef p;
             p.id = jp.at("id").get<std::string>();
-            const std::string rel_glb = jp.value("glb", std::string{});
+            const std::string rel_glb = jp.contains("mesh")
+                                      ? jp.value("mesh", std::string{})
+                                      : jp.value("glb", std::string{});
             if (!rel_glb.empty()) {
                 std::filesystem::path gp(rel_glb);
                 if (gp.is_relative()) gp = base_dir / gp;
@@ -68,7 +72,7 @@ bool load_modular_kit(const std::string& kit_json_path,
 
             if (load_piece_meshes && !p.glb_path.empty()) {
                 auto mesh = std::make_shared<PolyMesh>();
-                if (!read_mesh_glb(p.glb_path, *mesh, error_out)) {
+                if (!read_mesh_universal(p.glb_path, *mesh, error_out)) {
                     return false;
                 }
                 p.loaded_mesh = std::move(mesh);
@@ -76,6 +80,93 @@ bool load_modular_kit(const std::string& kit_json_path,
 
             kit.pieces.push_back(std::move(p));
         }
+    }
+
+    out_kit = std::move(kit);
+    return true;
+}
+
+bool load_modular_kit_directory(const std::string& directory_path,
+                                ModularKit& out_kit,
+                                std::string* error_out) {
+    const std::filesystem::path dir(directory_path);
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec)) {
+        if (error_out) *error_out = "Modular kit directory does not exist: " + directory_path;
+        return false;
+    }
+
+    auto to_lower = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    };
+
+    // If the folder contains a .sxkit.json manifest, load it directly first!
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file()) continue;
+        const std::string fname = to_lower(entry.path().filename().string());
+        if (fname.size() >= 11 && fname.substr(fname.size() - 11) == ".sxkit.json") {
+            return load_modular_kit(entry.path().string(), out_kit, true, error_out);
+        }
+    }
+
+    ModularKit kit;
+    kit.name = dir.filename().string();
+    kit.source_path = dir.string();
+    kit.base_grid_unit = 4.0f;
+    kit.floor_height = 3.2f;
+
+    std::vector<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file()) continue;
+        const std::string ext = to_lower(entry.path().extension().string());
+        if (ext == ".glb" || ext == ".obj" || ext == ".fbx" || ext == ".usda" || ext == ".blend") {
+            files.push_back(entry.path());
+        }
+    }
+    std::sort(files.begin(), files.end());
+
+    for (const auto& fpath : files) {
+        auto mesh = std::make_shared<PolyMesh>();
+        std::string load_err;
+        if (!read_mesh_universal(fpath.string(), *mesh, &load_err)) continue;
+        if (mesh->vertex_count() == 0 || mesh->triangle_count() == 0) continue;
+
+        const Bounds3f b = mesh->compute_bounds();
+        const Vec3f sz{
+            std::max(0.25f, b.max_pt.x - b.min_pt.x),
+            std::max(0.25f, b.max_pt.y - b.min_pt.y),
+            std::max(0.25f, b.max_pt.z - b.min_pt.z),
+        };
+
+        ModularPieceDef p;
+        p.id = to_lower(fpath.stem().string());
+        p.glb_path = fpath.lexically_normal().string();
+        p.grid_size = sz;
+        p.loaded_mesh = std::move(mesh);
+
+        // Infer semantic role tags from filename conventions
+        if (p.id.find("window") != std::string::npos) p.tags.push_back("wall_window");
+        if (p.id.find("door") != std::string::npos || p.id.find("shop") != std::string::npos || p.id.find("entry") != std::string::npos) {
+            p.tags.push_back("wall_door");
+        }
+        if (p.id.find("roof") != std::string::npos || p.id.find("mansard") != std::string::npos || p.id.find("cornice") != std::string::npos) {
+            p.tags.push_back("roof");
+        }
+        if (p.id.find("floor") != std::string::npos || p.id.find("slab") != std::string::npos) p.tags.push_back("floor_slab");
+        if (p.id.find("corner") != std::string::npos || p.id.find("pilaster") != std::string::npos) p.tags.push_back("corner");
+        if (p.id.find("balcony") != std::string::npos) p.tags.push_back("balcony");
+        if (p.id.find("stair") != std::string::npos) p.tags.push_back("stair");
+        if (p.tags.empty() || p.id.find("solid") != std::string::npos || p.id.find("wall") != std::string::npos) {
+            p.tags.push_back("wall_solid");
+        }
+        kit.pieces.push_back(std::move(p));
+    }
+
+    if (kit.pieces.empty()) {
+        if (error_out) *error_out = "No loadable modular meshes (.glb/.fbx/.obj/.usda/.blend) found in: " + directory_path;
+        return false;
     }
 
     out_kit = std::move(kit);

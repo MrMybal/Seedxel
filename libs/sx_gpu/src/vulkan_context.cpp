@@ -1,4 +1,6 @@
+#ifndef SEEDXEL_HAS_CYVEYL
 #define VMA_IMPLEMENTATION
+#endif
 #include "sx/gpu/vulkan_context.hpp"
 #include "sx/core/hash.hpp"
 #include "sx/gpu/slang_compiler.hpp"
@@ -229,6 +231,12 @@ bool VulkanContext::init(const std::vector<const char*>& extra_instance_extensio
 
 void VulkanContext::shutdown() {
     ready_ = false;
+#ifdef SEEDXEL_HAS_CYVEYL
+    // Python may retain a session after the shared renderer has shut down.
+    // Restore the context's own dispatch table before destroying its resources.
+    if (instance_ != VK_NULL_HANDLE) volkLoadInstance(instance_);
+    if (device_ != VK_NULL_HANDLE) volkLoadDevice(device_);
+#endif
     if (device_ != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device_);
         for (auto& [_, cp] : pipeline_cache_) {

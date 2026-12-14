@@ -1,5 +1,6 @@
 #include "sx/core/image_io.hpp"
 #include "sx/io/exchange.hpp"
+#include "sx/mcp/live_link.hpp"
 #include "sx/mcp/session.hpp"
 #include "sx/viewport/renderer_3d.hpp"
 
@@ -378,6 +379,10 @@ int main(int, char**) {
     PreviewTexture preview_tex;
     bool needs_cook = true;
     bool needs_preview = true;
+    uint32_t time_of_day_3d = 0; // 0=Day, 1=Golden Sunset, 2=Night City
+    float rain_wetness_3d = 0.0f;
+    int render_backend_3d = 0;   // 0=Auto (Cyveyl), 1=Native Vulkan, 2=Cyveyl 2.4
+    int cyveyl_mode_3d = 0;      // 0=RasterPure, 1=RasterForward, 2=Hybrid RT, 3=PathTrace RT, 4=PathTrace Offline
     bool rebuild_swapchain = false;
     bool view_3d = true;
     bool enable_shadows_3d = true;
@@ -493,6 +498,10 @@ int main(int, char**) {
             ropts.height = 576;
             ropts.mode = std::min(viz_mode, 2u);
             ropts.enable_shadows = enable_shadows_3d;
+            ropts.time_of_day = time_of_day_3d;
+            ropts.rain_wetness = rain_wetness_3d;
+            ropts.backend = static_cast<sx::viewport::RenderBackend>(render_backend_3d);
+            ropts.cyveyl_mode = static_cast<sx::viewport::CyveylMode>(cyveyl_mode_3d);
             ropts.auto_frame = camera_auto_frame;
             ropts.camera = camera3d;
             std::vector<uint8_t> rgba;
@@ -502,7 +511,11 @@ int main(int, char**) {
                 camera3d = st.used_camera;
                 camera_auto_frame = false;
                 preview_tex.upload(session.gpu(), upload_pool, st.width, st.height, rgba.data());
-                status_message = "Cook " + std::to_string(last_cook.total_ms) + " ms | 3D Vulkan " +
+                status_message = "Cook " + std::to_string(last_cook.total_ms) + " ms | " +
+                                 (st.used_cyveyl ? ("Cyveyl 2.4 [" + st.cyveyl_mode_name +
+                                                    (st.cache_hit ? " CACHED" : "") + " " +
+                                                    std::to_string(static_cast<int>(st.gpu_ms)) + "ms] ")
+                                                 : "Vulkan ") +
                                  std::to_string(st.triangles) + " tris | Inst " +
                                  std::to_string(st.instances_visible) + "/" + std::to_string(st.instances_submitted) +
                                  (st.used_shadows ? " | PCF Shadows" : "") + " (" + std::to_string(st.gpu_ms) + " ms)";
@@ -523,6 +536,10 @@ int main(int, char**) {
         needs_preview = false;
     };
 
+    sx::mcp::LiveLinkServer live_link;
+    int tool_3d_mode = 0; // 0=Orbit, 1=Paint Park, 2=Paint Downtown, 3=Paint Water, 4=Sculpt Raise, 5=Draw Road Spline
+    float tool_3d_radius = 45.0f;
+
     auto recook_and_upload = [&]() {
         last_cook = session.cook();
         ++cook_revision;
@@ -533,6 +550,21 @@ int main(int, char**) {
         }
         needs_cook = false;
         upload_preview();
+        if (live_link.is_running() && live_link.client_count() > 0) {
+            const std::string live_glb = "seedxel_livelink_live.glb";
+            std::size_t gv = 0, gt = 0;
+            if (sx::viewport::Vulkan3DRenderer::export_scene_glb(
+                    last_cook.output, session.eval_context(), live_glb, 2u, &gv, &gt)) {
+                sx::mcp::LiveLinkSceneUpdate upd;
+                upd.revision = cook_revision;
+                upd.scene_name = "SeedxelStudioLive";
+                upd.glb_path = std::filesystem::absolute(live_glb).string();
+                upd.buildings = last_cook.output.city ? last_cook.output.city->buildings.size() : 0u;
+                upd.triangles = gt;
+                upd.instances = last_cook.output.instances ? last_cook.output.instances->count() : 0u;
+                live_link.broadcast_scene_update(upd);
+            }
+        }
     };
 
     bool running = true;
@@ -568,6 +600,9 @@ int main(int, char**) {
             recook_and_upload();
         } else if (needs_preview) {
             upload_preview();
+        }
+        if (live_link.is_running()) {
+            live_link.poll(&session);
         }
 
         ImGui_ImplVulkan_NewFrame();
@@ -810,8 +845,64 @@ int main(int, char**) {
                     needs_preview = true;
                 }
                 ImGui::SameLine();
+                static const char* kBackendLabels[] = {"Auto(Cyveyl)", "NativeVK", "Cyveyl 2.4"};
+                ImGui::SetNextItemWidth(112.0f);
+                if (ImGui::Combo("Engine", &render_backend_3d, kBackendLabels, 3)) {
+                    needs_preview = true;
+                }
+                if (sx::viewport::Vulkan3DRenderer::is_cyveyl_available() && render_backend_3d != 1) {
+                    ImGui::SameLine();
+                    static const char* kCyModes[] = {"RasterPure", "Forward+", "Hybrid RT", "PT Realtime", "PT Offline"};
+                    ImGui::SetNextItemWidth(108.0f);
+                    if (ImGui::Combo("CyMode", &cyveyl_mode_3d, kCyModes, 5)) {
+                        needs_preview = true;
+                    }
+                }
+                ImGui::SameLine();
+                static const char* kTodLabels[] = {"Day", "Sunset", "Night"};
+                int tod_i = static_cast<int>(std::min(time_of_day_3d, 2u));
+                ImGui::SetNextItemWidth(92.0f);
+                if (ImGui::Combo("Sky", &tod_i, kTodLabels, 3)) {
+                    time_of_day_3d = static_cast<uint32_t>(tod_i);
+                    needs_preview = true;
+                }
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(80.0f);
+                if (ImGui::SliderFloat("Rain", &rain_wetness_3d, 0.0f, 1.0f, "%.2f")) {
+                    needs_preview = true;
+                }
+                ImGui::SameLine();
                 if (ImGui::Checkbox("PCF Shadows", &enable_shadows_3d)) {
                     needs_preview = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Export GLB")) {
+                    std::size_t gv = 0, gt = 0;
+                    std::string gerr;
+                    if (sx::viewport::Vulkan3DRenderer::export_scene_glb(
+                            last_cook.output, session.eval_context(), "seedxel_studio_scene.glb", 2u, &gv, &gt, &gerr)) {
+                        status_message = "Exported AAA 3D Scene -> seedxel_studio_scene.glb (" + std::to_string(gt) + " tris)";
+                    } else {
+                        status_message = "GLB export failed: " + gerr;
+                    }
+                }
+                ImGui::SameLine();
+                static const char* k3DTools[] = {"Orbit", "Paint Park", "Paint Downtown", "Paint Water", "Sculpt Raise", "Draw Road"};
+                ImGui::SetNextItemWidth(122.0f);
+                ImGui::Combo("Tool", &tool_3d_mode, k3DTools, 6);
+                ImGui::SameLine();
+                if (ImGui::Button(live_link.is_running() ? "Live-Link: ON" : "Live-Link UE5")) {
+                    if (live_link.is_running()) {
+                        live_link.stop();
+                        status_message = "UE5 Live-Link server stopped";
+                    } else {
+                        std::string lerr;
+                        if (live_link.start(47821, &lerr)) {
+                            status_message = "UE5 Live-Link listening on 127.0.0.1:47821";
+                        } else {
+                            status_message = "Live-Link error: " + lerr;
+                        }
+                    }
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("Reset Cam")) {
@@ -821,7 +912,7 @@ int main(int, char**) {
                     needs_preview = true;
                 }
                 ImGui::SameLine();
-                ImGui::TextDisabled("(Right-drag: orbit, Scroll: zoom)");
+                ImGui::TextDisabled(tool_3d_mode == 0 ? "(Right-drag: orbit, Scroll: zoom)" : "(Left-click 3D terrain to edit!)");
             } else {
                 static const char* kVizLabels[] = {"Shaded", "Height", "Slope", "Flow", "Curvature"};
                 int cur_viz = static_cast<int>(viz_mode);
@@ -876,6 +967,68 @@ int main(int, char**) {
                     }
                 }
                 if (view_3d && ImGui::IsItemHovered()) {
+                    if (tool_3d_mode > 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && last_cook.output.heightfield) {
+                        // Interactive 3D Viewport Raycast onto terrain horizontal plane!
+                        const ImVec2 mp = ImGui::GetIO().MousePos;
+                        const float ndc_x = ((mp.x - img_min.x) / std::max(1.0f, draw_w)) * 2.0f - 1.0f;
+                        const float ndc_y = 1.0f - ((mp.y - img_min.y) / std::max(1.0f, draw_h)) * 2.0f;
+                        const float cy = std::cos(camera3d.yaw_rad), sy = std::sin(camera3d.yaw_rad);
+                        const float cp = std::cos(camera3d.pitch_rad), sp = std::sin(camera3d.pitch_rad);
+                        const sx::Vec3f eye{
+                            camera3d.target.x + camera3d.distance * cp * sy,
+                            camera3d.target.y + camera3d.distance * sp,
+                            camera3d.target.z + camera3d.distance * cp * cy,
+                        };
+                        const sx::Vec3f fwd = sx::normalize(camera3d.target - eye);
+                        const sx::Vec3f right = sx::normalize({-fwd.z, 0.0f, fwd.x});
+                        const sx::Vec3f up{
+                            right.y * fwd.z - right.z * fwd.y,
+                            right.z * fwd.x - right.x * fwd.z,
+                            right.x * fwd.y - right.y * fwd.x,
+                        };
+                        const float tan_half = std::tan(camera3d.fov_deg * 0.5f * 3.14159265f / 180.0f);
+                        const sx::Vec3f ray = sx::normalize(fwd + right * (ndc_x * aspect * tan_half) + up * (ndc_y * tan_half));
+                        if (std::abs(ray.y) > 1e-4f) {
+                            const float t_hit = (camera3d.target.y - eye.y) / ray.y;
+                            if (t_hit > 0.0f) {
+                                const auto& hf = *last_cook.output.heightfield;
+                                const float wx = std::clamp(eye.x + ray.x * t_hit, 12.0f, hf.world_size_x - 12.0f);
+                                const float wz = std::clamp(eye.z + ray.z * t_hit, 12.0f, hf.world_size_z - 12.0f);
+                                const auto out_id = session.graph().output_node();
+                                auto* onode = session.graph().find_node(out_id);
+                                if (tool_3d_mode == 5) {
+                                    if (!onode || onode->type != "edit.draw_road_spline") {
+                                        const auto ns = session.graph().add_node("edit.draw_road_spline", session.registry(), "UserRoadSpline", 1120.0f, 120.0f);
+                                        if (out_id != 0) session.graph().connect(out_id, 0, ns, 0);
+                                        session.graph().set_output_node(ns);
+                                        onode = session.graph().find_node(ns);
+                                    }
+                                    if (onode) {
+                                        nlohmann::json pts = nlohmann::json::array();
+                                        try { pts = nlohmann::json::parse(sx::graph::param_str(*onode, "points_json", "[]")); } catch (...) {}
+                                        pts.push_back({{"x", wx}, {"z", wz}});
+                                        session.graph().set_param(onode->id, "points_json", pts.dump());
+                                        needs_cook = true;
+                                    }
+                                } else {
+                                    static const char* kZoneNames[] = {"", "Park", "Downtown", "Water", "Raise"};
+                                    if (!onode || onode->type != "edit.paint_zone_mask") {
+                                        const auto np = session.graph().add_node("edit.paint_zone_mask", session.registry(), "ZoneBrushEdit", 1120.0f, 120.0f);
+                                        if (out_id != 0) session.graph().connect(out_id, 0, np, 0);
+                                        session.graph().set_output_node(np);
+                                        onode = session.graph().find_node(np);
+                                    }
+                                    if (onode) {
+                                        nlohmann::json arr = nlohmann::json::array();
+                                        try { arr = nlohmann::json::parse(sx::graph::param_str(*onode, "strokes_json", "[]")); } catch (...) {}
+                                        arr.push_back({{"x", wx}, {"z", wz}, {"radius", tool_3d_radius}, {"zone", kZoneNames[tool_3d_mode]}, {"strength", 1.0f}});
+                                        session.graph().set_param(onode->id, "strokes_json", arr.dump());
+                                        needs_cook = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (ImGui::IsMouseDragging(ImGuiMouseButton_Right)) {
                         const ImVec2 d = ImGui::GetIO().MouseDelta;
                         camera3d.yaw_rad -= d.x * 0.008f;

@@ -1,7 +1,10 @@
 #include "sx/ops/geo_ops.hpp"
+#include "sx/io/exchange.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <cstdint>
 #include <unordered_map>
 
@@ -744,6 +747,251 @@ void register_geo_operators(graph::OperatorRegistry& reg) {
             res.output.metadata["cga_pitched_roofs"] = std::to_string(pitched_roofs);
             res.output.metadata["cga_balconies"] = std::to_string(balconies);
             res.output.metadata["cga_chimneys"] = std::to_string(chimneys);
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 10. foliage.generate_tree_mesh (Space Colonization + Da Vinci Pipe-Model Multi-LOD Procedural Tree Generator!)
+    reg.register_op({
+        "foliage.generate_tree_mesh",
+        "Geometry",
+        "Generates a multi-LOD 3D procedural tree PolyMesh using Space Colonization branching, Da Vinci pipe-model trunk/limb tapering, root flare, and angled foliage clusters (ready for .glb / UE5 Nanite).",
+        0,
+        1,
+        {
+            {"species", "Species", "Tree archetype: oak, pine, autumn_maple, or cypress", std::string("oak")},
+            {"height_m", "Height (m)", "Total tree height in meters", 11.5},
+            {"crown_radius_m", "Crown Radius (m)", "Horizontal foliage crown radius", 4.6},
+            {"lod", "LOD Level", "0=High (Nanite), 1=Medium, 2=Low, 3=Cross-Billboard", int64_t{0}},
+            {"seed", "Seed", "Deterministic RNG seed", int64_t{4242}},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>&, const EvalContext&) -> OpResult {
+            OpResult res;
+            const std::string species = param_str(node, "species", "oak");
+            const float total_h = static_cast<float>(std::clamp(param_f64(node, "height_m", 11.5), 3.0, 45.0));
+            const float crown_r = static_cast<float>(std::clamp(param_f64(node, "crown_radius_m", 4.6), 1.0, 20.0));
+            const int lod = static_cast<int>(std::clamp<int64_t>(param_i64(node, "lod", 0), 0, 3));
+            const uint32_t seed = static_cast<uint32_t>(param_i64(node, "seed", 4242));
+
+            auto p = std::make_shared<std::vector<Vec3f>>();
+            auto n = std::make_shared<std::vector<Vec3f>>();
+            auto uv = std::make_shared<std::vector<Vec2f>>();
+            auto idx = std::make_shared<std::vector<uint32_t>>();
+
+            auto emit_card = [&](const Vec3f& c, const Vec3f& ax, const Vec3f& ay, float w, float h) {
+                const uint32_t vb = static_cast<uint32_t>(p->size());
+                Vec3f nn{ax.y * ay.z - ax.z * ay.y, ax.z * ay.x - ax.x * ay.z, ax.x * ay.y - ax.y * ay.x};
+                const float nl = std::max(1e-5f, std::sqrt(nn.x * nn.x + nn.y * nn.y + nn.z * nn.z));
+                nn = {nn.x / nl, nn.y / nl, nn.z / nl};
+                const Vec3f hw = ax * (w * 0.5f), hh = ay * (h * 0.5f);
+                p->push_back(c - hw - hh); p->push_back(c + hw - hh); p->push_back(c + hw + hh); p->push_back(c - hw + hh);
+                for (int k = 0; k < 4; ++k) n->push_back(nn);
+                uv->push_back({0, 0}); uv->push_back({1, 0}); uv->push_back({1, 1}); uv->push_back({0, 1});
+                idx->push_back(vb); idx->push_back(vb + 1); idx->push_back(vb + 2);
+                idx->push_back(vb); idx->push_back(vb + 2); idx->push_back(vb + 3);
+            };
+
+            if (lod >= 3) {
+                // LOD3: Ultra-low-poly 2-plane crossed foliage billboard card!
+                emit_card({0, total_h * 0.5f, 0}, {1, 0, 0}, {0, 1, 0}, crown_r * 2.0f, total_h);
+                emit_card({0, total_h * 0.5f, 0}, {0, 0, 1}, {0, 1, 0}, crown_r * 2.0f, total_h);
+            } else {
+                const bool is_conifer = (species == "pine" || species == "cypress");
+                const float trunk_base_h = total_h * (is_conifer ? 0.22f : 0.36f);
+                const float crown_h = total_h - trunk_base_h;
+
+                // 1. Seed 3D Space-Colonization crown attractors inside species-appropriate volume
+                const int n_attr = (lod == 0) ? 140 : ((lod == 1) ? 72 : 34);
+                struct Attractor { Vec3f pos; bool active = true; };
+                std::vector<Attractor> attrs;
+                attrs.reserve(static_cast<std::size_t>(n_attr));
+                for (int i = 0; i < n_attr; ++i) {
+                    const float u1 = hash_unit_f32(seed, static_cast<uint32_t>(i), 1u);
+                    const float u2 = hash_unit_f32(seed, static_cast<uint32_t>(i), 2u);
+                    const float u3 = hash_unit_f32(seed, static_cast<uint32_t>(i), 3u);
+                    const float ang = u1 * 6.2831853f;
+                    const float fy = u2;
+                    const float env_r = is_conifer
+                        ? crown_r * (1.0f - fy * 0.88f)
+                        : crown_r * std::sin(std::clamp(fy, 0.05f, 0.98f) * 3.14159f);
+                    const float rr = env_r * std::sqrt(u3);
+                    attrs.push_back({{std::cos(ang) * rr, trunk_base_h + fy * crown_h, std::sin(ang) * rr}, true});
+                }
+
+                // 2. Grow main curved trunk + iterative Space-Colonization branches!
+                struct BranchNode {
+                    Vec3f pos;
+                    int parent = -1;
+                    float radius = 0.06f;
+                    int child_count = 0;
+                    Vec3f grow_dir{0, 0, 0};
+                    int pull_count = 0;
+                };
+                std::vector<BranchNode> nodes;
+                const float step_len = std::clamp(total_h * (lod == 0 ? 0.075f : 0.11f), 0.55f, 1.6f);
+                const int trunk_steps = std::max(3, static_cast<int>(trunk_base_h / step_len));
+                Vec3f cur{0, 0, 0};
+                nodes.push_back({cur, -1, 0.1f, 0, {0, 0, 0}, 0});
+                for (int s = 1; s <= trunk_steps; ++s) {
+                    const float sway_x = (hash_unit_f32(seed, static_cast<uint32_t>(s), 9u) - 0.5f) * 0.16f;
+                    const float sway_z = (hash_unit_f32(seed, static_cast<uint32_t>(s), 10u) - 0.5f) * 0.16f;
+                    cur = {cur.x + sway_x, cur.y + step_len, cur.z + sway_z};
+                    nodes.back().child_count++;
+                    nodes.push_back({cur, static_cast<int>(nodes.size()) - 1, 0.08f, 0, {0, 0, 0}, 0});
+                }
+
+                const float infl_r = crown_r * 1.45f;
+                const float kill_r = step_len * 1.45f;
+                const int max_iters = (lod == 0) ? 26 : ((lod == 1) ? 16 : 10);
+                for (int it = 0; it < max_iters && nodes.size() < 260u; ++it) {
+                    for (auto& bn : nodes) { bn.grow_dir = {0, 0, 0}; bn.pull_count = 0; }
+                    bool any_active = false;
+                    for (auto& at : attrs) {
+                        if (!at.active) continue;
+                        int best_n = -1;
+                        float best_d2 = infl_r * infl_r;
+                        for (std::size_t ni = 0; ni < nodes.size(); ++ni) {
+                            const Vec3f d = at.pos - nodes[ni].pos;
+                            const float d2 = d.x * d.x + d.y * d.y + d.z * d.z;
+                            if (d2 < kill_r * kill_r) { at.active = false; best_n = -1; break; }
+                            if (d2 < best_d2) { best_d2 = d2; best_n = static_cast<int>(ni); }
+                        }
+                        if (best_n >= 0 && at.active) {
+                            any_active = true;
+                            const Vec3f d = at.pos - nodes[static_cast<std::size_t>(best_n)].pos;
+                            const float dl = std::max(1e-4f, std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z));
+                            nodes[static_cast<std::size_t>(best_n)].grow_dir = nodes[static_cast<std::size_t>(best_n)].grow_dir + (d * (1.0f / dl));
+                            nodes[static_cast<std::size_t>(best_n)].pull_count++;
+                        }
+                    }
+                    if (!any_active) break;
+                    const std::size_t cur_n = nodes.size();
+                    for (std::size_t ni = 0; ni < cur_n; ++ni) {
+                        if (nodes[ni].pull_count == 0) continue;
+                        Vec3f gd = nodes[ni].grow_dir;
+                        gd.y += 0.22f; // Subtle phototropism toward sunlight!
+                        const float gl = std::max(1e-4f, std::sqrt(gd.x * gd.x + gd.y * gd.y + gd.z * gd.z));
+                        gd = gd * (step_len / gl);
+                        nodes[ni].child_count++;
+                        nodes.push_back({nodes[ni].pos + gd, static_cast<int>(ni), 0.055f, 0, {0, 0, 0}, 0});
+                    }
+                }
+
+                // 3. Da Vinci Pipe-Model bottom-up branch radii (natural root flare + realistic limb tapering!)
+                std::vector<float> area(nodes.size(), 0.0045f);
+                for (int ni = static_cast<int>(nodes.size()) - 1; ni > 0; --ni) {
+                    const int par = nodes[static_cast<std::size_t>(ni)].parent;
+                    if (par >= 0) area[static_cast<std::size_t>(par)] += area[static_cast<std::size_t>(ni)] * 1.05f;
+                }
+                for (std::size_t ni = 0; ni < nodes.size(); ++ni) {
+                    nodes[ni].radius = std::clamp(std::sqrt(area[ni]) * 0.62f, 0.045f, total_h * 0.055f);
+                }
+                nodes[0].radius *= 1.45f; // Organic root flare at ground!
+
+                // 4. Skin tapered 3D branch tubes + attach multi-angled foliage clusters at terminal twigs!
+                const int sides = (lod == 0) ? 6 : 4;
+                for (std::size_t ni = 1; ni < nodes.size(); ++ni) {
+                    const auto& child = nodes[ni];
+                    const auto& par = nodes[static_cast<std::size_t>(child.parent)];
+                    Vec3f axis = child.pos - par.pos;
+                    const float al = std::max(1e-4f, std::sqrt(axis.x * axis.x + axis.y * axis.y + axis.z * axis.z));
+                    axis = axis * (1.0f / al);
+                    Vec3f ref = (std::abs(axis.y) < 0.9f) ? Vec3f{0, 1, 0} : Vec3f{1, 0, 0};
+                    Vec3f u{axis.y * ref.z - axis.z * ref.y, axis.z * ref.x - axis.x * ref.z, axis.x * ref.y - axis.y * ref.x};
+                    const float ul = std::max(1e-5f, std::sqrt(u.x * u.x + u.y * u.y + u.z * u.z));
+                    u = u * (1.0f / ul);
+                    Vec3f v{axis.y * u.z - axis.z * u.y, axis.z * u.x - axis.x * u.z, axis.x * u.y - axis.y * u.x};
+
+                    const uint32_t vb = static_cast<uint32_t>(p->size());
+                    for (int k = 0; k <= sides; ++k) {
+                        const float ang = static_cast<float>(k) * 6.2831853f / static_cast<float>(sides);
+                        const Vec3f radial = u * std::cos(ang) + v * std::sin(ang);
+                        p->push_back(par.pos + radial * par.radius);
+                        n->push_back(radial);
+                        uv->push_back({static_cast<float>(k) / static_cast<float>(sides), 0.0f});
+                        p->push_back(child.pos + radial * child.radius);
+                        n->push_back(radial);
+                        uv->push_back({static_cast<float>(k) / static_cast<float>(sides), 1.0f});
+                    }
+                    for (int k = 0; k < sides; ++k) {
+                        const uint32_t r0 = vb + static_cast<uint32_t>(k * 2);
+                        idx->push_back(r0); idx->push_back(r0 + 2); idx->push_back(r0 + 1);
+                        idx->push_back(r0 + 1); idx->push_back(r0 + 2); idx->push_back(r0 + 3);
+                    }
+
+                    // Emit organic multi-angled foliage cluster cards at twig tips & upper crown nodes
+                    if (child.child_count == 0 || child.pos.y > trunk_base_h + crown_h * 0.35f) {
+                        const float leaf_sz = (lod == 0 ? 1.55f : 2.15f) * (crown_r * 0.28f);
+                        const int cards = (child.child_count == 0) ? (lod == 0 ? 3 : 2) : 1;
+                        for (int c_i = 0; c_i < cards; ++c_i) {
+                            const float ya = hash_unit_f32(seed, static_cast<uint32_t>(ni * 13 + c_i), 7u) * 6.2831853f;
+                            const float tilt = 0.35f + hash_unit_f32(seed, static_cast<uint32_t>(ni * 13 + c_i), 8u) * 0.55f;
+                            const Vec3f ax{std::cos(ya), 0.15f, std::sin(ya)};
+                            const Vec3f ay{-std::sin(ya) * tilt, std::cos(tilt), std::cos(ya) * tilt};
+                            emit_card(child.pos, ax, ay, leaf_sz, leaf_sz * 0.85f);
+                        }
+                    }
+                }
+            }
+
+            auto m = std::make_shared<PolyMesh>();
+            m->positions = p;
+            m->normals = n;
+            m->uvs = uv;
+            m->indices = idx;
+            m->material_name = "SeedxelTree_" + species + "_LOD" + std::to_string(lod);
+            m->residency = BufferResidency::CpuOnly;
+
+            res.output.mesh = std::move(m);
+            res.output.metadata["tree_species"] = species;
+            res.output.metadata["tree_lod"] = std::to_string(lod);
+            res.output.metadata["tree_triangles"] = std::to_string(res.output.mesh->triangle_count());
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 11. mat.generate_pbr_textures (Shaderixel / UE5 / GLB Procedural PBR Albedo + Tangent-Space Normal Generator!)
+    reg.register_op({
+        "mat.generate_pbr_textures",
+        "Materials",
+        "Synthesizes tileable procedural PBR Albedo & Tangent-Space Normal PNG textures (asphalt, masonry, glass, roof, concrete) for Shaderixel, UE5, and GLB.",
+        0,
+        1,
+        {
+            {"preset", "Material Preset", "asphalt, masonry, glass, roof, or concrete", std::string("masonry")},
+            {"resolution", "Resolution", "Square texture resolution (64..1024)", int64_t{256}},
+            {"output_dir", "Output Directory", "Destination folder for albedo & normal PNG files", std::string("seedxel_pbr_textures")},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext&) -> OpResult {
+            OpResult res;
+            const std::string preset = param_str(node, "preset", "masonry");
+            const uint32_t sz = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "resolution", 256), 32, 1024));
+            const std::filesystem::path dir(param_str(node, "output_dir", "seedxel_pbr_textures"));
+
+            std::vector<uint8_t> alb_png, nrm_png;
+            if (!io::synthesize_procedural_pbr_pngs(preset, sz, alb_png, nrm_png)) {
+                res.error = "Failed to synthesize PBR PNG textures for preset: " + preset;
+                return res;
+            }
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);
+            const auto alb_p = dir / (preset + "_albedo.png");
+            const auto nrm_p = dir / (preset + "_normal.png");
+            {
+                std::ofstream fa(alb_p, std::ios::binary);
+                fa.write(reinterpret_cast<const char*>(alb_png.data()), static_cast<std::streamsize>(alb_png.size()));
+                std::ofstream fn(nrm_p, std::ios::binary);
+                fn.write(reinterpret_cast<const char*>(nrm_png.data()), static_cast<std::streamsize>(nrm_png.size()));
+            }
+            if (!inputs.empty()) res.output = inputs[0];
+            res.output.metadata["pbr_preset"] = preset;
+            res.output.metadata["pbr_albedo_png"] = alb_p.string();
+            res.output.metadata["pbr_normal_png"] = nrm_p.string();
+            res.output.metadata["pbr_bytes"] = std::to_string(alb_png.size() + nrm_png.size());
             res.ok = true;
             return res;
         },

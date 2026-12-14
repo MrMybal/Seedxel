@@ -127,3 +127,18 @@ target_compile_definitions(seedxel_phase11_14_tests PRIVATE
 add_dependencies(seedxel_phase11_14_tests seedxel_shaders)
 seedxel_apply_warnings(seedxel_phase11_14_tests)
 add_test(NAME seedxel_phase11_14_tests COMMAND seedxel_phase11_14_tests)
+
+if(TARGET seedxel-cli)
+    if(NOT Python_EXECUTABLE)
+        find_package(Python 3.10 COMPONENTS Interpreter QUIET)
+    endif()
+    if(Python_EXECUTABLE)
+        set(agent_test_args "$<TARGET_FILE:seedxel-cli>")
+        if(TARGET seedxel_py)
+            list(APPEND agent_test_args "$<TARGET_FILE_DIR:seedxel_py>")
+        endif()
+        add_test(NAME seedxel_agent_interfaces
+            COMMAND "${Python_EXECUTABLE}" -u "${CMAKE_CURRENT_SOURCE_DIR}/test_agent_interfaces.py" ${agent_test_args})
+        set_tests_properties(seedxel_agent_interfaces PROPERTIES TIMEOUT 300)
+    endif()
+endif()

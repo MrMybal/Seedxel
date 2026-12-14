@@ -111,6 +111,7 @@ struct PolyMesh {
     Vec3ColumnPtr positions;
     Vec3ColumnPtr normals;
     Vec2ColumnPtr uvs;
+    Vec3ColumnPtr colors; // Optional per-vertex linear RGB albedo (e.g. exterior vs interior fracture cuts, rebar)
     Uint32ColumnPtr indices;
     std::string material_name;
     BufferResidency residency = BufferResidency::CpuOnly;
