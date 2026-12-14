@@ -220,7 +220,7 @@ bool USeedxelPackageImporter::InspectMultiMaterialGLB(const FString& GlbPath,
     }
 
     const uint32* Header = reinterpret_cast<const uint32*>(Bytes.GetData());
-    if (Header[0] != 0x46546C67u || Header[1] != 2u)
+    if (Header[0] != 0x46546C67u || Header[1] != 2u || Header[2] != static_cast<uint32>(Bytes.Num()))
     {
         OutSummary = TEXT("Not a valid binary glTF 2.0 (.glb) file.");
         return false;
@@ -228,7 +228,7 @@ bool USeedxelPackageImporter::InspectMultiMaterialGLB(const FString& GlbPath,
 
     const uint32 JsonLen = Header[3];
     const uint32 JsonTag = Header[4];
-    if (JsonTag != 0x4E4F534Au || Bytes.Num() < static_cast<int32>(20u + JsonLen))
+    if (JsonTag != 0x4E4F534Au || JsonLen > static_cast<uint32>(Bytes.Num() - 20))
     {
         OutSummary = TEXT("GLB missing valid JSON chunk.");
         return false;

@@ -212,7 +212,11 @@ def exercise(invoke, work):
 
     paved = add("edit.draw_road_spline", terrain, road_class="Highway",
                 points_json=[{"x": 120, "z": 200}, {"x": 350, "z": 280}, {"x": 620, "z": 240}])
-    call("graph.set_output", node_id=paved)
+    package_dir = work / "UE5 package"
+    package = add("game.export_ue5_package", paved, output_dir=str(package_dir), export_baked_glbs=False)
+    call("graph.set_output", node_id=package)
+    manifest = package_dir / "seedxel_world.sxworld.json"
+    assert Path(cook()["metadata"]["ue5_package_manifest"]) == manifest and manifest.is_file()
     print("Testing local Live Link, GLB and 3D rendering")
     port = call("live_link.control", action="start", port=0)["port"]
     with socket.create_connection(("127.0.0.1", port), timeout=10) as conn, conn.makefile("rb") as stream:
@@ -229,6 +233,7 @@ def exercise(invoke, work):
         assert info["material_slots"] and info["embedded_images"] == info["textures"] > 0, info
         update = json.loads(stream.readline())
         assert update["event"] == "scene_update" and Path(update["glb_path"]) == glb
+        assert Path(update["world_package_path"]) == manifest
         assert update["triangles"] == export["triangles"] > 0
     assert not call("live_link.control", action="stop")["running"]
     if call("gpu.info")["available"]:

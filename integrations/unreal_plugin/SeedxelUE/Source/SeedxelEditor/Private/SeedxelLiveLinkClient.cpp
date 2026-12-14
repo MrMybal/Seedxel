@@ -6,6 +6,7 @@
 
 #include "Dom/JsonObject.h"
 #include "Interfaces/IPv4/IPv4Address.h"
+#include "Misc/Paths.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "SocketSubsystem.h"
@@ -115,7 +116,11 @@ bool USeedxelLiveLinkClient::PollUpdates(ASeedxelWorldActor* TargetActor, FSeedx
 
             if (TargetActor && !OutUpdate.WorldPackagePath.IsEmpty())
             {
-                TargetActor->WorldPackagePath = OutUpdate.WorldPackagePath;
+                // Seedxel publishes the manifest path. The importer resolves
+                // all cell files relative to the containing directory.
+                TargetActor->WorldPackageDir = OutUpdate.WorldPackagePath.EndsWith(TEXT(".sxworld.json"))
+                    ? FPaths::GetPath(OutUpdate.WorldPackagePath)
+                    : OutUpdate.WorldPackagePath;
                 USeedxelPackageImporter::ImportPackageToActor(TargetActor, OutSummary);
             }
             else if (!OutUpdate.GlbPath.IsEmpty())
