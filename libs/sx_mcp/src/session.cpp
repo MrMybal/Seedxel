@@ -834,10 +834,20 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
         false,
         [this](const Json& args, const CallContext&) {
             graph::TiledWorldConfig cfg;
-            cfg.tiles_x = args.value("tiles_x", 2u);
-            cfg.tiles_y = args.value("tiles_y", 2u);
-            cfg.tile_resolution = args.value("tile_resolution", 256u);
-            cfg.halo_cells = args.value("halo_cells", 16u);
+            // Read as signed and range-check here: a negative or huge JSON integer must not wrap into a
+            // plausible-looking uint32 (execute_tiled_world re-validates the combined limits).
+            auto read_u32 = [&args](const char* key, int64_t fallback, int64_t lo, int64_t hi) -> uint32_t {
+                const int64_t v = args.value(key, fallback);
+                if (v < lo || v > hi) {
+                    throw Error("TiledCookError", std::string(key) + " must be between " + std::to_string(lo) +
+                                                  " and " + std::to_string(hi));
+                }
+                return static_cast<uint32_t>(v);
+            };
+            cfg.tiles_x = read_u32("tiles_x", 2, 1, 256);
+            cfg.tiles_y = read_u32("tiles_y", 2, 1, 256);
+            cfg.tile_resolution = read_u32("tile_resolution", 256, 16, 4096);
+            cfg.halo_cells = read_u32("halo_cells", 16, 0, 2040);
             cfg.tile_world_size_m = args.value("tile_world_size_m", 1024.0f);
             cfg.output_dir = args.at("output_dir").get<std::string>();
             cfg.export_exr = true;
@@ -849,6 +859,7 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
                 {"tiles_x", rep.tiles_x},
                 {"tiles_y", rep.tiles_y},
                 {"tile_resolution", rep.tile_resolution},
+                {"effective_halo_cells", rep.effective_halo_cells},
                 {"total_ms", rep.total_ms},
                 {"max_border_seam_error", rep.max_border_seam_error},
                 {"manifest_path", rep.manifest_path},

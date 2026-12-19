@@ -136,7 +136,10 @@ struct BuildingSpec {
     float wing_ratio = 0.55f;
     uint32_t setback_floors = 0;
     Vec3f center{0.0f, 0.0f, 0.0f}; // World center on ground
-    float yaw_rad = 0.0f;           // Rotation so local +Z faces the street!
+    // Rotation so local +Z faces the street. Convention shared by every yaw_rad of the city data (buildings,
+    // modular placements, furniture, kit instances, colliders): local +X -> world (cos, 0, +sin),
+    // local +Z -> world (-sin, 0, cos). See local_to_world().
+    float yaw_rad = 0.0f;
     float width_m = 12.0f;          // Along street frontage (local X)
     float depth_m = 12.0f;          // Perpendicular to street (local Z)
     uint32_t floors = 3;
@@ -149,6 +152,10 @@ struct BuildingSpec {
     std::vector<Vec3f> footprint_polygon; // Optional exact world-space CCW polygon (wall-to-wall Haussmann / chamfered lots)
 
     Vec3f local_to_world(const Vec3f& local) const;
+    // Extent, in the building's local XZ frame, of everything the building occupies on the ground: the exact
+    // footprint polygon when present, otherwise the width x depth rectangle plus the L / U wings that city.to_mesh
+    // emits behind it.
+    void local_footprint_bounds(float& min_x, float& max_x, float& min_z, float& max_z) const;
 };
 
 struct UrbanDistrict {

@@ -7,9 +7,13 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <map>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace sx::ops {
 
@@ -20,12 +24,44 @@ namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 
+// Yaw convention used by every city operator (reference: BuildingSpec::local_to_world):
+//   local +X -> world ( cos(yaw), +sin(yaw)) in XZ
+//   local +Z -> world (-sin(yaw),  cos(yaw)) in XZ   (the "front"/outward direction of a piece)
+// Nominal facade bay width of polygonal (wall-to-wall) buildings.
+constexpr float kFacadeBayM = 4.0f;
+// Minimum clear gap kept between two building footprints.
+constexpr float kBuildingGapM = 0.75f;
+// InstancePrototype::stratum of modular kit pieces (0 = canopy, 1 = shrub, 2 = ground/rock are foliage strata).
+constexpr uint32_t kModularPieceStratum = 3u;
+
 float sample_hf(const Heightfield& hf, const std::vector<float>& data, float wx, float wz) {
+    if (hf.width == 0u || hf.height == 0u || !std::isfinite(wx) || !std::isfinite(wz)) return 0.0f;
     const float u = std::clamp(wx / std::max(1e-4f, hf.world_size_x), 0.0f, 1.0f);
     const float v = std::clamp(wz / std::max(1e-4f, hf.world_size_z), 0.0f, 1.0f);
-    const uint32_t gx = static_cast<uint32_t>(u * static_cast<float>(hf.width - 1u));
-    const uint32_t gy = static_cast<uint32_t>(v * static_cast<float>(hf.height - 1u));
-    return data[static_cast<std::size_t>(gy) * hf.width + gx];
+    const uint32_t gx = std::min(static_cast<uint32_t>(u * static_cast<float>(hf.width - 1u)), hf.width - 1u);
+    const uint32_t gy = std::min(static_cast<uint32_t>(v * static_cast<float>(hf.height - 1u)), hf.height - 1u);
+    const std::size_t idx = static_cast<std::size_t>(gy) * hf.width + gx;
+    return idx < data.size() ? data[idx] : 0.0f;
+}
+
+// Bilinear sample (used for mask clearance tests, where the cell-truncating sample_hf is too coarse).
+float sample_hf_bilinear(const Heightfield& hf, const std::vector<float>& data, float wx, float wz) {
+    if (hf.width == 0u || hf.height == 0u || !std::isfinite(wx) || !std::isfinite(wz)) return 0.0f;
+    if (data.size() < static_cast<std::size_t>(hf.width) * hf.height) return 0.0f;
+    const float u = std::clamp(wx / std::max(1e-4f, hf.world_size_x), 0.0f, 1.0f) * static_cast<float>(hf.width - 1u);
+    const float v = std::clamp(wz / std::max(1e-4f, hf.world_size_z), 0.0f, 1.0f) * static_cast<float>(hf.height - 1u);
+    const uint32_t x0 = std::min(static_cast<uint32_t>(u), hf.width - 1u);
+    const uint32_t z0 = std::min(static_cast<uint32_t>(v), hf.height - 1u);
+    const uint32_t x1 = std::min(x0 + 1u, hf.width - 1u);
+    const uint32_t z1 = std::min(z0 + 1u, hf.height - 1u);
+    const float fx = u - static_cast<float>(x0);
+    const float fz = v - static_cast<float>(z0);
+    const std::size_t w = hf.width;
+    const float a = data[static_cast<std::size_t>(z0) * w + x0];
+    const float b = data[static_cast<std::size_t>(z0) * w + x1];
+    const float c = data[static_cast<std::size_t>(z1) * w + x0];
+    const float d = data[static_cast<std::size_t>(z1) * w + x1];
+    return (a * (1.0f - fx) + b * fx) * (1.0f - fz) + (c * (1.0f - fx) + d * fx) * fz;
 }
 
 // 2D Point-in-Polygon (ray-casting in XZ plane)
@@ -53,12 +89,97 @@ float signed_area_xz(const std::vector<Vec3f>& poly) {
     return static_cast<float>(a * 0.5);
 }
 
-// Straight-skeleton inward mitered offset polygon (CCW in XZ, clamped miter limit for chamfered corners).
-std::vector<Vec3f> inset_polygon_straight_skeleton(const std::vector<Vec3f>& in_poly, float inset_d) {
-    if (in_poly.size() < 3 || inset_d <= 0.0f) return {};
-    std::vector<Vec3f> poly = in_poly;
-    if (signed_area_xz(poly) < 0.0f) std::reverse(poly.begin(), poly.end());
+// Minimum distance in XZ from a point to the boundary of a polygon.
+float dist_to_poly_boundary_xz(float px, float pz, const std::vector<Vec3f>& poly) {
+    float best = std::numeric_limits<float>::max();
     const std::size_t n = poly.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        const Vec3f& a = poly[i];
+        const Vec3f& b = poly[(i + 1) % n];
+        const float ex = b.x - a.x, ez = b.z - a.z;
+        const float el2 = ex * ex + ez * ez;
+        const float t = (el2 > 1e-8f) ? std::clamp(((px - a.x) * ex + (pz - a.z) * ez) / el2, 0.0f, 1.0f) : 0.0f;
+        const float dx = px - (a.x + ex * t), dz = pz - (a.z + ez * t);
+        best = std::min(best, std::sqrt(dx * dx + dz * dz));
+    }
+    return best;
+}
+
+// Separating-axis test using the edge normals of polygon a (exact for convex polygons, conservative otherwise).
+bool has_separating_axis_xz(const std::vector<Vec3f>& a, const std::vector<Vec3f>& b, float margin) {
+    const std::size_t n = a.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        const Vec3f& p0 = a[i];
+        const Vec3f& p1 = a[(i + 1) % n];
+        const float ex = p1.x - p0.x, ez = p1.z - p0.z;
+        const float el = std::sqrt(ex * ex + ez * ez);
+        if (el < 1e-5f) continue;
+        const float nx = ez / el, nz = -ex / el;
+        float min_a = std::numeric_limits<float>::max(), max_a = std::numeric_limits<float>::lowest();
+        float min_b = std::numeric_limits<float>::max(), max_b = std::numeric_limits<float>::lowest();
+        for (const auto& p : a) {
+            const float d = p.x * nx + p.z * nz;
+            min_a = std::min(min_a, d);
+            max_a = std::max(max_a, d);
+        }
+        for (const auto& p : b) {
+            const float d = p.x * nx + p.z * nz;
+            min_b = std::min(min_b, d);
+            max_b = std::max(max_b, d);
+        }
+        if (max_a + margin < min_b || max_b + margin < min_a) return true;
+    }
+    return false;
+}
+
+// True when two footprints overlap or come closer than `margin` (never reports a false "separated").
+bool polys_overlap_xz(const std::vector<Vec3f>& a, const std::vector<Vec3f>& b, float margin) {
+    if (a.size() < 3 || b.size() < 3) return false;
+    return !has_separating_axis_xz(a, b, margin) && !has_separating_axis_xz(b, a, margin);
+}
+
+// Local-frame extent of everything a building occupies on the ground (main mass + L/U wings emitted by city.to_mesh).
+void building_local_bounds(const BuildingSpec& b, float& x0, float& x1, float& z0, float& z1) {
+    b.local_footprint_bounds(x0, x1, z0, z1);
+}
+
+// World-space CCW footprint used for overlap tests: the exact polygon when present, the oriented rectangle otherwise.
+std::vector<Vec3f> building_footprint_xz(const BuildingSpec& b) {
+    if (b.shape == BuildingFootprintShape::Polygonal && b.footprint_polygon.size() >= 3) return b.footprint_polygon;
+    float x0 = 0.0f, x1 = 0.0f, z0 = 0.0f, z1 = 0.0f;
+    building_local_bounds(b, x0, x1, z0, z1);
+    return {
+        b.local_to_world({x0, 0.0f, z0}),
+        b.local_to_world({x1, 0.0f, z0}),
+        b.local_to_world({x1, 0.0f, z1}),
+        b.local_to_world({x0, 0.0f, z1}),
+    };
+}
+
+// Facade bay (0..bays-1) of the edge p0->p1 that is closest to the building entrance.
+int facade_door_bay(const Vec3f& p0, const Vec3f& p1, const Vec3f& entrance, int bays) {
+    const float ex = p1.x - p0.x, ez = p1.z - p0.z;
+    const float el2 = ex * ex + ez * ez;
+    if (bays <= 1 || el2 < 1e-6f) return 0;
+    const float t = std::clamp(((entrance.x - p0.x) * ex + (entrance.z - p0.z) * ez) / el2, 0.0f, 1.0f);
+    return std::min(bays - 1, static_cast<int>(t * static_cast<float>(bays)));
+}
+
+// Straight-skeleton inward mitered offset polygon (CCW in XZ, clamped miter limit for chamfered corners).
+// in_dist[i] is the inset distance of edge i (in_poly[i] -> in_poly[i + 1]); the result follows the CCW ring.
+std::vector<Vec3f> inset_polygon_per_edge(const std::vector<Vec3f>& in_poly, const std::vector<float>& in_dist) {
+    const std::size_t n = in_poly.size();
+    if (n < 3 || in_dist.size() != n) return {};
+    std::vector<Vec3f> poly = in_poly;
+    std::vector<float> dist = in_dist;
+    if (signed_area_xz(poly) < 0.0f) {
+        std::reverse(poly.begin(), poly.end());
+        // Edge i of the reversed ring is the original edge (n - 2 - i) walked backwards.
+        for (std::size_t i = 0; i < n; ++i) dist[i] = in_dist[(2 * n - 2 - i) % n];
+    }
+    for (const float d : dist) {
+        if (!(d > 0.0f)) return {};
+    }
 
     struct Line2D { float ax, az, dx, dz, nx, nz; };
     std::vector<Line2D> lines(n);
@@ -71,15 +192,16 @@ std::vector<Vec3f> inset_polygon_straight_skeleton(const std::vector<Vec3f>& in_
         const float tx = ex / el, tz = ez / el;
         // For CCW polygon in XZ (signed_area > 0), inward normal is (-tz, tx)
         const float nx = -tz, nz = tx;
-        lines[i] = {p0.x + nx * inset_d, p0.z + nz * inset_d, tx, tz, nx, nz};
+        lines[i] = {p0.x + nx * dist[i], p0.z + nz * dist[i], tx, tz, nx, nz};
     }
 
     std::vector<Vec3f> out;
     out.reserve(n);
-    const float max_miter = inset_d * 2.15f;
     for (std::size_t i = 0; i < n; ++i) {
         const Line2D& l0 = lines[(i + n - 1) % n];
         const Line2D& l1 = lines[i];
+        const float inset_d = std::max(dist[(i + n - 1) % n], dist[i]);
+        const float max_miter = inset_d * 2.15f;
         const float det = l0.dx * l1.dz - l0.dz * l1.dx;
         float vx = poly[i].x, vz = poly[i].z;
         if (std::abs(det) > 1e-3f) {
@@ -119,6 +241,12 @@ std::vector<Vec3f> inset_polygon_straight_skeleton(const std::vector<Vec3f>& in_
     return out;
 }
 
+// Uniform-distance variant of inset_polygon_per_edge.
+std::vector<Vec3f> inset_polygon_straight_skeleton(const std::vector<Vec3f>& in_poly, float inset_d) {
+    if (in_poly.size() < 3 || inset_d <= 0.0f) return {};
+    return inset_polygon_per_edge(in_poly, std::vector<float>(in_poly.size(), inset_d));
+}
+
 // Sutherland-Hodgman 2D polygon clipper in XZ (clips subject polygon against CCW convex clip polygon).
 std::vector<Vec3f> clip_poly_to_convex_xz(const std::vector<Vec3f>& subject, const std::vector<Vec3f>& clip_ccw) {
     if (subject.size() < 3 || clip_ccw.size() < 3) return subject;
@@ -154,6 +282,99 @@ std::vector<Vec3f> clip_poly_to_convex_xz(const std::vector<Vec3f>& subject, con
     return output;
 }
 
+// Makes the rectangular BSP proxy of a polygonal (wall-to-wall) building consistent with its real footprint:
+//   - the entrance is moved in front of the facade bay that city.to_mesh pierces as the door (edge 0 = street edge),
+//   - every room gets its outline clipped to the footprint (world XZ, Y = floor elevation),
+//   - interior pieces and furniture that fall outside the footprint are dropped.
+void fit_interior_to_polygon(BuildingSpec& b) {
+    const std::vector<Vec3f>& poly = b.footprint_polygon;
+    if (poly.size() < 3) return;
+
+    {
+        const Vec3f& p0 = poly[0];
+        const Vec3f& p1 = poly[1];
+        const float ex = p1.x - p0.x, ez = p1.z - p0.z;
+        const float el = std::sqrt(ex * ex + ez * ez);
+        if (el > 1e-3f) {
+            const int bays = std::max(1, static_cast<int>(std::round(el / kFacadeBayM)));
+            const int door_bay = facade_door_bay(p0, p1, b.entrance_world_pos, bays);
+            const float t = (static_cast<float>(door_bay) + 0.5f) / static_cast<float>(bays);
+            // Outward normal of a CCW ring edge is (ez, -ex)
+            float out_x = ez / el, out_z = -ex / el;
+            if (signed_area_xz(poly) < 0.0f) {
+                out_x = -out_x;
+                out_z = -out_z;
+            }
+            b.entrance_world_pos = {p0.x + ex * t + out_x * 0.4f, b.center.y, p0.z + ez * t + out_z * 0.4f};
+        }
+    }
+
+    std::vector<Vec3f> clip_ring = poly;
+    if (signed_area_xz(clip_ring) < 0.0f) std::reverse(clip_ring.begin(), clip_ring.end());
+
+    for (auto& fp : b.floorplans) {
+        const float local_y = static_cast<float>(fp.floor_index) * b.floor_height_m;
+        for (auto& rm : fp.rooms) {
+            std::vector<Vec3f> r_quad = {
+                b.local_to_world({rm.min_x, local_y, rm.min_z}),
+                b.local_to_world({rm.max_x, local_y, rm.min_z}),
+                b.local_to_world({rm.max_x, local_y, rm.max_z}),
+                b.local_to_world({rm.min_x, local_y, rm.max_z}),
+            };
+            if (signed_area_xz(r_quad) < 0.0f) std::reverse(r_quad.begin(), r_quad.end());
+            auto clipped = clip_poly_to_convex_xz(r_quad, clip_ring);
+            for (auto& cv : clipped) cv.y = fp.elevation_y;
+            for (auto& rv : r_quad) rv.y = fp.elevation_y;
+            rm.polygon = clipped.size() >= 3 ? std::move(clipped) : std::move(r_quad);
+
+            auto& furn = rm.furniture;
+            furn.erase(std::remove_if(furn.begin(), furn.end(),
+                                      [&](const InteriorFurniture& f) {
+                                          const Vec3f wp = b.local_to_world(f.local_pos);
+                                          return !point_in_poly_xz(wp.x, wp.z, poly);
+                                      }),
+                       furn.end());
+        }
+    }
+
+    // Interior pieces outside the footprint are dropped. The facade modules of the rectangular proxy do not follow
+    // the real outline either: they are replaced below by one module per bay along every footprint edge (same bays
+    // and same door as city.to_mesh). Floor slabs and the roof piece of the proxy are kept.
+    auto& pls = b.placements;
+    pls.erase(std::remove_if(pls.begin(), pls.end(),
+                             [&](const ModularPlacement& pl) {
+                                 if (pl.is_interior) return !point_in_poly_xz(pl.world_pos.x, pl.world_pos.z, poly);
+                                 return pl.piece_id == "wall_window" || pl.piece_id == "wall_door" ||
+                                        pl.piece_id == "balcony_slab";
+                             }),
+              pls.end());
+
+    const float winding = (signed_area_xz(poly) < 0.0f) ? -1.0f : 1.0f;
+    const std::size_t n = poly.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        const Vec3f& p0 = poly[i];
+        const Vec3f& p1 = poly[(i + 1) % n];
+        const float ex = p1.x - p0.x, ez = p1.z - p0.z;
+        const float el = std::sqrt(ex * ex + ez * ez);
+        if (el < 1e-3f) continue;
+        const bool solid = el < 3.0f; // Same rule as the pierced facade mesh: short edges are plain walls
+        const int bays = solid ? 1 : std::max(1, static_cast<int>(std::round(el / kFacadeBayM)));
+        const int door_bay = (i == 0 && !solid) ? facade_door_bay(p0, p1, b.entrance_world_pos, bays) : -1;
+        const float bay_w = el / static_cast<float>(bays);
+        // The module's local +Z (its front) faces the outward normal of the edge.
+        const float out_x = winding * ez / el, out_z = -winding * ex / el;
+        const float yaw = std::atan2(-out_x, out_z);
+        for (uint32_t fl = 0; fl < b.floors; ++fl) {
+            const float fy = b.center.y + static_cast<float>(fl) * b.floor_height_m;
+            for (int bi = 0; bi < bays; ++bi) {
+                const float t = (static_cast<float>(bi) + 0.5f) / static_cast<float>(bays);
+                const char* piece = solid ? "wall_solid" : ((fl == 0 && bi == door_bay) ? "wall_door" : "wall_window");
+                pls.push_back({piece, {p0.x + ex * t, fy, p0.z + ez * t}, yaw, {bay_w, b.floor_height_m, 0.35f}, b.id, fl, false});
+            }
+        }
+    }
+}
+
 void append_polygonal_building_mesh(std::vector<Vec3f>& pos,
                                     std::vector<Vec3f>& nrm,
                                     std::vector<Vec2f>& uvs,
@@ -172,8 +393,10 @@ void append_polygonal_building_mesh(std::vector<Vec3f>& pos,
         pos.push_back(a);  pos.push_back(bp); pos.push_back(c);  pos.push_back(d);
         nrm.push_back(nn); nrm.push_back(nn); nrm.push_back(nn); nrm.push_back(nn);
         uvs.push_back({0.0f, 0.0f}); uvs.push_back({uw, 0.0f}); uvs.push_back({uw, vh}); uvs.push_back({0.0f, vh});
-        idx.push_back(base + 0); idx.push_back(base + 1); idx.push_back(base + 2);
-        idx.push_back(base + 0); idx.push_back(base + 2); idx.push_back(base + 3);
+        // Quads are given bottom edge first along the CCW ring: (a, c, b) is the order whose geometric
+        // normal matches the stored outward normal (same CCW-from-outside winding as append_oriented_box and the caps).
+        idx.push_back(base + 0); idx.push_back(base + 2); idx.push_back(base + 1);
+        idx.push_back(base + 0); idx.push_back(base + 3); idx.push_back(base + 2);
     };
 
     // 1. Extrude exact wall-to-wall perimeter facades (with REAL pierced 3D door & window apertures when enabled!)
@@ -191,7 +414,9 @@ void append_polygonal_building_mesh(std::vector<Vec3f>& pos,
             continue;
         }
         // Physically split each facade bay into left/right jambs + sill + lintel around real open doors/windows!
-        const int bays = std::max(1, static_cast<int>(std::round(el / 4.0f)));
+        const int bays = std::max(1, static_cast<int>(std::round(el / kFacadeBayM)));
+        // The street edge is edge 0; the door is the bay in front of the building entrance.
+        const int door_bay = (i == 0) ? facade_door_bay(p0, p1, b.entrance_world_pos, bays) : -1;
         for (uint32_t fl = 0; fl < b.floors; ++fl) {
             const float fy0 = b.center.y + static_cast<float>(fl) * b.floor_height_m;
             const float fy1 = fy0 + b.floor_height_m;
@@ -199,7 +424,7 @@ void append_polygonal_building_mesh(std::vector<Vec3f>& pos,
                 const float t0 = static_cast<float>(bi) / static_cast<float>(bays);
                 const float t1 = static_cast<float>(bi + 1) / static_cast<float>(bays);
                 const float tw = t1 - t0;
-                const bool is_door = (fl == 0 && i == 0 && bi == bays / 2);
+                const bool is_door = (fl == 0 && bi == door_bay);
                 const float op_l = t0 + tw * 0.24f;
                 const float op_r = t1 - tw * 0.24f;
                 const float sill_y = is_door ? fy0 : (fy0 + b.floor_height_m * 0.28f);
@@ -274,7 +499,11 @@ void append_polygonal_building_mesh(std::vector<Vec3f>& pos,
 }
 
 // Planar Half-Edge Minimal-Cycle Extractor: discovers all closed City Blocks from the road CurveNetwork!
-std::vector<CityBlock> extract_city_blocks(const CurveNetwork& net) {
+// out_edge_clearance (optional) receives, per returned block and per polygon edge i (polygon[i] -> polygon[i + 1]),
+// the distance from that straight edge to the inner border of the real road: half total width (carriageway +
+// sidewalks) plus how far the curved road centreline bows into the block.
+std::vector<CityBlock> extract_city_blocks(const CurveNetwork& net,
+                                           std::vector<std::vector<float>>* out_edge_clearance = nullptr) {
     struct HalfEdge {
         uint32_t from = 0;
         uint32_t to = 0;
@@ -285,8 +514,14 @@ std::vector<CityBlock> extract_city_blocks(const CurveNetwork& net) {
 
     std::vector<HalfEdge> hes;
     std::vector<std::vector<uint32_t>> out_edges(net.nodes.size());
+    struct RoadRef {
+        float half_w = 5.5f;
+        std::size_t edge_index = 0;
+    };
+    std::map<std::pair<uint32_t, uint32_t>, RoadRef> road_refs;
 
-    for (const auto& e : net.edges) {
+    for (std::size_t edge_i = 0; edge_i < net.edges.size(); ++edge_i) {
+        const auto& e = net.edges[edge_i];
         if (e.road_class == RoadClass::River || e.road_class == RoadClass::Rail || e.is_elevated || e.is_tunnel ||
             e.start_node >= net.nodes.size() || e.end_node >= net.nodes.size()) continue;
         if (e.start_node == e.end_node) continue;
@@ -298,28 +533,42 @@ std::vector<CityBlock> extract_city_blocks(const CurveNetwork& net) {
         hes.push_back({e.end_node, e.start_node, std::atan2(pa.z - pb.z, pa.x - pb.x), false, id0});
         out_edges[e.start_node].push_back(id0);
         out_edges[e.end_node].push_back(id1);
+
+        const std::pair<uint32_t, uint32_t> key{std::min(e.start_node, e.end_node), std::max(e.start_node, e.end_node)};
+        const float hw = e.total_width() * 0.5f;
+        const auto it = road_refs.find(key);
+        if (it == road_refs.end()) {
+            road_refs.emplace(key, RoadRef{hw, edge_i});
+        } else if (hw > it->second.half_w) {
+            it->second = RoadRef{hw, edge_i};
+        }
     }
 
     for (auto& list : out_edges) {
-        std::sort(list.begin(), list.end(), [&](uint32_t a, uint32_t b) { return hes[a].angle < hes[b].angle; });
+        // Ties are broken by half-edge index so the order never depends on the std::sort implementation.
+        std::sort(list.begin(), list.end(), [&](uint32_t a, uint32_t b) {
+            if (hes[a].angle != hes[b].angle) return hes[a].angle < hes[b].angle;
+            return a < b;
+        });
     }
 
     std::vector<CityBlock> blocks;
     uint32_t next_block_id = 1;
+    constexpr int kMaxFaceSteps = 32;
 
     for (uint32_t start_he = 0; start_he < static_cast<uint32_t>(hes.size()); ++start_he) {
         if (hes[start_he].visited) continue;
-        std::vector<uint32_t> cycle_nodes;
+        std::vector<uint32_t> walk;
         uint32_t cur = start_he;
         bool closed = false;
-        for (int step = 0; step < 16; ++step) {
+        for (int step = 0; step < kMaxFaceSteps; ++step) {
             if (hes[cur].visited) break;
             hes[cur].visited = true;
-            cycle_nodes.push_back(hes[cur].from);
+            walk.push_back(hes[cur].from);
             const uint32_t v = hes[cur].to;
             const auto& adj = out_edges[v];
-            if (adj.size() < 2) break;
-            // Find twin in adj(v), then step to the next CW edge (minimal interior face!)
+            // Find twin in adj(v), then step to the next CW edge (minimal interior face!). At a dead end the only
+            // outgoing edge is the twin itself, so the walk turns back along the stub and the face still closes.
             std::size_t pos = 0;
             for (; pos < adj.size(); ++pos) {
                 if (adj[pos] == hes[cur].twin) break;
@@ -332,7 +581,34 @@ std::vector<CityBlock> extract_city_blocks(const CurveNetwork& net) {
             }
             cur = next_he;
         }
-        if (!closed || cycle_nodes.size() < 3 || cycle_nodes.size() > 10) continue;
+        if (!closed) continue;
+
+        // Remove dead-end stubs (X, tip, X) from the walk so the block outline is a simple ring of real road edges.
+        std::vector<uint32_t> cycle_nodes;
+        cycle_nodes.reserve(walk.size());
+        for (const uint32_t nid : walk) {
+            if (cycle_nodes.size() >= 2 && cycle_nodes[cycle_nodes.size() - 2] == nid) {
+                cycle_nodes.pop_back();
+            } else {
+                cycle_nodes.push_back(nid);
+            }
+        }
+        bool trimmed = true;
+        while (trimmed && cycle_nodes.size() >= 3) {
+            trimmed = false;
+            if (cycle_nodes.back() == cycle_nodes[1]) {
+                // ring = [tip, X, ..., X]: the walk started on a stub tip
+                cycle_nodes.erase(cycle_nodes.begin());
+                cycle_nodes.pop_back();
+                trimmed = true;
+            } else if (cycle_nodes[cycle_nodes.size() - 2] == cycle_nodes.front()) {
+                // ring = [X, ..., X, tip]: the walk ended on a stub tip
+                cycle_nodes.pop_back();
+                cycle_nodes.pop_back();
+                trimmed = true;
+            }
+        }
+        if (cycle_nodes.size() < 3 || cycle_nodes.size() > 10) continue;
 
         std::vector<Vec3f> poly;
         poly.reserve(cycle_nodes.size());
@@ -347,6 +623,28 @@ std::vector<CityBlock> extract_city_blocks(const CurveNetwork& net) {
         // Keep only positively-oriented (interior) bounded blocks, filtering out the giant outer unbounded face!
         if (sa <= 750.0f || sa >= 48000.0f) continue;
 
+        std::vector<float> clearance(cycle_nodes.size(), 5.5f);
+        for (std::size_t i = 0; i < cycle_nodes.size(); ++i) {
+            const uint32_t na = cycle_nodes[i];
+            const uint32_t nb = cycle_nodes[(i + 1) % cycle_nodes.size()];
+            const auto it = road_refs.find({std::min(na, nb), std::max(na, nb)});
+            if (it == road_refs.end()) continue;
+            const Vec3f& pa = net.nodes[na].position;
+            const Vec3f& pb = net.nodes[nb].position;
+            const float ex = pb.x - pa.x, ez = pb.z - pa.z;
+            const float el = std::sqrt(ex * ex + ez * ez);
+            float bow_in = 0.0f;
+            if (el > 1e-3f) {
+                // Inward normal of a CCW ring edge (positive signed area) is (-ez, ex) / len
+                const float nx = -ez / el, nz = ex / el;
+                for (const auto& sp : net.edges[it->second.edge_index].samples) {
+                    const float dev = (sp.x - pa.x) * nx + (sp.z - pa.z) * nz;
+                    if (std::isfinite(dev)) bow_in = std::max(bow_in, dev);
+                }
+            }
+            clearance[i] = it->second.half_w + bow_in;
+        }
+
         CityBlock blk;
         blk.id = next_block_id++;
         blk.polygon = std::move(poly);
@@ -355,6 +653,7 @@ std::vector<CityBlock> extract_city_blocks(const CurveNetwork& net) {
         blk.area_m2 = sa;
         blk.target_elevation = blk.centroid.y;
         blocks.push_back(std::move(blk));
+        if (out_edge_clearance) out_edge_clearance->push_back(std::move(clearance));
     }
     return blocks;
 }
@@ -403,7 +702,7 @@ void populate_room_furniture(RoomSpec& room, uint32_t seed) {
         case RoomType::LivingRoom:
             room.furniture.push_back({"sofa", {cx, 0.0f, room.min_z + 0.75f}, 0.0f, {std::min(2.2f, w * 0.6f), 0.85f, 0.9f}});
             room.furniture.push_back({"table", {cx, 0.0f, cz}, 0.0f, {1.1f, 0.45f, 0.65f}});
-            room.furniture.push_back({"shelf", {room.max_x - 0.35f, 0.0f, cz}, -kPi * 0.5f, {1.4f, 1.9f, 0.4f}});
+            room.furniture.push_back({"shelf", {room.max_x - 0.35f, 0.0f, cz}, kPi * 0.5f, {1.4f, 1.9f, 0.4f}});
             break;
         case RoomType::Bedroom:
             room.furniture.push_back({"bed", {cx, 0.0f, room.min_z + 1.15f}, 0.0f, {1.6f, 0.6f, 2.0f}});
@@ -421,12 +720,12 @@ void populate_room_furniture(RoomSpec& room, uint32_t seed) {
         case RoomType::Office:
             room.furniture.push_back({"desk", {cx, 0.0f, cz}, 0.0f, {1.8f, 0.75f, 0.85f}});
             room.furniture.push_back({"chair", {cx, 0.0f, cz - 0.70f}, 0.0f, {0.55f, 1.0f, 0.55f}});
-            room.furniture.push_back({"shelf", {room.min_x + 0.35f, 0.0f, cz}, kPi * 0.5f, {1.6f, 2.0f, 0.4f}});
+            room.furniture.push_back({"shelf", {room.min_x + 0.35f, 0.0f, cz}, -kPi * 0.5f, {1.6f, 2.0f, 0.4f}});
             break;
         case RoomType::Shop:
             room.furniture.push_back({"counter", {cx, 0.0f, room.min_z + 0.9f}, 0.0f, {std::min(3.2f, w * 0.7f), 1.0f, 0.75f}});
-            room.furniture.push_back({"shelf", {room.min_x + 0.45f, 0.0f, cz}, kPi * 0.5f, {std::min(2.4f, d * 0.6f), 1.8f, 0.45f}});
-            room.furniture.push_back({"shelf", {room.max_x - 0.45f, 0.0f, cz}, -kPi * 0.5f, {std::min(2.4f, d * 0.6f), 1.8f, 0.45f}});
+            room.furniture.push_back({"shelf", {room.min_x + 0.45f, 0.0f, cz}, -kPi * 0.5f, {std::min(2.4f, d * 0.6f), 1.8f, 0.45f}});
+            room.furniture.push_back({"shelf", {room.max_x - 0.45f, 0.0f, cz}, kPi * 0.5f, {std::min(2.4f, d * 0.6f), 1.8f, 0.45f}});
             break;
         case RoomType::Storage:
             room.furniture.push_back({"shelf", {cx, 0.0f, room.min_z + 0.6f}, 0.0f, {std::min(3.6f, w * 0.75f), 2.4f, 0.8f}});
@@ -434,7 +733,7 @@ void populate_room_furniture(RoomSpec& room, uint32_t seed) {
             break;
         case RoomType::Lobby:
             if (hash_unit_f32(seed, room.id, 9u) > 0.35f) {
-                room.furniture.push_back({"desk", {room.min_x + 1.0f, 0.0f, cz}, kPi * 0.5f, {1.4f, 0.95f, 0.65f}});
+                room.furniture.push_back({"desk", {room.min_x + 1.0f, 0.0f, cz}, -kPi * 0.5f, {1.4f, 0.95f, 0.65f}});
             }
             break;
         default:
@@ -495,10 +794,10 @@ void build_coherent_building(BuildingSpec& b,
         for (int iz = 0; iz < nz; ++iz) {
             const float bz = -half_d + (static_cast<float>(iz) + 0.5f) * grid_unit;
             b.placements.push_back({"wall_window",
-                                    b.local_to_world({half_w, fy, bz}), b.yaw_rad + kPi * 0.5f,
+                                    b.local_to_world({half_w, fy, bz}), b.yaw_rad - kPi * 0.5f,
                                     {grid_unit, fh, 0.35f}, b.id, f, false});
             b.placements.push_back({"wall_window",
-                                    b.local_to_world({-half_w, fy, bz}), b.yaw_rad - kPi * 0.5f,
+                                    b.local_to_world({-half_w, fy, bz}), b.yaw_rad + kPi * 0.5f,
                                     {grid_unit, fh, 0.35f}, b.id, f, false});
         }
     }
@@ -670,6 +969,7 @@ void register_city_operators(graph::OperatorRegistry& registry) {
             {"lot_spacing_m", "Lot Spacing (m)", "Nominal parcel frontage spacing along streets", 22.0},
             {"setback_m", "Sidewalk Setback (m)", "Clearance from road edge to facade", 4.0},
             {"terrace_blocks", "Civil Block Terracing", "Smoothly flatten terrain inside urban city blocks", true},
+            {"terrace_falloff_m", "Terrace Falloff (m)", "Distance over which block terracing fades in from the block edge (0 = hard edge)", 12.0},
         },
         [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
             OpResult res;
@@ -682,8 +982,15 @@ void register_city_operators(graph::OperatorRegistry& registry) {
             const auto& net = *inputs[0].curves;
             auto hcol = resolve_heightfield_cpu(in_hf, "height", ctx, &res.pcie_download_bytes, &res.error);
             if (!hcol) return res;
+            const std::size_t n_cells = static_cast<std::size_t>(in_hf.width) * in_hf.height;
+            if (in_hf.width < 2u || in_hf.height < 2u || hcol->size() < n_cells) {
+                res.error = "city.generate_buildings requires a heightfield of at least 2x2 cells with a complete 'height' layer";
+                return res;
+            }
             FloatColumnPtr road_mask = in_hf.layer("road_mask");
             FloatColumnPtr water_mask = in_hf.layer("water_mask");
+            if (road_mask && road_mask->size() < n_cells) road_mask.reset();
+            if (water_mask && water_mask->size() < n_cells) water_mask.reset();
 
             const uint32_t seed = static_cast<uint32_t>(param_i64(node, "seed", 3030));
             const float grid_unit = static_cast<float>(std::clamp(param_f64(node, "grid_unit_m", 4.0), 2.0, 8.0));
@@ -692,35 +999,65 @@ void register_city_operators(graph::OperatorRegistry& registry) {
             const float lot_spacing = static_cast<float>(std::clamp(param_f64(node, "lot_spacing_m", 22.0), 10.0, 80.0));
             const float setback = static_cast<float>(std::clamp(param_f64(node, "setback_m", 4.0), 1.5, 16.0));
             const bool do_terrace = param_bool(node, "terrace_blocks", true);
+            const float terrace_falloff = static_cast<float>(std::clamp(param_f64(node, "terrace_falloff_m", 12.0), 0.0, 60.0));
 
             auto city = std::make_shared<CityLayout>();
-            const std::size_t n_cells = static_cast<std::size_t>(in_hf.width) * in_hf.height;
             std::vector<float> heights = *hcol;
             std::vector<float> bldg_mask(n_cells, 0.0f);
             std::vector<float> urban_mask(n_cells, 0.0f);
             std::vector<float> park_mask(n_cells, 0.0f);
 
-            // 1. Compute city center & radius from road network nodes
+            // 1. Compute city center & radius from the street grid only (nodes carrying Avenue/Street/Alley edges).
+            //    Rail, highway, river and orphan nodes span the whole map and must not stretch the districts.
             Vec3f city_center{in_hf.world_size_x * 0.5f, 0.0f, in_hf.world_size_z * 0.5f};
             float city_radius = in_hf.world_size_x * 0.35f;
-            if (!net.nodes.empty()) {
-                double sx = 0.0, sz = 0.0;
-                for (const auto& n : net.nodes) { sx += n.position.x; sz += n.position.z; }
-                city_center.x = static_cast<float>(sx / static_cast<double>(net.nodes.size()));
-                city_center.z = static_cast<float>(sz / static_cast<double>(net.nodes.size()));
-                city_center.y = sample_hf(in_hf, heights, city_center.x, city_center.z);
-                float max_r = 120.0f;
-                for (const auto& n : net.nodes) {
-                    const float d = std::sqrt((n.position.x - city_center.x) * (n.position.x - city_center.x) +
-                                              (n.position.z - city_center.z) * (n.position.z - city_center.z));
-                    if (d > max_r) max_r = d;
+            {
+                std::vector<uint8_t> street_node(net.nodes.size(), 0u);
+                std::vector<uint8_t> surface_node(net.nodes.size(), 0u);
+                bool any_street = false;
+                for (const auto& e : net.edges) {
+                    if (e.start_node >= net.nodes.size() || e.end_node >= net.nodes.size()) continue;
+                    if (e.road_class == RoadClass::River || e.road_class == RoadClass::Rail || e.is_elevated || e.is_tunnel) continue;
+                    surface_node[e.start_node] = 1u;
+                    surface_node[e.end_node] = 1u;
+                    if (e.road_class == RoadClass::Avenue || e.road_class == RoadClass::Street || e.road_class == RoadClass::Alley) {
+                        street_node[e.start_node] = 1u;
+                        street_node[e.end_node] = 1u;
+                        any_street = true;
+                    }
                 }
-                city_radius = max_r;
+                // Fallback for networks without any street-class edge: every at-grade road node.
+                const std::vector<uint8_t>& hub_nodes = any_street ? street_node : surface_node;
+                double sum_x = 0.0, sum_z = 0.0;
+                std::size_t hub_count = 0;
+                for (std::size_t i = 0; i < net.nodes.size(); ++i) {
+                    const Vec3f& p = net.nodes[i].position;
+                    if (!hub_nodes[i] || !std::isfinite(p.x) || !std::isfinite(p.z)) continue;
+                    sum_x += p.x;
+                    sum_z += p.z;
+                    ++hub_count;
+                }
+                if (hub_count > 0) {
+                    city_center.x = static_cast<float>(sum_x / static_cast<double>(hub_count));
+                    city_center.z = static_cast<float>(sum_z / static_cast<double>(hub_count));
+                    float max_r = 120.0f;
+                    for (std::size_t i = 0; i < net.nodes.size(); ++i) {
+                        const Vec3f& p = net.nodes[i].position;
+                        if (!hub_nodes[i] || !std::isfinite(p.x) || !std::isfinite(p.z)) continue;
+                        const float d = std::sqrt((p.x - city_center.x) * (p.x - city_center.x) +
+                                                  (p.z - city_center.z) * (p.z - city_center.z));
+                        if (d > max_r) max_r = d;
+                    }
+                    city_radius = max_r;
+                }
+                city_center.y = sample_hf(in_hf, heights, city_center.x, city_center.z);
             }
 
             // 2. Build Voronoi Urban Districts & Extract Closed Planar City Blocks!
             city->districts = build_voronoi_districts(city_center, city_radius, seed);
-            city->blocks = extract_city_blocks(net);
+            // Parallel to city->blocks: distance from each (straight) polygon edge to the inner border of its real road
+            std::vector<std::vector<float>> block_edge_clearance;
+            city->blocks = extract_city_blocks(net, &block_edge_clearance);
 
             // Classify each block into its Voronoi district & reserve at least 1 dedicated Urban Park block!
             bool has_park_block = false;
@@ -783,33 +1120,75 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                             urban_mask[gidx] = std::max(urban_mask[gidx], (blk.zone == BuildingZone::Downtown || blk.zone == BuildingZone::Historic) ? 0.95f : 0.72f);
                         }
 
-                        // Gently terrace urban block interior toward smooth perimeter elevation (away from road edges)
-                        if (do_terrace && (!road_mask || (*road_mask)[gidx] < 0.25f)) {
-                            heights[gidx] = heights[gidx] * (1.0f - terrace_k) + blk.target_elevation * terrace_k;
+                        // Gently terrace urban block interior toward smooth perimeter elevation. The blend fades in
+                        // with the distance from the block outline and fades out toward road shoulders, so the
+                        // terrace never leaves a one-cell cliff along the street.
+                        if (do_terrace) {
+                            const float rm = road_mask ? (*road_mask)[gidx] : 0.0f;
+                            if (rm < 0.25f) {
+                                float blend = terrace_k * (1.0f - rm * 4.0f);
+                                if (terrace_falloff > 0.0f) {
+                                    const float edge_d = dist_to_poly_boundary_xz(wx, wz, blk.polygon);
+                                    const float t = std::clamp((edge_d - 4.0f) / terrace_falloff, 0.0f, 1.0f);
+                                    blend *= t * t * (3.0f - 2.0f * t);
+                                }
+                                heights[gidx] = heights[gidx] * (1.0f - blend) + blk.target_elevation * blend;
+                            }
                         }
                     }
                 }
             }
 
             // Collision & road/water/park clearance helpers
-            auto overlaps_existing = [&](float cx, float cz, float radius) -> bool {
-                for (const auto& existing : city->buildings) {
-                    const float ex_r = (existing.width_m + existing.depth_m) * 0.27f;
-                    const float min_d = radius + ex_r + 0.9f;
-                    const float dx = cx - existing.center.x;
-                    const float dz = cz - existing.center.z;
-                    if (dx * dx + dz * dz < min_d * min_d) return true;
+            struct PlacedFootprint {
+                std::vector<Vec3f> ring; // World-space footprint (CCW)
+                float cx = 0.0f;
+                float cz = 0.0f;
+                float radius = 0.0f;     // Bounding circle around (cx, cz)
+            };
+            std::vector<PlacedFootprint> placed; // Parallel to city->buildings
+            const std::size_t no_ignore = std::numeric_limits<std::size_t>::max();
+
+            auto make_footprint = [](const BuildingSpec& b) -> PlacedFootprint {
+                PlacedFootprint fp;
+                fp.ring = building_footprint_xz(b);
+                for (const auto& p : fp.ring) {
+                    fp.cx += p.x;
+                    fp.cz += p.z;
+                }
+                const float inv = 1.0f / static_cast<float>(std::max<std::size_t>(1, fp.ring.size()));
+                fp.cx *= inv;
+                fp.cz *= inv;
+                for (const auto& p : fp.ring) {
+                    const float dx = p.x - fp.cx, dz = p.z - fp.cz;
+                    fp.radius = std::max(fp.radius, std::sqrt(dx * dx + dz * dz));
+                }
+                return fp;
+            };
+
+            // Exact oriented-footprint test (separating axes) with a clear gap, so neighbours can never interpenetrate.
+            auto overlaps_existing = [&](const PlacedFootprint& fp, std::size_t ignore_index) -> bool {
+                for (std::size_t k = 0; k < placed.size(); ++k) {
+                    if (k == ignore_index) continue;
+                    const PlacedFootprint& other = placed[k];
+                    const float dx = fp.cx - other.cx, dz = fp.cz - other.cz;
+                    const float reach = fp.radius + other.radius + kBuildingGapM;
+                    if (dx * dx + dz * dz > reach * reach) continue;
+                    if (polys_overlap_xz(fp.ring, other.ring, kBuildingGapM)) return true;
                 }
                 return false;
             };
 
-            auto footprint_invalid = [&](const BuildingSpec& b) -> bool {
+            auto footprint_invalid = [&](const BuildingSpec& b, bool check_bldg_mask) -> bool {
+                float lx0 = 0.0f, lx1 = 0.0f, lz0 = 0.0f, lz1 = 0.0f;
+                building_local_bounds(b, lx0, lx1, lz0, lz1);
+                const float span_x = lx1 - lx0, span_z = lz1 - lz0;
                 const float samples[5][2] = {
                     {0.0f, 0.0f},
-                    {-b.width_m * 0.45f, -b.depth_m * 0.45f},
-                    {b.width_m * 0.45f, -b.depth_m * 0.45f},
-                    {-b.width_m * 0.45f, b.depth_m * 0.45f},
-                    {b.width_m * 0.45f, b.depth_m * 0.45f},
+                    {lx0 + span_x * 0.05f, lz0 + span_z * 0.05f},
+                    {lx1 - span_x * 0.05f, lz0 + span_z * 0.05f},
+                    {lx0 + span_x * 0.05f, lz1 - span_z * 0.05f},
+                    {lx1 - span_x * 0.05f, lz1 - span_z * 0.05f},
                 };
                 for (const auto& s : samples) {
                     const Vec3f wp = b.local_to_world({s[0], 0.0f, s[1]});
@@ -819,20 +1198,40 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                     if (water_mask && sample_hf(in_hf, *water_mask, wp.x, wp.z) > 0.08f) return true;
                     if (sample_hf(in_hf, park_mask, wp.x, wp.z) > 0.35f) return true;
                 }
+                if (check_bldg_mask) {
+                    // Interior probes against the footprints stamped so far (kept away from the rim, where a
+                    // neighbour's stamp is inflated by its 0.75 m apron; bilinear so the result does not depend on
+                    // which grid node the probe truncates to).
+                    const float inner[5][2] = {
+                        {(lx0 + lx1) * 0.5f, (lz0 + lz1) * 0.5f},
+                        {lx0 + span_x * 0.3f, lz0 + span_z * 0.3f},
+                        {lx1 - span_x * 0.3f, lz0 + span_z * 0.3f},
+                        {lx0 + span_x * 0.3f, lz1 - span_z * 0.3f},
+                        {lx1 - span_x * 0.3f, lz1 - span_z * 0.3f},
+                    };
+                    for (const auto& s : inner) {
+                        const Vec3f wp = b.local_to_world({s[0], 0.0f, s[1]});
+                        if (sample_hf_bilinear(in_hf, bldg_mask, wp.x, wp.z) > 0.5f) return true;
+                    }
+                }
                 return false;
             };
 
-            auto stamp_building_mask = [&](const BuildingSpec& b) {
-                const float r = std::max(b.width_m, b.depth_m) * 0.65f;
+            auto stamp_rect_mask = [&](const BuildingSpec& b, bool with_urban) {
+                float lx0 = 0.0f, lx1 = 0.0f, lz0 = 0.0f, lz1 = 0.0f;
+                building_local_bounds(b, lx0, lx1, lz0, lz1);
+                const float ext_x = std::max(std::abs(lx0), std::abs(lx1));
+                const float ext_z = std::max(std::abs(lz0), std::abs(lz1));
+                const float r = std::sqrt(ext_x * ext_x + ext_z * ext_z) + 0.75f;
                 const float urban_r = (b.zone == BuildingZone::Downtown || b.zone == BuildingZone::Historic) ? 28.0f
                                     : ((b.zone == BuildingZone::Commercial || b.zone == BuildingZone::Industrial) ? 20.0f : 10.0f);
-                const float max_r = std::max(r, urban_r);
+                const float max_r = with_urban ? std::max(r, urban_r) : r;
                 const int32_t x0 = std::max(0, static_cast<int32_t>(std::floor((b.center.x - max_r) / cell_x)));
                 const int32_t x1 = std::min(static_cast<int32_t>(in_hf.width) - 1, static_cast<int32_t>(std::ceil((b.center.x + max_r) / cell_x)));
                 const int32_t z0 = std::max(0, static_cast<int32_t>(std::floor((b.center.z - max_r) / cell_z)));
                 const int32_t z1 = std::min(static_cast<int32_t>(in_hf.height) - 1, static_cast<int32_t>(std::ceil((b.center.z + max_r) / cell_z)));
+                // Inverse of BuildingSpec::local_to_world (world offset -> building local frame)
                 const float c = std::cos(-b.yaw_rad), s = std::sin(-b.yaw_rad);
-                const float hw = b.width_m * 0.5f + 0.75f, hd = b.depth_m * 0.5f + 0.75f;
                 const float u_str = (b.zone == BuildingZone::Downtown || b.zone == BuildingZone::Historic) ? 0.95f
                                   : ((b.zone == BuildingZone::Commercial || b.zone == BuildingZone::Industrial) ? 0.78f : 0.32f);
                 for (int32_t gz = z0; gz <= z1; ++gz) {
@@ -841,8 +1240,8 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                         const std::size_t gidx = static_cast<std::size_t>(gz) * in_hf.width + static_cast<std::size_t>(gx);
                         const float wx = static_cast<float>(gx) * cell_x - b.center.x;
                         const float lx = wx * c - wz * s, lz = wx * s + wz * c;
-                        if (std::abs(lx) <= hw && std::abs(lz) <= hd) bldg_mask[gidx] = 1.0f;
-                        if ((!water_mask || (*water_mask)[gidx] < 0.04f) && park_mask[gidx] < 0.35f) {
+                        if (lx >= lx0 - 0.75f && lx <= lx1 + 0.75f && lz >= lz0 - 0.75f && lz <= lz1 + 0.75f) bldg_mask[gidx] = 1.0f;
+                        if (with_urban && (!water_mask || (*water_mask)[gidx] < 0.04f) && park_mask[gidx] < 0.35f) {
                             const float d = std::sqrt(wx * wx + wz * wz);
                             if (d < urban_r) {
                                 const float t = 1.0f - (d / urban_r);
@@ -850,6 +1249,39 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                             }
                         }
                     }
+                }
+            };
+
+            // Rasterize an exact footprint polygon into bldg_mask (and optionally urban_mask)
+            auto stamp_polygon_mask = [&](const std::vector<Vec3f>& poly, bool with_urban) {
+                if (poly.size() < 3) return;
+                float pminx = poly[0].x, pmaxx = poly[0].x, pminz = poly[0].z, pmaxz = poly[0].z;
+                for (const auto& pv : poly) {
+                    pminx = std::min(pminx, pv.x); pmaxx = std::max(pmaxx, pv.x);
+                    pminz = std::min(pminz, pv.z); pmaxz = std::max(pmaxz, pv.z);
+                }
+                const int32_t px0 = std::max(0, static_cast<int32_t>(std::floor((pminx - 1.0f) / cell_x)));
+                const int32_t px1 = std::min(static_cast<int32_t>(in_hf.width) - 1, static_cast<int32_t>(std::ceil((pmaxx + 1.0f) / cell_x)));
+                const int32_t pz0 = std::max(0, static_cast<int32_t>(std::floor((pminz - 1.0f) / cell_z)));
+                const int32_t pz1 = std::min(static_cast<int32_t>(in_hf.height) - 1, static_cast<int32_t>(std::ceil((pmaxz + 1.0f) / cell_z)));
+                for (int32_t gz = pz0; gz <= pz1; ++gz) {
+                    const float wz = static_cast<float>(gz) * cell_z;
+                    for (int32_t gx = px0; gx <= px1; ++gx) {
+                        const float wx = static_cast<float>(gx) * cell_x;
+                        if (point_in_poly_xz(wx, wz, poly)) {
+                            const std::size_t gidx = static_cast<std::size_t>(gz) * in_hf.width + static_cast<std::size_t>(gx);
+                            bldg_mask[gidx] = 1.0f;
+                            if (with_urban) urban_mask[gidx] = std::max(urban_mask[gidx], 0.95f);
+                        }
+                    }
+                }
+            };
+
+            auto stamp_building_mask = [&](const BuildingSpec& b, bool with_urban) {
+                if (b.shape == BuildingFootprintShape::Polygonal && b.footprint_polygon.size() >= 3) {
+                    stamp_polygon_mask(b.footprint_polygon, with_urban);
+                } else {
+                    stamp_rect_mask(b, with_urban);
                 }
             };
 
@@ -879,6 +1311,7 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                 const float r3 = hash_unit_f32(seed, attempt, 3u);
                 const float r4 = hash_unit_f32(seed, attempt, 4u);
 
+                int min_width_units = 3; // Narrowest frontage this zone normally produces (see the ranges below)
                 if (zone == BuildingZone::Downtown) {
                     const float core_t = std::clamp(1.0f - dist_hub / std::max(120.0f, city_radius * 0.55f), 0.0f, 1.0f);
                     b.width_m = grid_unit * static_cast<float>(3 + static_cast<int>(r1 * 3.0f));
@@ -920,8 +1353,10 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                     b.floor_height_m = std::max(floor_h, 4.4f);
                     b.shape = BuildingFootprintShape::IndustrialHall;
                     b.roof_style = RoofStyle::Sawtooth;
+                    min_width_units = 4;
                 } else {
                     // Residential Townhouses & Suburban Villas
+                    min_width_units = 2;
                     b.width_m = grid_unit * static_cast<float>(2 + static_cast<int>(r1 * 2.0f));
                     b.depth_m = grid_unit * static_cast<float>(2 + static_cast<int>(r2 * 1.5f));
                     b.floors = 1u + static_cast<uint32_t>(r3 * 2.4f);
@@ -933,13 +1368,21 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                 const float offset = road_half_w + setback + b.depth_m * 0.5f;
                 const float bx = road_pt.x - face_x * offset;
                 const float bz = road_pt.z - face_z * offset;
-                const float b_rad = (b.width_m + b.depth_m) * 0.27f;
 
-                if (overlaps_existing(bx, bz, b_rad)) return;
-
+                // Local +Z = (-sin(yaw), cos(yaw)) must equal the street-facing normal (face_x, face_z)
                 b.yaw_rad = std::atan2(-face_x, face_z);
                 b.center = {bx, sample_hf(in_hf, heights, bx, bz), bz};
-                if (footprint_invalid(b)) return;
+
+                // Exact footprint test against every placed building. A frontage that does not fit between its
+                // neighbours is narrowed bay by bay (down to the zone's normal minimum) before the slot is given up.
+                PlacedFootprint fp = make_footprint(b);
+                const float min_width = grid_unit * static_cast<float>(min_width_units);
+                while (overlaps_existing(fp, no_ignore)) {
+                    if (b.width_m - grid_unit < min_width - 1e-3f) return;
+                    b.width_m -= grid_unit;
+                    fp = make_footprint(b);
+                }
+                if (footprint_invalid(b, true)) return;
 
                 CityParcel parcel;
                 parcel.id = next_parcel_id++;
@@ -955,7 +1398,7 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                 b.parcel_id = parcel.id;
 
                 build_coherent_building(b, grid_unit, seed, city->window_partition_conflicts);
-                stamp_building_mask(b);
+                stamp_building_mask(b, true);
 
                 // Sidewalk street prop right in front of street-facing buildings
                 if (road_half_w > 0.1f) {
@@ -970,18 +1413,29 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                 city->parcels.push_back(std::move(parcel));
                 ++next_bldg_id;
                 city->buildings.push_back(std::move(b));
+                placed.push_back(std::move(fp));
             };
 
             // 4a. Pass A0: Exact Wall-to-Wall Haussmann Polygonal Subdivision (mitered non-90 deg corners, zero gaps!)
             std::unordered_set<uint32_t> polygonal_blocks;
-            for (const auto& blk : city->blocks) {
+            // Lot depth always leaves room for the 2-bay BSP proxy of the interior solver.
+            const float lot_depth = std::max(11.2f, grid_unit * 2.0f + 0.4f);
+            for (std::size_t blk_i = 0; blk_i < city->blocks.size(); ++blk_i) {
+                const auto& blk = city->blocks[blk_i];
                 if (blk.is_park || blk.polygon.size() < 3 || blk.area_m2 < 1800.0f) continue;
                 if (blk.zone != BuildingZone::Historic && blk.zone != BuildingZone::Commercial) continue;
                 if (city->buildings.size() >= max_bldgs) break;
 
-                auto outer_ring = inset_polygon_straight_skeleton(blk.polygon, 5.8f);
-                if (outer_ring.size() != blk.polygon.size()) continue;
-                auto inner_ring = inset_polygon_straight_skeleton(outer_ring, 11.2f);
+                // The facade line follows the real border (carriageway + sidewalk, curvature included) of the road
+                // on each block edge.
+                const std::size_t bn = blk.polygon.size();
+                std::vector<float> ring_d(bn, 5.8f);
+                if (blk_i < block_edge_clearance.size() && block_edge_clearance[blk_i].size() == bn) {
+                    for (std::size_t e = 0; e < bn; ++e) ring_d[e] = std::max(5.8f, block_edge_clearance[blk_i][e] + 0.3f);
+                }
+                auto outer_ring = inset_polygon_per_edge(blk.polygon, ring_d);
+                if (outer_ring.size() != bn) continue;
+                auto inner_ring = inset_polygon_straight_skeleton(outer_ring, lot_depth);
                 if (inner_ring.size() != outer_ring.size()) continue;
 
                 const std::size_t m = outer_ring.size();
@@ -1003,26 +1457,47 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                         Vec3f ob{o0.x + (o1.x - o0.x) * t1, blk.target_elevation, o0.z + (o1.z - o0.z) * t1};
                         Vec3f ib{i0.x + (i1.x - i0.x) * t1, blk.target_elevation, i0.z + (i1.z - i0.z) * t1};
                         Vec3f ia{i0.x + (i1.x - i0.x) * t0, blk.target_elevation, i0.z + (i1.z - i0.z) * t0};
+                        // CCW ring whose edge 0 is always the street edge (city.to_mesh pierces the door there)
                         std::vector<Vec3f> poly = {oa, ob, ib, ia};
-                        if (signed_area_xz(poly) < 0.0f) std::reverse(poly.begin(), poly.end());
+                        if (signed_area_xz(poly) < 0.0f) poly = {ob, oa, ia, ib};
                         const float p_area = std::abs(signed_area_xz(poly));
                         if (p_area < 55.0f) continue;
 
-                        const float cx = (oa.x + ob.x + ib.x + ia.x) * 0.25f;
-                        const float cz = (oa.z + ob.z + ib.z + ia.z) * 0.25f;
-                        if (cx < 10.0f || cx > in_hf.world_size_x - 10.0f || cz < 10.0f || cz > in_hf.world_size_z - 10.0f) continue;
-                        if (water_mask && sample_hf(in_hf, *water_mask, cx, cz) > 0.08f) continue;
-                        if (road_mask && sample_hf(in_hf, *road_mask, cx, cz) > 0.28f) continue;
-                        if (sample_hf(in_hf, park_mask, cx, cz) > 0.35f) continue;
+                        const float qcx = (oa.x + ob.x + ib.x + ia.x) * 0.25f;
+                        const float qcz = (oa.z + ob.z + ib.z + ia.z) * 0.25f;
+                        if (qcx < 10.0f || qcx > in_hf.world_size_x - 10.0f || qcz < 10.0f || qcz > in_hf.world_size_z - 10.0f) continue;
+                        if (water_mask && sample_hf(in_hf, *water_mask, qcx, qcz) > 0.08f) continue;
+                        if (road_mask && sample_hf(in_hf, *road_mask, qcx, qcz) > 0.28f) continue;
+                        if (sample_hf(in_hf, park_mask, qcx, qcz) > 0.35f) continue;
 
                         // Compute street-facing orientation from edge (oa -> ob)
                         const float fdx = ob.x - oa.x, fdz = ob.z - oa.z;
                         const float flen = std::max(1e-4f, std::sqrt(fdx * fdx + fdz * fdz));
                         // Outward street normal for CCW polygon edge oa->ob is (fdz/flen, -fdx/flen)
                         float face_x = fdz / flen, face_z = -fdx / flen;
-                        if ((blk.centroid.x - cx) * (-face_x) + (blk.centroid.z - cz) * (-face_z) < 0.0f) {
+                        if ((blk.centroid.x - qcx) * (-face_x) + (blk.centroid.z - qcz) * (-face_z) < 0.0f) {
                             face_x = -face_x; face_z = -face_z;
                         }
+
+                        // The whole footprint (not only its centroid) must stay off roads and out of the water:
+                        // probe 1.5 m inside the street facade and inside the courtyard edge.
+                        bool blocked = false;
+                        const float street_t[5] = {0.08f, 0.3f, 0.5f, 0.7f, 0.92f};
+                        const float court_t[3] = {0.1f, 0.5f, 0.9f};
+                        for (int pi = 0; pi < 8 && !blocked; ++pi) {
+                            float px = 0.0f, pz = 0.0f;
+                            if (pi < 5) {
+                                px = oa.x + (ob.x - oa.x) * street_t[pi] - face_x * 1.5f;
+                                pz = oa.z + (ob.z - oa.z) * street_t[pi] - face_z * 1.5f;
+                            } else {
+                                px = ia.x + (ib.x - ia.x) * court_t[pi - 5] + face_x * 1.5f;
+                                pz = ia.z + (ib.z - ia.z) * court_t[pi - 5] + face_z * 1.5f;
+                            }
+                            if (px < 2.0f || px > in_hf.world_size_x - 2.0f || pz < 2.0f || pz > in_hf.world_size_z - 2.0f) blocked = true;
+                            else if (road_mask && sample_hf_bilinear(in_hf, *road_mask, px, pz) > 0.5f) blocked = true;
+                            else if (water_mask && sample_hf_bilinear(in_hf, *water_mask, px, pz) > 0.5f) blocked = true;
+                        }
+                        if (blocked) continue;
 
                         ++attempt;
                         const float r3 = hash_unit_f32(seed, attempt, 3u);
@@ -1042,9 +1517,19 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                         b.floors = (blk.zone == BuildingZone::Historic)
                                  ? (4u + static_cast<uint32_t>(r3 * 2.2f))
                                  : (3u + static_cast<uint32_t>(r3 * 2.8f));
-                        b.width_m = std::max(grid_unit * 2.0f, std::floor(flen / grid_unit) * grid_unit);
-                        b.depth_m = std::max(grid_unit * 2.0f, std::floor(10.8f / grid_unit) * grid_unit);
+                        // Rectangular BSP proxy of the interior: it must fit inside the lot, so its frontage is
+                        // limited by the shorter (courtyard) edge and its depth by the lot depth.
+                        const float court_len = std::sqrt((ib.x - ia.x) * (ib.x - ia.x) + (ib.z - ia.z) * (ib.z - ia.z));
+                        b.width_m = std::max(grid_unit * 2.0f, std::floor(std::min(flen, court_len) / grid_unit) * grid_unit);
+                        b.depth_m = std::max(grid_unit * 2.0f, std::floor((lot_depth - 0.4f) / grid_unit) * grid_unit);
                         b.yaw_rad = std::atan2(-face_x, face_z);
+                        // The proxy sits right behind the street facade so the lobby is behind the real door.
+                        float cx = (oa.x + ob.x) * 0.5f - face_x * (b.depth_m * 0.5f + 0.05f);
+                        float cz = (oa.z + ob.z) * 0.5f - face_z * (b.depth_m * 0.5f + 0.05f);
+                        if (!point_in_poly_xz(cx, cz, poly)) {
+                            cx = qcx;
+                            cz = qcz;
+                        }
                         const float cy = sample_hf(in_hf, heights, cx, cz);
                         b.center = {cx, cy, cz};
                         for (auto& pv : poly) pv.y = cy;
@@ -1058,58 +1543,29 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                         parcel.center = b.center;
                         parcel.yaw_rad = b.yaw_rad;
                         parcel.width_m = flen;
-                        parcel.depth_m = 11.2f;
+                        parcel.depth_m = lot_depth;
                         parcel.is_corner = b.is_corner;
                         parcel.has_courtyard = true;
                         parcel.polygon = poly;
                         b.parcel_id = parcel.id;
 
                         build_coherent_building(b, grid_unit, seed, city->window_partition_conflicts);
-                        // Clip every BSP interior room against the exact non-90 deg polygonal parcel (Sutherland-Hodgman)!
-                        for (auto& fp : b.floorplans) {
-                            const float fy = b.center.y + fp.elevation_y;
-                            for (auto& rm : fp.rooms) {
-                                std::vector<Vec3f> r_quad = {
-                                    b.local_to_world({rm.min_x, fp.elevation_y, rm.min_z}),
-                                    b.local_to_world({rm.max_x, fp.elevation_y, rm.min_z}),
-                                    b.local_to_world({rm.max_x, fp.elevation_y, rm.max_z}),
-                                    b.local_to_world({rm.min_x, fp.elevation_y, rm.max_z}),
-                                };
-                                if (signed_area_xz(r_quad) < 0.0f) std::reverse(r_quad.begin(), r_quad.end());
-                                auto clipped = clip_poly_to_convex_xz(r_quad, poly);
-                                for (auto& cv : clipped) cv.y = fy;
-                                rm.polygon = clipped.size() >= 3 ? std::move(clipped) : std::move(r_quad);
-                            }
-                        }
+                        // Entrance on the real door, rooms clipped to the exact non-90 deg parcel (Sutherland-Hodgman),
+                        // interior pieces outside the footprint dropped.
+                        fit_interior_to_polygon(b);
                         // Rasterize exact polygon into bldg_mask
-                        float pminx = poly[0].x, pmaxx = poly[0].x, pminz = poly[0].z, pmaxz = poly[0].z;
-                        for (const auto& pv : poly) {
-                            pminx = std::min(pminx, pv.x); pmaxx = std::max(pmaxx, pv.x);
-                            pminz = std::min(pminz, pv.z); pmaxz = std::max(pmaxz, pv.z);
-                        }
-                        const int32_t px0 = std::max(0, static_cast<int32_t>(std::floor((pminx - 1.0f) / cell_x)));
-                        const int32_t px1 = std::min(static_cast<int32_t>(in_hf.width) - 1, static_cast<int32_t>(std::ceil((pmaxx + 1.0f) / cell_x)));
-                        const int32_t pz0 = std::max(0, static_cast<int32_t>(std::floor((pminz - 1.0f) / cell_z)));
-                        const int32_t pz1 = std::min(static_cast<int32_t>(in_hf.height) - 1, static_cast<int32_t>(std::ceil((pmaxz + 1.0f) / cell_z)));
-                        for (int32_t gz = pz0; gz <= pz1; ++gz) {
-                            const float wz = static_cast<float>(gz) * cell_z;
-                            for (int32_t gx = px0; gx <= px1; ++gx) {
-                                const float wx = static_cast<float>(gx) * cell_x;
-                                if (point_in_poly_xz(wx, wz, poly)) {
-                                    const std::size_t gidx = static_cast<std::size_t>(gz) * in_hf.width + static_cast<std::size_t>(gx);
-                                    bldg_mask[gidx] = 1.0f;
-                                    urban_mask[gidx] = std::max(urban_mask[gidx], 0.95f);
-                                }
-                            }
-                        }
+                        stamp_polygon_mask(poly, true);
 
                         // Streetlamp/bench right on the sidewalk in front of the street facade
-                        const float sx = (oa.x + ob.x) * 0.5f + face_x * 1.4f;
-                        const float sz = (oa.z + ob.z) * 0.5f + face_z * 1.4f;
-                        const float sy = sample_hf(in_hf, heights, sx, sz);
+                        const float prop_x = (oa.x + ob.x) * 0.5f + face_x * 1.4f;
+                        const float prop_z = (oa.z + ob.z) * 0.5f + face_z * 1.4f;
+                        const float prop_y = sample_hf(in_hf, heights, prop_x, prop_z);
                         const char* prop_kind = (attempt % 3 == 0) ? "bench" : ((attempt % 3 == 1) ? "streetlamp" : "trash_bin");
-                        city->street_props.push_back({prop_kind, {sx, sy, sz}, b.yaw_rad});
+                        city->street_props.push_back({prop_kind, {prop_x, prop_y, prop_z}, b.yaw_rad});
 
+                        // Lots of one ring share their side walls by construction, so no overlap test is needed here;
+                        // the footprint is registered for the later passes.
+                        placed.push_back(make_footprint(b));
                         city->parcels.push_back(std::move(parcel));
                         ++next_bldg_id;
                         city->buildings.push_back(std::move(b));
@@ -1120,8 +1576,11 @@ void register_city_operators(graph::OperatorRegistry& registry) {
             }
 
             // 4. Pass A: OBB Perimeter Parcel Subdivision inside remaining closed City Blocks
-            for (const auto& blk : city->blocks) {
+            for (std::size_t blk_i = 0; blk_i < city->blocks.size(); ++blk_i) {
+                const auto& blk = city->blocks[blk_i];
                 if (blk.is_park || blk.polygon.size() < 3 || polygonal_blocks.count(blk.id)) continue;
+                const bool has_clearance = blk_i < block_edge_clearance.size() &&
+                                           block_edge_clearance[blk_i].size() == blk.polygon.size();
                 const float blk_spacing = (blk.zone == BuildingZone::Downtown || blk.zone == BuildingZone::Historic)
                                         ? std::min(lot_spacing, 15.5f)
                                         : ((blk.zone == BuildingZone::Industrial) ? std::max(lot_spacing, 26.0f) : lot_spacing);
@@ -1141,12 +1600,14 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                         face_x = -face_x; face_z = -face_z;
                     }
 
+                    // Real road border of this block edge (never less than the nominal 6.2 m street half-width)
+                    const float edge_half_w = has_clearance ? std::max(6.2f, block_edge_clearance[blk_i][i]) : 6.2f;
                     const int slots = std::max(1, static_cast<int>(elen / blk_spacing));
                     for (int si = 0; si < slots && city->buildings.size() < max_bldgs; ++si) {
                         const float t = (static_cast<float>(si) + 0.5f) / static_cast<float>(slots);
                         const Vec3f rpt{p0.x + dx * t, p0.y + (p1.y - p0.y) * t, p0.z + dz * t};
                         const bool is_corner = (si == 0 || si + 1 == slots);
-                        try_place_parcel_building(rpt, face_x, face_z, 6.2f, blk.zone, blk.district_id, blk.id, is_corner);
+                        try_place_parcel_building(rpt, face_x, face_z, edge_half_w, blk.zone, blk.district_id, blk.id, is_corner);
                     }
                 }
             }
@@ -1253,6 +1714,31 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                 }
             }
 
+            // Promotions change floors / footprint / shape after the building was solved, so everything derived
+            // (placements, floorplans, openings, entrance, parcel, overlap footprint) is regenerated afterwards.
+            auto rebuild_building = [&](BuildingSpec& b) {
+                b.placements.clear();
+                b.floorplans.clear();
+                b.exterior_openings.clear();
+                build_coherent_building(b, grid_unit, seed, city->window_partition_conflicts);
+                if (b.shape == BuildingFootprintShape::Polygonal && b.footprint_polygon.size() >= 3) fit_interior_to_polygon(b);
+            };
+            auto sync_parcel = [&](const BuildingSpec& b) {
+                if (b.parcel_id == 0u || b.parcel_id > city->parcels.size()) return;
+                CityParcel& parcel = city->parcels[b.parcel_id - 1u];
+                if (parcel.id != b.parcel_id) return;
+                parcel.center = b.center;
+                if (b.shape == BuildingFootprintShape::Polygonal && b.footprint_polygon.size() >= 3) return;
+                parcel.width_m = b.width_m + 2.0f;
+                parcel.depth_m = b.depth_m + 2.0f;
+                parcel.polygon.clear();
+                parcel.has_courtyard = (b.shape == BuildingFootprintShape::UShapeCourtyard);
+            };
+            // Same grid snapping as build_coherent_building
+            auto snap_dim = [&](float v) -> float {
+                return static_cast<float>(std::max(2, static_cast<int>(std::round(v / grid_unit)))) * grid_unit;
+            };
+
             // Crown #1 tallest Downtown tower as the city's official Landmark!
             BuildingSpec* tallest = nullptr;
             for (auto& b : city->buildings) {
@@ -1261,32 +1747,73 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                 }
             }
             if (tallest) {
+                const std::size_t ti = static_cast<std::size_t>(tallest - city->buildings.data());
                 tallest->is_landmark = true;
                 tallest->floors = std::max(tallest->floors + 4u, 18u);
+                // SteppedTower never extends past the main rectangle, so the footprint can only shrink here.
                 tallest->shape = BuildingFootprintShape::SteppedTower;
+                rebuild_building(*tallest);
+                placed[ti] = make_footprint(*tallest);
+                sync_parcel(*tallest);
             }
 
             // 6. Iconic Civic Monuments & Landmarks (Cathedral, Grand Train Station, Sports Stadium, Crane Construction Site!)
-            // Promoted cleanly on prime distinct buildings so zero road/overlap conflicts occur!
+            // A civic footprint only grows when the enlarged building still clears roads, water, parks and its
+            // neighbours; otherwise the building keeps its original size.
             uint32_t civic_count = 0;
             auto promote_civic = [&](CivicLandmarkKind kind, BuildingSpec* target, float min_w, float min_d, uint32_t floors_v) {
                 if (!target) return;
-                target->civic_kind = kind;
-                target->is_landmark = true;
-                target->shape = BuildingFootprintShape::Rectangular;
-                target->footprint_polygon.clear();
-                target->width_m = std::max(target->width_m, min_w);
-                target->depth_m = std::max(target->depth_m, min_d);
-                target->floors = floors_v;
+                const std::size_t ti = static_cast<std::size_t>(target - city->buildings.data());
+                const float base_w = snap_dim(target->width_m);
+                const float base_d = snap_dim(target->depth_m);
+                const float want_w = snap_dim(std::max(target->width_m, min_w));
+                const float want_d = snap_dim(std::max(target->depth_m, min_d));
+
+                BuildingSpec cand = *target;
+                cand.civic_kind = kind;
+                cand.is_landmark = true;
+                cand.shape = BuildingFootprintShape::Rectangular;
+                cand.footprint_polygon.clear();
+                cand.floors = floors_v;
+
+                // Full civic footprint first, then one axis only; the original size is kept when nothing larger fits.
+                const float tries[3][2] = {{want_w, want_d}, {want_w, base_d}, {base_w, want_d}};
+                float fit_w = base_w, fit_d = base_d;
+                for (const auto& dims : tries) {
+                    if (dims[0] <= base_w + 1e-3f && dims[1] <= base_d + 1e-3f) continue; // Not a growth
+                    cand.width_m = dims[0];
+                    cand.depth_m = dims[1];
+                    // Grow away from the street so the facade keeps its setback (local +Z faces the street).
+                    cand.center = target->local_to_world({0.0f, 0.0f, -(dims[1] - base_d) * 0.5f});
+                    cand.center.y = target->center.y;
+                    if (!footprint_invalid(cand, false) && !overlaps_existing(make_footprint(cand), ti)) {
+                        fit_w = dims[0];
+                        fit_d = dims[1];
+                        break;
+                    }
+                }
+                cand.width_m = fit_w;
+                cand.depth_m = fit_d;
+                cand.center = target->local_to_world({0.0f, 0.0f, -(fit_d - base_d) * 0.5f});
+                cand.center.y = target->center.y;
+
+                rebuild_building(cand);
+                *target = std::move(cand);
+                placed[ti] = make_footprint(*target);
+                sync_parcel(*target);
                 ++civic_count;
             };
 
             // 6a. Gothic Cathedral / City Hall in Historic or Downtown district
+            // (wall-to-wall polygonal lots are only converted when no free-standing candidate exists)
             BuildingSpec* best_cath = nullptr;
-            for (auto& b : city->buildings) {
-                if (!b.is_landmark && b.civic_kind == CivicLandmarkKind::None &&
-                    (b.zone == BuildingZone::Historic || b.zone == BuildingZone::Downtown)) {
-                    if (!best_cath || b.width_m * b.depth_m > best_cath->width_m * best_cath->depth_m) best_cath = &b;
+            for (int pass = 0; pass < 2 && !best_cath; ++pass) {
+                for (auto& b : city->buildings) {
+                    if (pass == 0 && b.shape == BuildingFootprintShape::Polygonal) continue;
+                    if (!b.is_landmark && b.civic_kind == CivicLandmarkKind::None &&
+                        (b.zone == BuildingZone::Historic || b.zone == BuildingZone::Downtown)) {
+                        if (!best_cath || b.width_m * b.depth_m > best_cath->width_m * best_cath->depth_m) best_cath = &b;
+                    }
                 }
             }
             promote_civic(CivicLandmarkKind::Cathedral, best_cath, 18.0f, 24.0f, 6u);
@@ -1296,26 +1823,39 @@ void register_city_operators(graph::OperatorRegistry& registry) {
             const auto it_rz = inputs[0].metadata.find("rail_station_z");
             float st_x = city_center.x, st_z = city_center.z + 180.0f;
             if (it_rx != inputs[0].metadata.end() && it_rz != inputs[0].metadata.end()) {
-                try { st_x = std::stof(it_rx->second); st_z = std::stof(it_rz->second); } catch (...) {}
+                try {
+                    const float rx = std::stof(it_rx->second);
+                    const float rz = std::stof(it_rz->second);
+                    if (std::isfinite(rx) && std::isfinite(rz)) {
+                        st_x = rx;
+                        st_z = rz;
+                    }
+                } catch (...) {}
             }
             BuildingSpec* best_station = nullptr;
-            float best_st_d = 1e9f;
-            for (auto& b : city->buildings) {
-                if (b.is_landmark || b.civic_kind != CivicLandmarkKind::None) continue;
-                const float dx = b.center.x - st_x, dz = b.center.z - st_z;
-                const float d = std::sqrt(dx * dx + dz * dz);
-                if (d < best_st_d) { best_st_d = d; best_station = &b; }
+            for (int pass = 0; pass < 2 && !best_station; ++pass) {
+                float best_st_d = 1e9f;
+                for (auto& b : city->buildings) {
+                    if (pass == 0 && b.shape == BuildingFootprintShape::Polygonal) continue;
+                    if (b.is_landmark || b.civic_kind != CivicLandmarkKind::None) continue;
+                    const float dx = b.center.x - st_x, dz = b.center.z - st_z;
+                    const float d = std::sqrt(dx * dx + dz * dz);
+                    if (d < best_st_d) { best_st_d = d; best_station = &b; }
+                }
             }
             promote_civic(CivicLandmarkKind::TrainStation, best_station, 24.0f, 16.0f, 3u);
 
             // 6c. Open-Air Floodlit Sports Stadium in outer Commercial/Industrial ring
             BuildingSpec* best_stadium = nullptr;
-            for (auto& b : city->buildings) {
-                if (b.is_landmark || b.civic_kind != CivicLandmarkKind::None) continue;
-                if (b.zone == BuildingZone::Industrial || b.zone == BuildingZone::Commercial) {
-                    const float dx = b.center.x - city_center.x, dz = b.center.z - city_center.z;
-                    if (dx * dx + dz * dz > 110.0f * 110.0f) {
-                        if (!best_stadium || b.width_m * b.depth_m > best_stadium->width_m * best_stadium->depth_m) best_stadium = &b;
+            for (int pass = 0; pass < 2 && !best_stadium; ++pass) {
+                for (auto& b : city->buildings) {
+                    if (pass == 0 && b.shape == BuildingFootprintShape::Polygonal) continue;
+                    if (b.is_landmark || b.civic_kind != CivicLandmarkKind::None) continue;
+                    if (b.zone == BuildingZone::Industrial || b.zone == BuildingZone::Commercial) {
+                        const float dx = b.center.x - city_center.x, dz = b.center.z - city_center.z;
+                        if (dx * dx + dz * dz > 110.0f * 110.0f) {
+                            if (!best_stadium || b.width_m * b.depth_m > best_stadium->width_m * best_stadium->depth_m) best_stadium = &b;
+                        }
                     }
                 }
             }
@@ -1323,14 +1863,21 @@ void register_city_operators(graph::OperatorRegistry& registry) {
 
             // 6d. Active High-Rise Construction Site with towering 3D Yellow Tower Crane in Downtown/Commercial
             BuildingSpec* best_crane = nullptr;
-            for (auto& b : city->buildings) {
-                if (b.is_landmark || b.civic_kind != CivicLandmarkKind::None) continue;
-                if (b.zone == BuildingZone::Downtown || b.zone == BuildingZone::Commercial) {
-                    best_crane = &b;
-                    break;
+            for (int pass = 0; pass < 2 && !best_crane; ++pass) {
+                for (auto& b : city->buildings) {
+                    if (pass == 0 && b.shape == BuildingFootprintShape::Polygonal) continue;
+                    if (b.is_landmark || b.civic_kind != CivicLandmarkKind::None) continue;
+                    if (b.zone == BuildingZone::Downtown || b.zone == BuildingZone::Commercial) {
+                        best_crane = &b;
+                        break;
+                    }
                 }
             }
             promote_civic(CivicLandmarkKind::ConstructionSite, best_crane, 16.0f, 16.0f, 6u);
+
+            // building_mask must describe the final footprints (promotions may have moved / resized / reshaped some).
+            std::fill(bldg_mask.begin(), bldg_mask.end(), 0.0f);
+            for (const auto& b : city->buildings) stamp_building_mask(b, false);
 
             // 7. Waterfront Stone Quays & Timber Marina Piers extending into lakes/rivers!
             if (water_mask) {
@@ -1453,8 +2000,9 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                         const float jamb_w = bw * 0.24f;
                         const float open_w = bw - 2.0f * jamb_w;
                         const float c = std::cos(pl.yaw_rad), s = std::sin(pl.yaw_rad);
+                        // Same convention as BuildingSpec::local_to_world / append_oriented_box: local +X -> (cos, +sin)
                         auto off_p = [&](float lx, float ly) -> Vec3f {
-                            return {pl.world_pos.x + lx * c, pl.world_pos.y + ly, pl.world_pos.z - lx * s};
+                            return {pl.world_pos.x + lx * c, pl.world_pos.y + ly, pl.world_pos.z + lx * s};
                         };
                         append_oriented_box(*pos, *nrm, *uvs, *idx, off_p(-(bw * 0.5f - jamb_w * 0.5f), bh * 0.5f), pl.yaw_rad, jamb_w, bh, bd);
                         append_oriented_box(*pos, *nrm, *uvs, *idx, off_p( (bw * 0.5f - jamb_w * 0.5f), bh * 0.5f), pl.yaw_rad, jamb_w, bh, bd);
@@ -1553,7 +2101,24 @@ void register_city_operators(graph::OperatorRegistry& registry) {
             std::vector<PieceRuntime> runtimes;
             runtimes.reserve(kit.pieces.size());
 
-            auto inst_set = std::make_shared<InstanceSet>();
+            // The kit modules are appended to the upstream InstanceSet (foliage, rocks...) instead of replacing it.
+            // Kit prototypes get ids after every upstream id and stratum 3 / category "modular_piece", so foliage
+            // consumers (canopy tests, tree impostors, HISM canopy layers) can tell them apart from trees.
+            auto inst_set = inputs[0].instances ? std::make_shared<InstanceSet>(*inputs[0].instances)
+                                                : std::make_shared<InstanceSet>();
+            {
+                const std::size_t upstream_n = inst_set->positions.size();
+                inst_set->normals.resize(upstream_n, Vec3f{0.0f, 1.0f, 0.0f});
+                inst_set->yaw_radians.resize(upstream_n, 0.0f);
+                inst_set->scales.resize(upstream_n, 1.0f);
+                inst_set->prototype_ids.resize(upstream_n, 0u);
+                inst_set->health.resize(upstream_n, 1.0f);
+            }
+            uint32_t next_proto_id = static_cast<uint32_t>(inst_set->prototypes.size());
+            for (const auto& up : inst_set->prototypes) next_proto_id = std::max(next_proto_id, up.id + 1u);
+            for (const uint32_t pid : inst_set->prototype_ids) next_proto_id = std::max(next_proto_id, pid + 1u);
+            const std::size_t upstream_instances = inst_set->positions.size();
+
             for (const auto& p : kit.pieces) {
                 if (!p.loaded_mesh || p.loaded_mesh->vertex_count() == 0 || p.loaded_mesh->triangle_count() == 0) continue;
                 PieceRuntime rt;
@@ -1564,15 +2129,17 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                     std::max(0.15f, rt.bounds.max_pt.y - rt.bounds.min_pt.y),
                     std::max(0.15f, rt.bounds.max_pt.z - rt.bounds.min_pt.z),
                 };
-                rt.proto_id = static_cast<uint32_t>(inst_set->prototypes.size());
+                rt.proto_id = next_proto_id++;
 
                 InstancePrototype proto;
                 proto.id = rt.proto_id;
                 proto.name = p.id;
-                proto.category = p.tags.empty() ? "modular_piece" : p.tags.front();
+                proto.category = "modular_piece";
                 proto.asset_path = p.glb_path;
                 proto.footprint_radius = std::max(rt.size.x, rt.size.z) * 0.5f;
-                proto.stratum = 0;
+                proto.min_scale = 1.0f;
+                proto.max_scale = 1.0f;
+                proto.stratum = kModularPieceStratum;
                 inst_set->prototypes.push_back(std::move(proto));
                 runtimes.push_back(rt);
             }
@@ -1627,14 +2194,17 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                     const float lx = (mp[vi].x - cx) * sx;
                     const float ly = (mp[vi].y - by) * sy;
                     const float lz = (mp[vi].z - cz) * sz;
+                    // Same convention as BuildingSpec::local_to_world: local +X -> (cos, +sin), local +Z -> (-sin, cos)
                     pos->push_back({
-                        world_base.x + lx * c + lz * s,
+                        world_base.x + lx * c - lz * s,
                         world_base.y + ly,
-                        world_base.z - lx * s + lz * c,
+                        world_base.z + lx * s + lz * c,
                     });
                     if (has_n) {
-                        const Vec3f& ln = (*m.normals)[vi];
-                        Vec3f wn{ln.x * c + ln.z * s, ln.y, -ln.x * s + ln.z * c};
+                        // Normals follow the inverse (non-uniform) scale, then the same rotation.
+                        const Vec3f& mn = (*m.normals)[vi];
+                        const Vec3f ln{mn.x / sx, mn.y / sy, mn.z / sz};
+                        Vec3f wn{ln.x * c - ln.z * s, ln.y, ln.x * s + ln.z * c};
                         const float nl = std::max(1e-5f, std::sqrt(wn.x * wn.x + wn.y * wn.y + wn.z * wn.z));
                         nrm->push_back({wn.x / nl, wn.y / nl, wn.z / nl});
                     } else {
@@ -1671,14 +2241,16 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                         if (elen < 1.5f) continue;
                         const int bays = std::max(1, static_cast<int>(std::round(elen / std::max(2.5f, kit.base_grid_unit))));
                         const float bay_w = elen / static_cast<float>(bays);
+                        // Outward normal of a CCW footprint edge; the module's local +Z must face it.
                         const float out_x = dz / elen, out_z = -dx / elen;
-                        const float yaw = std::atan2(out_x, out_z);
+                        const float yaw = std::atan2(-out_x, out_z);
+                        const int door_bay = (ei == 0) ? facade_door_bay(p0, p1, b.entrance_world_pos, bays) : -1;
                         for (uint32_t f = 0; f < b.floors; ++f) {
                             const float fy = b.center.y + static_cast<float>(f) * b.floor_height_m;
                             for (int bi2 = 0; bi2 < bays; ++bi2) {
                                 const float t = (static_cast<float>(bi2) + 0.5f) / static_cast<float>(bays);
                                 const Vec3f bp{p0.x + dx * t, fy, p0.z + dz * t};
-                                const char* role = (f == 0 && ei == 0 && bi2 == bays / 2) ? "wall_door" : "wall_window";
+                                const char* role = (f == 0 && bi2 == door_bay) ? "wall_door" : "wall_window";
                                 if (const auto* rt = match_piece(role)) {
                                     append_piece_transformed(*rt, bp, yaw, bay_w, b.floor_height_m, 0.45f);
                                     ++modules_assembled;
@@ -1688,8 +2260,13 @@ void register_city_operators(graph::OperatorRegistry& registry) {
                     }
                     // Top polygonal roof crown cap
                     if (const auto* rrt = match_piece("roof")) {
-                        const float ry = b.center.y + static_cast<float>(b.floors) * b.floor_height_m;
-                        append_piece_transformed(*rrt, {b.center.x, ry, b.center.z}, b.yaw_rad, b.width_m, 2.2f, b.depth_m);
+                        // The cap covers the real footprint: polygon bounds measured in the building's local frame.
+                        float rx0 = 0.0f, rx1 = 0.0f, rz0 = 0.0f, rz1 = 0.0f;
+                        building_local_bounds(b, rx0, rx1, rz0, rz1);
+                        const float ry = static_cast<float>(b.floors) * b.floor_height_m;
+                        const Vec3f roof_base = b.local_to_world({(rx0 + rx1) * 0.5f, ry, (rz0 + rz1) * 0.5f});
+                        append_piece_transformed(*rrt, roof_base, b.yaw_rad,
+                                                 std::max(0.3f, rx1 - rx0), 2.2f, std::max(0.3f, rz1 - rz0));
                         ++modules_assembled;
                     }
                 } else {
@@ -1719,7 +2296,9 @@ void register_city_operators(graph::OperatorRegistry& registry) {
             res.output.mesh = std::move(mesh);
             res.output.instances = std::move(inst_set);
             res.output.metadata["modular_kit_modules_assembled"] = std::to_string(modules_assembled);
-            res.output.metadata["modular_kit_prototypes"] = std::to_string(res.output.instances->prototypes.size());
+            res.output.metadata["modular_kit_prototypes"] = std::to_string(runtimes.size());
+            res.output.metadata["modular_kit_instances"] = std::to_string(res.output.instances->count() - upstream_instances);
+            res.output.metadata["modular_kit_upstream_instances"] = std::to_string(upstream_instances);
             res.ok = true;
             return res;
         },
@@ -1768,12 +2347,21 @@ void register_city_operators(graph::OperatorRegistry& registry) {
             for (auto& b : city->buildings) {
                 if (b.civic_kind != CivicLandmarkKind::None) continue;
                 const char* zk = zone_key(b.zone);
-                if (!rules.contains(zk) || !rules[zk].is_object()) continue;
+                if (!rules.is_object() || !rules.contains(zk) || !rules[zk].is_object()) continue;
                 const auto& r = rules[zk];
-                if (r.contains("ground")) b.has_ground_arcades = (r["ground"].get<std::string>() == "arcade");
-                if (r.contains("mid")) b.has_balconies = (r["mid"].get<std::string>() == "balcony");
-                if (r.contains("attic")) b.has_dormers = (r["attic"].get<std::string>() == "mansard_dormers");
-                if (r.contains("corner") && b.is_corner) b.has_corner_turret = (r["corner"].get<std::string>() == "turret");
+                // Non-string rule values are ignored instead of throwing a JSON type error.
+                auto rule_is = [&r](const char* key, const char* value) -> bool {
+                    const auto it = r.find(key);
+                    return it != r.end() && it->is_string() && it->get<std::string>() == value;
+                };
+                auto has_rule = [&r](const char* key) -> bool {
+                    const auto it = r.find(key);
+                    return it != r.end() && it->is_string();
+                };
+                if (has_rule("ground")) b.has_ground_arcades = rule_is("ground", "arcade");
+                if (has_rule("mid")) b.has_balconies = rule_is("mid", "balcony");
+                if (has_rule("attic")) b.has_dormers = rule_is("attic", "mansard_dormers");
+                if (has_rule("corner") && b.is_corner) b.has_corner_turret = rule_is("corner", "turret");
                 ++styled;
             }
 

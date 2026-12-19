@@ -12,7 +12,7 @@ struct TiledWorldConfig {
     uint32_t tiles_x = 2;
     uint32_t tiles_y = 2;
     uint32_t tile_resolution = 256;
-    uint32_t halo_cells = 16;
+    uint32_t halo_cells = 16;      // minimum halo; widened automatically to cover erosion reach
     float tile_world_size_m = 1024.0f;
     std::string output_dir;
     bool export_exr = true;
@@ -34,6 +34,7 @@ struct TiledWorldReport {
     uint32_t tiles_x = 0;
     uint32_t tiles_y = 0;
     uint32_t tile_resolution = 0;
+    uint32_t effective_halo_cells = 0; // halo really cooked: at least the reach of the graph's erosion passes
     double total_ms = 0.0;
     float max_border_seam_error = 0.0f;
     std::string manifest_path;

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 namespace sx::ops {
 
@@ -34,6 +35,11 @@ void register_micro_detail_operators(graph::OperatorRegistry& reg) {
             const auto& hf = *inputs[0].heightfield;
             auto hcol = resolve_heightfield_cpu(hf, "height", ctx, &res.pcie_download_bytes, &res.error);
             if (!hcol) return res;
+            const std::size_t n_cells = static_cast<std::size_t>(hf.width) * hf.height;
+            if (hf.width == 0u || hf.height == 0u || hcol->size() < n_cells) {
+                res.error = "details.micro_scatter_cm requires a complete 'height' layer";
+                return res;
+            }
 
             FloatColumnPtr slope_col;
             if (hf.hybrid_layer("slope")) slope_col = resolve_heightfield_cpu(hf, "slope", ctx, &res.pcie_download_bytes);
@@ -42,52 +48,99 @@ void register_micro_detail_operators(graph::OperatorRegistry& reg) {
             FloatColumnPtr road_mask = hf.layer("road_mask");
             FloatColumnPtr road_dist = hf.layer("road_dist");
             FloatColumnPtr bldg_mask = hf.layer("building_mask");
+            FloatColumnPtr water_mask = hf.layer("water_mask");
+            // A layer of the wrong size is ignored instead of being read out of bounds.
+            for (FloatColumnPtr* col : {&slope_col, &curv_col, &road_mask, &road_dist, &bldg_mask, &water_mask}) {
+                if (*col && (*col)->size() < n_cells) col->reset();
+            }
 
             const uint32_t seed = static_cast<uint32_t>(param_i64(node, "seed", 9090));
-            const float wind_rad = static_cast<float>(param_f64(node, "wind_dir_deg", 35.0)) * 3.14159265f / 180.0f;
+            double wind_deg = param_f64(node, "wind_dir_deg", 35.0);
+            if (!std::isfinite(wind_deg)) wind_deg = 35.0;
+            const float wind_rad = static_cast<float>(std::fmod(wind_deg, 360.0) * 3.14159265358979323846 / 180.0);
             const float wind_dx = std::cos(wind_rad);
             const float wind_dz = std::sin(wind_rad);
-            const float wind_drift = static_cast<float>(std::clamp(param_f64(node, "wind_strength", 12.0), 0.0, 50.0));
+            const double wind_in = param_f64(node, "wind_strength", 12.0);
+            const float wind_drift = std::isfinite(wind_in) ? static_cast<float>(std::clamp(wind_in, 0.0, 50.0)) : 12.0f;
             const uint32_t leaves_per_tree = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "leaves_per_tree", 10), 0, 50));
             const uint32_t max_puddles = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "max_puddles", 400), 0, 10000));
             const uint32_t max_clutter = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "max_urban_clutter", 2500), 0, 50000));
 
             auto details = std::make_shared<MicroDetailSet>();
-            std::vector<float> leaf_density(static_cast<std::size_t>(hf.width) * hf.height, 0.0f);
+            std::vector<float> leaf_density(n_cells, 0.0f);
 
             auto world_to_idx = [&](float wx, float wz, uint32_t& gx, uint32_t& gy) -> std::size_t {
                 const float u = std::clamp(wx / std::max(1e-4f, hf.world_size_x), 0.0f, 1.0f);
                 const float v = std::clamp(wz / std::max(1e-4f, hf.world_size_z), 0.0f, 1.0f);
-                gx = static_cast<uint32_t>(u * static_cast<float>(hf.width - 1u));
-                gy = static_cast<uint32_t>(v * static_cast<float>(hf.height - 1u));
+                gx = std::min(static_cast<uint32_t>(u * static_cast<float>(hf.width - 1u)), hf.width - 1u);
+                gy = std::min(static_cast<uint32_t>(v * static_cast<float>(hf.height - 1u)), hf.height - 1u);
                 return static_cast<std::size_t>(gy) * hf.width + gx;
             };
 
-            auto emit = [&](float wx, float wz, MicroDetailKind kind, float scale_cm, float accum, uint32_t salt) {
+            // Returns false (nothing emitted) for invalid positions and for points inside building footprints.
+            auto emit = [&](float wx, float wz, MicroDetailKind kind, float scale_cm, float accum, float yaw_unit) -> bool {
+                if (!std::isfinite(wx) || !std::isfinite(wz)) return false;
                 uint32_t gx = 0, gy = 0;
                 const std::size_t idx = world_to_idx(wx, wz, gx, gy);
-                if (bldg_mask && (*bldg_mask)[idx] > 0.5f) return; // Never place outdoor debris inside building footprints
+                if (bldg_mask && (*bldg_mask)[idx] > 0.5f) return false; // Never place outdoor debris inside building footprints
                 const float y = (*hcol)[idx] + 0.02f;
                 details->positions.push_back({wx, y, wz});
                 details->normals.push_back({0.0f, 1.0f, 0.0f});
-                details->yaw_radians.push_back(hash_unit_f32(seed, salt, 7u) * 6.2831853f);
+                details->yaw_radians.push_back(yaw_unit * 6.2831853f);
                 details->scales_cm.push_back(scale_cm);
                 details->kinds.push_back(kind);
                 details->accumulation_weight.push_back(accum);
                 if (kind == MicroDetailKind::FallenLeaf) {
                     leaf_density[idx] = std::min(1.0f, leaf_density[idx] + accum * 0.25f);
                 }
+                return true;
+            };
+
+            // Slope / curvature of the current height layer with the same definition as terrain.masks_gpu
+            // (slope: 0 = flat .. 1 = vertical; curvature: convex > 0, concave < 0). Used when the upstream graph
+            // carries no "slope" / "curvature" layer.
+            const float cell_x = std::max(1e-4f, hf.cell_size_x());
+            const float cell_z = std::max(1e-4f, hf.cell_size_z());
+            auto height_at = [&](uint32_t gx, uint32_t gy) -> float {
+                return (*hcol)[static_cast<std::size_t>(gy) * hf.width + gx];
+            };
+            auto local_slope_curvature = [&](uint32_t gx, uint32_t gy, float& out_slope, float& out_curv) {
+                const uint32_t xl = gx > 0u ? gx - 1u : gx;
+                const uint32_t xr = std::min(gx + 1u, hf.width - 1u);
+                const uint32_t yd = gy > 0u ? gy - 1u : gy;
+                const uint32_t yu = std::min(gy + 1u, hf.height - 1u);
+                const float h_c = height_at(gx, gy);
+                const float h_l = height_at(xl, gy), h_r = height_at(xr, gy);
+                const float h_d = height_at(gx, yd), h_u = height_at(gx, yu);
+                const float ddx = (h_r - h_l) / (2.0f * cell_x);
+                const float ddz = (h_u - h_d) / (2.0f * cell_z);
+                const float ny = 1.0f / std::sqrt(ddx * ddx + ddz * ddz + 1.0f);
+                out_slope = std::clamp(std::acos(std::clamp(ny, 0.0f, 1.0f)) / 1.5707963f, 0.0f, 1.0f);
+                const float lap = ((h_l + h_r + h_d + h_u) * 0.25f - h_c) / (0.5f * (cell_x + cell_z));
+                out_curv = std::clamp(-lap * 1.5f, -1.0f, 1.0f);
             };
 
             // 1. Fallen Leaves: emitted from canopy trees, blown by wind, trapped at road curbs & building walls!
             if (inputs[0].instances && !inputs[0].instances->empty() && leaves_per_tree > 0) {
                 const auto& inst = *inputs[0].instances;
+                // Canopy trees are the prototypes of stratum 0 (shrubs, grass, rocks and modular building pieces
+                // live in other strata). Instance sets without a prototype table use the legacy ids 0/1.
+                auto is_canopy_tree = [&](uint32_t pid) -> bool {
+                    if (inst.prototypes.empty()) return pid <= 1u;
+                    if (pid < inst.prototypes.size() && inst.prototypes[pid].id == pid) return inst.prototypes[pid].stratum == 0u;
+                    for (const auto& proto : inst.prototypes) {
+                        if (proto.id == pid) return proto.stratum == 0u;
+                    }
+                    return false;
+                };
+
                 uint32_t leaf_salt = 1;
-                for (std::size_t i = 0; i < inst.count(); ++i) {
-                    const uint32_t pid = inst.prototype_ids[i];
-                    if (pid > 1u) continue; // Only canopy trees drop leaves/needles
+                const std::size_t inst_count = std::min(inst.positions.size(), inst.prototype_ids.size());
+                for (std::size_t i = 0; i < inst_count; ++i) {
+                    if (!is_canopy_tree(inst.prototype_ids[i])) continue; // Only canopy trees drop leaves/needles
 
                     const Vec3f& tree = inst.positions[i];
+                    if (!std::isfinite(tree.x) || !std::isfinite(tree.z)) continue;
                     for (uint32_t l = 0; l < leaves_per_tree; ++l) {
                         ++leaf_salt;
                         const float ang = hash_unit_f32(seed, leaf_salt, 1u) * 6.2831853f;
@@ -100,8 +153,8 @@ void register_micro_detail_operators(graph::OperatorRegistry& reg) {
                         const int steps = 8;
                         const float step_m = (wind_drift * (0.4f + 0.8f * hash_unit_f32(seed, leaf_salt, 3u))) / static_cast<float>(steps);
                         for (int s = 0; s < steps; ++s) {
-                            const float nx = std::clamp(lx + wind_dx * step_m, 1.0f, hf.world_size_x - 1.0f);
-                            const float nz = std::clamp(lz + wind_dz * step_m, 1.0f, hf.world_size_z - 1.0f);
+                            const float nx = std::clamp(lx + wind_dx * step_m, 1.0f, std::max(1.0f, hf.world_size_x - 1.0f));
+                            const float nz = std::clamp(lz + wind_dz * step_m, 1.0f, std::max(1.0f, hf.world_size_z - 1.0f));
                             uint32_t gx = 0, gy = 0;
                             const std::size_t nidx = world_to_idx(nx, nz, gx, gy);
 
@@ -120,40 +173,51 @@ void register_micro_detail_operators(graph::OperatorRegistry& reg) {
                         }
 
                         const float scale_cm = 4.0f + hash_unit_f32(seed, leaf_salt, 4u) * 9.0f; // 4..13 cm
-                        emit(lx, lz, MicroDetailKind::FallenLeaf, scale_cm, accum, leaf_salt);
+                        emit(lx, lz, MicroDetailKind::FallenLeaf, scale_cm, accum, hash_unit_f32(seed, leaf_salt, 7u));
                     }
                 }
             }
 
-            // 2. Puddles in concave, flat low-slope depressions (curvature < -0.05 & slope < 0.12)
-            for (uint32_t i = 0; i < max_puddles * 4u && details->count_by_kind(MicroDetailKind::Puddle) < max_puddles; ++i) {
-                const uint32_t salt = 500000u + i;
-                const float wx = hash_unit_f32(seed, salt, 1u) * hf.world_size_x;
-                const float wz = hash_unit_f32(seed, salt, 2u) * hf.world_size_z;
+            // Every category draws from its own hash salts (leaves 1-7, puddles 11-17, props 21-27, clutter 31-37),
+            // so the streams never collide whatever the number of samples.
+
+            // 2. Puddles in concave, flat low-slope depressions (curvature < -0.02 & slope < 0.14), never in open
+            //    water and never in the middle of a carriageway.
+            uint32_t puddles_placed = 0;
+            for (uint32_t i = 0; i < max_puddles * 4u && puddles_placed < max_puddles; ++i) {
+                const float wx = hash_unit_f32(seed, i, 11u) * hf.world_size_x;
+                const float wz = hash_unit_f32(seed, i, 12u) * hf.world_size_z;
                 uint32_t gx = 0, gy = 0;
                 const std::size_t idx = world_to_idx(wx, wz, gx, gy);
-                const float sl = slope_col ? (*slope_col)[idx] : 0.05f;
-                const float cv = curv_col ? (*curv_col)[idx] : -0.1f;
+                if (water_mask && (*water_mask)[idx] > 0.1f) continue;
+                if (road_mask && (*road_mask)[idx] > 0.9f) continue;
+                float sl = 0.0f, cv = 0.0f;
+                if (!slope_col || !curv_col) local_slope_curvature(gx, gy, sl, cv);
+                if (slope_col) sl = (*slope_col)[idx];
+                if (curv_col) cv = (*curv_col)[idx];
                 if (sl < 0.14f && cv < -0.02f) {
-                    emit(wx, wz, MicroDetailKind::Puddle, 45.0f + hash_unit_f32(seed, salt, 3u) * 140.0f, 0.8f, salt);
+                    if (emit(wx, wz, MicroDetailKind::Puddle, 45.0f + hash_unit_f32(seed, i, 13u) * 140.0f, 0.8f,
+                             hash_unit_f32(seed, i, 17u))) {
+                        ++puddles_placed;
+                    }
                 }
             }
 
             // 3. Urban micro-clutter (litter near benches/bins, curb weeds at sidewalk crevices, pebbles)
             if (inputs[0].city) {
-                uint32_t prop_salt = 800000u;
+                uint32_t prop_salt = 0u;
                 for (const auto& prop : inputs[0].city->street_props) {
                     const int n_litter = (prop.kind == "trash_bin" || prop.kind == "bench") ? 6 : 2;
                     for (int k = 0; k < n_litter; ++k) {
                         ++prop_salt;
-                        const float ang = hash_unit_f32(seed, prop_salt, 1u) * 6.2831853f;
-                        const float d = 0.25f + hash_unit_f32(seed, prop_salt, 2u) * 2.2f;
+                        const float ang = hash_unit_f32(seed, prop_salt, 21u) * 6.2831853f;
+                        const float d = 0.25f + hash_unit_f32(seed, prop_salt, 22u) * 2.2f;
                         emit(prop.world_pos.x + std::cos(ang) * d,
                              prop.world_pos.z + std::sin(ang) * d,
                              MicroDetailKind::UrbanTrash,
-                             5.0f + hash_unit_f32(seed, prop_salt, 3u) * 18.0f,
+                             5.0f + hash_unit_f32(seed, prop_salt, 23u) * 18.0f,
                              0.75f,
-                             prop_salt);
+                             hash_unit_f32(seed, prop_salt, 27u));
                     }
                 }
             }
@@ -161,18 +225,29 @@ void register_micro_detail_operators(graph::OperatorRegistry& reg) {
             // 4. Curb weeds & pebbles along road borders & slopes
             uint32_t clutter_placed = 0;
             for (uint32_t i = 0; i < max_clutter * 4u && clutter_placed < max_clutter; ++i) {
-                const uint32_t salt = 1200000u + i;
-                const float wx = hash_unit_f32(seed, salt, 1u) * hf.world_size_x;
-                const float wz = hash_unit_f32(seed, salt, 2u) * hf.world_size_z;
+                const float wx = hash_unit_f32(seed, i, 31u) * hf.world_size_x;
+                const float wz = hash_unit_f32(seed, i, 32u) * hf.world_size_z;
                 uint32_t gx = 0, gy = 0;
                 const std::size_t idx = world_to_idx(wx, wz, gx, gy);
+                if (water_mask && (*water_mask)[idx] > 0.1f) continue;
 
                 if (road_dist && (*road_dist)[idx] < 1.2f && (!road_mask || (*road_mask)[idx] < 0.7f)) {
-                    emit(wx, wz, MicroDetailKind::CurbWeed, 8.0f + hash_unit_f32(seed, salt, 3u) * 16.0f, 0.8f, salt);
-                    ++clutter_placed;
-                } else if (slope_col && (*slope_col)[idx] > 0.28f) {
-                    emit(wx, wz, MicroDetailKind::Pebble, 3.0f + hash_unit_f32(seed, salt, 3u) * 12.0f, 0.6f, salt);
-                    ++clutter_placed;
+                    if (emit(wx, wz, MicroDetailKind::CurbWeed, 8.0f + hash_unit_f32(seed, i, 33u) * 16.0f, 0.8f,
+                             hash_unit_f32(seed, i, 37u))) {
+                        ++clutter_placed;
+                    }
+                } else {
+                    float sl = 0.0f, cv = 0.0f;
+                    if (slope_col) {
+                        sl = (*slope_col)[idx];
+                    } else {
+                        local_slope_curvature(gx, gy, sl, cv);
+                    }
+                    if (sl > 0.28f &&
+                        emit(wx, wz, MicroDetailKind::Pebble, 3.0f + hash_unit_f32(seed, i, 33u) * 12.0f, 0.6f,
+                             hash_unit_f32(seed, i, 37u))) {
+                        ++clutter_placed;
+                    }
                 }
             }
 

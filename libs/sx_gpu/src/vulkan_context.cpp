@@ -964,15 +964,36 @@ bool VulkanContext::run_terrain_erosion_gpu_resident(uint32_t width,
         hp.rain_rate = rain_rate;
         hp.sediment_capacity = sediment_capacity;
 
+        // The hydraulic state is three planes (bed height, water discharge, suspended sediment) so that
+        // each pass can gather its neighbours' water and sediment from the previous pass.
+        auto state_a = create_device_buffer(bytes * 3u, error_out);
+        auto state_b = create_device_buffer(bytes * 3u, error_out);
+        if (!state_a || !state_b) return false;
+        if (!fill_buffer_gpu(state_a, 0u, error_out)) return false;
+        if (!fill_buffer_gpu(state_b, 0u, error_out)) return false;
+        if (!copy_buffer_gpu(current, state_a, bytes, error_out)) return false;
+
         double ms = 0.0;
         if (!dispatch_ping_pong_2d(spirv, "computeMain", width, height, hydraulic_iterations,
-                                   &hp, sizeof(hp), current, other, {flow}, &ms, error_out)) {
+                                   &hp, sizeof(hp), state_a, state_b, {flow}, &ms, error_out)) {
             return false;
         }
         total_ms += ms;
         if ((hydraulic_iterations & 1u) != 0u) {
-            std::swap(current, other);
+            std::swap(state_a, state_b);
         }
+
+        // Final pass: drop the sediment still in suspension so that no bed material is lost.
+        hp.settle = 1u;
+        ms = 0.0;
+        if (!dispatch_ping_pong_2d(spirv, "computeMain", width, height, 1u,
+                                   &hp, sizeof(hp), state_a, state_b, {flow}, &ms, error_out)) {
+            return false;
+        }
+        total_ms += ms;
+
+        // Hand back a plain width*height height buffer (plane 0 of the final state).
+        if (!copy_buffer_gpu(state_b, current, bytes, error_out)) return false;
     }
 
     out_height_gpu = current;

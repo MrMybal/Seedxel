@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
+#include <limits>
 #include <unordered_set>
 
 namespace sx::graph {
@@ -12,11 +14,31 @@ nlohmann::json param_to_json(const ParamValue& v) {
     return std::visit([](const auto& val) -> nlohmann::json { return val; }, v);
 }
 
+// Saturating double -> int64 conversion (a plain cast is undefined behaviour out of range or for NaN).
+int64_t double_to_i64(double d) {
+    if (!(d == d)) return 0;
+    if (d >= 9.2233720368547748e18) return std::numeric_limits<int64_t>::max();
+    if (d <= -9.2233720368547748e18) return std::numeric_limits<int64_t>::min();
+    return static_cast<int64_t>(d);
+}
+
 ParamValue json_to_param(const nlohmann::json& j, const ParamValue* hint = nullptr) {
     if (hint) {
-        if (std::holds_alternative<bool>(*hint) && j.is_boolean()) return j.get<bool>();
-        if (std::holds_alternative<int64_t>(*hint) && j.is_number()) return j.get<int64_t>();
-        if (std::holds_alternative<double>(*hint) && j.is_number()) return j.get<double>();
+        // The declared parameter type wins: a flag declared as an integer accepts JSON true/false
+        // and a flag declared as a bool accepts 0/1, instead of silently falling back to the default.
+        if (std::holds_alternative<bool>(*hint)) {
+            if (j.is_boolean()) return j.get<bool>();
+            if (j.is_number()) return j.get<double>() != 0.0;
+        }
+        if (std::holds_alternative<int64_t>(*hint)) {
+            if (j.is_boolean()) return int64_t{j.get<bool>() ? 1 : 0};
+            if (j.is_number_integer()) return j.get<int64_t>();
+            if (j.is_number()) return double_to_i64(j.get<double>());
+        }
+        if (std::holds_alternative<double>(*hint)) {
+            if (j.is_number()) return j.get<double>();
+            if (j.is_boolean()) return j.get<bool>() ? 1.0 : 0.0;
+        }
         if (std::holds_alternative<std::string>(*hint) && j.is_string()) return j.get<std::string>();
     }
     if (j.is_boolean()) return j.get<bool>();
@@ -32,15 +54,17 @@ int64_t param_i64(const NodeInstance& node, const std::string& name, int64_t fal
     const auto it = node.params.find(name);
     if (it == node.params.end()) return fallback;
     if (const auto* v = std::get_if<int64_t>(&it->second)) return *v;
-    if (const auto* d = std::get_if<double>(&it->second)) return static_cast<int64_t>(*d);
+    if (const auto* d = std::get_if<double>(&it->second)) return double_to_i64(*d);
+    if (const auto* b = std::get_if<bool>(&it->second)) return *b ? 1 : 0;
     return fallback;
 }
 
 double param_f64(const NodeInstance& node, const std::string& name, double fallback) {
     const auto it = node.params.find(name);
     if (it == node.params.end()) return fallback;
-    if (const auto* d = std::get_if<double>(&it->second)) return *d;
+    if (const auto* d = std::get_if<double>(&it->second)) return (*d == *d) ? *d : fallback; // NaN -> default
     if (const auto* v = std::get_if<int64_t>(&it->second)) return static_cast<double>(*v);
+    if (const auto* b = std::get_if<bool>(&it->second)) return *b ? 1.0 : 0.0;
     return fallback;
 }
 
@@ -48,6 +72,8 @@ bool param_bool(const NodeInstance& node, const std::string& name, bool fallback
     const auto it = node.params.find(name);
     if (it == node.params.end()) return fallback;
     if (const auto* b = std::get_if<bool>(&it->second)) return *b;
+    if (const auto* v = std::get_if<int64_t>(&it->second)) return *v != 0;
+    if (const auto* d = std::get_if<double>(&it->second)) return *d != 0.0;
     return fallback;
 }
 
@@ -306,7 +332,17 @@ CookReport Graph::cook(NodeId target_node, const OperatorRegistry& registry, con
         }
 
         const auto t0 = std::chrono::steady_clock::now();
-        OpResult res = def->execute(node, inputs, ctx);
+        OpResult res;
+        try {
+            res = def->execute(node, inputs, ctx);
+        } catch (const std::exception& e) {
+            // Operators parse untrusted JSON parameters; a malformed value must fail the node, not the host.
+            res = OpResult{};
+            res.error = std::string("unhandled exception: ") + e.what();
+        } catch (...) {
+            res = OpResult{};
+            res.error = "unhandled non-standard exception";
+        }
         const auto t1 = std::chrono::steady_clock::now();
         prof.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         prof.used_gpu = res.used_gpu;

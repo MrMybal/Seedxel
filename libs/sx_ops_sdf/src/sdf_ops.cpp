@@ -3,6 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace sx::ops {
 
@@ -87,82 +91,129 @@ float sample_sdf_clamped(const SdfVolume& vol, int32_t x, int32_t y, int32_t z) 
     return vol.values[vol.index(cx, cy, cz)];
 }
 
-Vec3f sample_sdf_normal(const SdfVolume& vol, const Vec3f& wp) {
-    const float fx = (wp.x - vol.origin.x) / vol.voxel_size_m;
-    const float fy = (wp.y - vol.origin.y) / vol.voxel_size_m;
-    const float fz = (wp.z - vol.origin.z) / vol.voxel_size_m;
-    const int32_t ix = static_cast<int32_t>(std::round(fx));
-    const int32_t iy = static_cast<int32_t>(std::round(fy));
-    const int32_t iz = static_cast<int32_t>(std::round(fz));
-    const float gx = sample_sdf_clamped(vol, ix + 1, iy, iz) - sample_sdf_clamped(vol, ix - 1, iy, iz);
-    const float gy = sample_sdf_clamped(vol, ix, iy + 1, iz) - sample_sdf_clamped(vol, ix, iy - 1, iz);
-    const float gz = sample_sdf_clamped(vol, ix, iy, iz + 1) - sample_sdf_clamped(vol, ix, iy, iz - 1);
-    return normalize({gx, gy, gz});
+// Central-difference gradient of the field at a lattice point (not normalised; one-sided at the border).
+Vec3f lattice_gradient(const SdfVolume& vol, uint32_t x, uint32_t y, uint32_t z) {
+    const int32_t ix = static_cast<int32_t>(x), iy = static_cast<int32_t>(y), iz = static_cast<int32_t>(z);
+    return {
+        sample_sdf_clamped(vol, ix + 1, iy, iz) - sample_sdf_clamped(vol, ix - 1, iy, iz),
+        sample_sdf_clamped(vol, ix, iy + 1, iz) - sample_sdf_clamped(vol, ix, iy - 1, iz),
+        sample_sdf_clamped(vol, ix, iy, iz + 1) - sample_sdf_clamped(vol, ix, iy, iz - 1),
+    };
 }
 
-// Watertight Marching Tetrahedra isosurface extraction (zero topological ambiguity / cracks!).
+// True when the volume can be read safely: at least one cell, a value per lattice point, a usable voxel size.
+bool sdf_volume_is_valid(const SdfVolume& vol, std::string& why) {
+    if (vol.empty()) { why = "the SdfVolume is empty"; return false; }
+    const std::size_t expected = static_cast<std::size_t>(vol.dim_x) * vol.dim_y * vol.dim_z;
+    if (vol.values.size() < expected) { why = "the SdfVolume has fewer values than dim_x * dim_y * dim_z"; return false; }
+    if (!std::isfinite(vol.voxel_size_m) || vol.voxel_size_m <= 0.0f) { why = "the SdfVolume has an invalid voxel size"; return false; }
+    if (vol.dim_x > 0x7FFFFFFFu || vol.dim_y > 0x7FFFFFFFu || vol.dim_z > 0x7FFFFFFFu) { why = "the SdfVolume is too large"; return false; }
+    return true;
+}
+
+// Marching Tetrahedra isosurface extraction (no topological ambiguity, no cracks between cells).
+// The mesh is indexed and welded: every crossed lattice edge yields exactly one vertex, shared by all the
+// triangles around it, so the surface is closed wherever the solid does not touch the border of the volume.
+// Triangles are counter-clockwise seen from the air side (positive values); normals are the field gradient.
 std::shared_ptr<PolyMesh> extract_sdf_mesh(const SdfVolume& vol) {
     auto pos = std::make_shared<std::vector<Vec3f>>();
     auto nrm = std::make_shared<std::vector<Vec3f>>();
     auto uvs = std::make_shared<std::vector<Vec2f>>();
     auto idx = std::make_shared<std::vector<uint32_t>>();
 
-    auto interp = [](const Vec3f& a, const Vec3f& b, float va, float vb) -> Vec3f {
-        const float denom = vb - va;
-        const float t = (std::abs(denom) > 1e-6f) ? std::clamp(-va / denom, 0.0f, 1.0f) : 0.5f;
-        return a + (b - a) * t;
+    struct Corner {
+        uint32_t x = 0, y = 0, z = 0;
+        float v = 0.0f;
+        Vec3f p{0.0f, 0.0f, 0.0f};
     };
 
-    auto emit_tri = [&](const Vec3f& p0, const Vec3f& p1, const Vec3f& p2) {
-        const Vec3f e1 = p1 - p0;
-        const Vec3f e2 = p2 - p0;
-        const Vec3f fn{e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
-        const Vec3f n0 = sample_sdf_normal(vol, p0);
-        const Vec3f n1 = sample_sdf_normal(vol, p1);
-        const Vec3f n2 = sample_sdf_normal(vol, p2);
-        const float dot_align = fn.x * n0.x + fn.y * n0.y + fn.z * n0.z;
-
-        const uint32_t base = static_cast<uint32_t>(pos->size());
-        if (dot_align >= 0.0f) {
-            pos->push_back(p0); pos->push_back(p1); pos->push_back(p2);
-            nrm->push_back(n0); nrm->push_back(n1); nrm->push_back(n2);
+    // One vertex per crossed lattice edge, keyed by the edge (its lower end and its direction), or by the
+    // lattice point itself when the surface passes exactly through it. Ids follow the traversal order, so
+    // the output does not depend on the hash map.
+    std::unordered_map<uint64_t, uint32_t> vertex_of;
+    auto edge_vertex = [&](const Corner& a, const Corner& b) -> uint32_t {
+        const uint64_t ia = static_cast<uint64_t>(vol.index(a.x, a.y, a.z));
+        const uint64_t ib = static_cast<uint64_t>(vol.index(b.x, b.y, b.z));
+        const bool a_first = ia <= ib;
+        const Corner& lo = a_first ? a : b;
+        const Corner& hi = a_first ? b : a;
+        const uint64_t ilo = a_first ? ia : ib;
+        const uint64_t ihi = a_first ? ib : ia;
+        // Interpolated from the same ordered pair whichever tetrahedron asks: bit-identical position.
+        const float denom = hi.v - lo.v;
+        const float t = (std::abs(denom) > 1e-6f) ? std::clamp(-lo.v / denom, 0.0f, 1.0f) : 0.5f;
+        uint64_t key = 0;
+        if (t <= 0.0f) {
+            key = ilo * 32u;
+        } else if (t >= 1.0f) {
+            key = ihi * 32u;
         } else {
-            pos->push_back(p0); pos->push_back(p2); pos->push_back(p1);
-            nrm->push_back(n0); nrm->push_back(n2); nrm->push_back(n1);
+            const int dx = static_cast<int>(hi.x) - static_cast<int>(lo.x);
+            const int dy = static_cast<int>(hi.y) - static_cast<int>(lo.y);
+            const int dz = static_cast<int>(hi.z) - static_cast<int>(lo.z);
+            key = ilo * 32u + static_cast<uint64_t>((dx + 1) + 3 * (dy + 1) + 9 * (dz + 1) + 1);
         }
-        uvs->push_back({p0.x * 0.05f, p0.z * 0.05f});
-        uvs->push_back({p1.x * 0.05f, p1.z * 0.05f});
-        uvs->push_back({p2.x * 0.05f, p2.z * 0.05f});
-        idx->push_back(base + 0);
-        idx->push_back(base + 1);
-        idx->push_back(base + 2);
+        const auto found = vertex_of.find(key);
+        if (found != vertex_of.end()) return found->second;
+
+        const uint32_t id = static_cast<uint32_t>(pos->size());
+        const Vec3f g_lo = lattice_gradient(vol, lo.x, lo.y, lo.z);
+        const Vec3f g_hi = lattice_gradient(vol, hi.x, hi.y, hi.z);
+        Vec3f wp = lo.p + (hi.p - lo.p) * t;
+        Vec3f grad = g_lo + (g_hi - g_lo) * t;
+        if (t <= 0.0f) { wp = lo.p; grad = g_lo; }
+        else if (t >= 1.0f) { wp = hi.p; grad = g_hi; }
+        pos->push_back(wp);
+        nrm->push_back(normalize(grad));
+        uvs->push_back({wp.x * 0.05f, wp.z * 0.05f});
+        vertex_of.emplace(key, id);
+        return id;
     };
 
-    auto polygonize_tet = [&](const Vec3f tp[4], const float tv[4]) {
-        int inside[4], outside[4];
+    // `to_air` points from the solid corners of the tetrahedron to its air corners: the surface inside a
+    // tetrahedron is a plane that separates them, so it gives the outward side without sampling the field.
+    auto emit_tri = [&](uint32_t i0, uint32_t i1, uint32_t i2, const Vec3f& to_air) {
+        if (i0 == i1 || i1 == i2 || i0 == i2) return; // Collapsed on a lattice point
+        const Vec3f e1 = (*pos)[i1] - (*pos)[i0];
+        const Vec3f e2 = (*pos)[i2] - (*pos)[i0];
+        const Vec3f fn{e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
+        const bool flip = (fn.x * to_air.x + fn.y * to_air.y + fn.z * to_air.z) < 0.0f;
+        idx->push_back(i0);
+        idx->push_back(flip ? i2 : i1);
+        idx->push_back(flip ? i1 : i2);
+    };
+
+    auto polygonize_tet = [&](const Corner* const tc[4]) {
+        int inside[4] = {0, 0, 0, 0}, outside[4] = {0, 0, 0, 0};
         int ni = 0, no = 0;
+        Vec3f sum_in{0.0f, 0.0f, 0.0f}, sum_out{0.0f, 0.0f, 0.0f};
         for (int i = 0; i < 4; ++i) {
-            if (tv[i] < 0.0f) inside[ni++] = i;
-            else outside[no++] = i;
+            if (tc[i]->v < 0.0f) { inside[ni++] = i; sum_in = sum_in + tc[i]->p; }
+            else { outside[no++] = i; sum_out = sum_out + tc[i]->p; }
         }
         if (ni == 0 || ni == 4) return;
+        const Vec3f to_air = sum_out * (1.0f / static_cast<float>(no)) - sum_in * (1.0f / static_cast<float>(ni));
+        // Vertices are created one statement at a time: their ids must not depend on the order in which a
+        // compiler evaluates function arguments.
         if (ni == 1) {
-            const int i0 = inside[0];
-            emit_tri(interp(tp[i0], tp[outside[0]], tv[i0], tv[outside[0]]),
-                     interp(tp[i0], tp[outside[1]], tv[i0], tv[outside[1]]),
-                     interp(tp[i0], tp[outside[2]], tv[i0], tv[outside[2]]));
+            const Corner& c = *tc[inside[0]];
+            const uint32_t v0 = edge_vertex(c, *tc[outside[0]]);
+            const uint32_t v1 = edge_vertex(c, *tc[outside[1]]);
+            const uint32_t v2 = edge_vertex(c, *tc[outside[2]]);
+            emit_tri(v0, v1, v2, to_air);
         } else if (ni == 3) {
-            const int o0 = outside[0];
-            emit_tri(interp(tp[o0], tp[inside[0]], tv[o0], tv[inside[0]]),
-                     interp(tp[o0], tp[inside[2]], tv[o0], tv[inside[2]]),
-                     interp(tp[o0], tp[inside[1]], tv[o0], tv[inside[1]]));
+            const Corner& c = *tc[outside[0]];
+            const uint32_t v0 = edge_vertex(c, *tc[inside[0]]);
+            const uint32_t v1 = edge_vertex(c, *tc[inside[1]]);
+            const uint32_t v2 = edge_vertex(c, *tc[inside[2]]);
+            emit_tri(v0, v1, v2, to_air);
         } else { // ni == 2, no == 2 -> quad split into 2 tris
-            const Vec3f p00 = interp(tp[inside[0]], tp[outside[0]], tv[inside[0]], tv[outside[0]]);
-            const Vec3f p01 = interp(tp[inside[0]], tp[outside[1]], tv[inside[0]], tv[outside[1]]);
-            const Vec3f p10 = interp(tp[inside[1]], tp[outside[0]], tv[inside[1]], tv[outside[0]]);
-            const Vec3f p11 = interp(tp[inside[1]], tp[outside[1]], tv[inside[1]], tv[outside[1]]);
-            emit_tri(p00, p01, p11);
-            emit_tri(p00, p11, p10);
+            const uint32_t v00 = edge_vertex(*tc[inside[0]], *tc[outside[0]]);
+            const uint32_t v01 = edge_vertex(*tc[inside[0]], *tc[outside[1]]);
+            const uint32_t v10 = edge_vertex(*tc[inside[1]], *tc[outside[0]]);
+            const uint32_t v11 = edge_vertex(*tc[inside[1]], *tc[outside[1]]);
+            emit_tri(v00, v01, v11, to_air);
+            emit_tri(v00, v11, v10, to_air);
         }
     };
 
@@ -179,24 +230,24 @@ std::shared_ptr<PolyMesh> extract_sdf_mesh(const SdfVolume& vol) {
     for (uint32_t z = 0; z + 1u < vol.dim_z; ++z) {
         for (uint32_t y = 0; y + 1u < vol.dim_y; ++y) {
             for (uint32_t x = 0; x + 1u < vol.dim_x; ++x) {
-                Vec3f cp[8];
-                float cv[8];
+                Corner cc[8];
                 bool has_neg = false, has_pos = false;
                 for (int c = 0; c < 8; ++c) {
-                    const uint32_t vx = x + static_cast<uint32_t>(kCorners[c][0]);
-                    const uint32_t vy = y + static_cast<uint32_t>(kCorners[c][1]);
-                    const uint32_t vz = z + static_cast<uint32_t>(kCorners[c][2]);
-                    cv[c] = vol.values[vol.index(vx, vy, vz)];
-                    cp[c] = vol.voxel_to_world(static_cast<float>(vx), static_cast<float>(vy), static_cast<float>(vz));
-                    if (cv[c] < 0.0f) has_neg = true;
+                    cc[c].x = x + static_cast<uint32_t>(kCorners[c][0]);
+                    cc[c].y = y + static_cast<uint32_t>(kCorners[c][1]);
+                    cc[c].z = z + static_cast<uint32_t>(kCorners[c][2]);
+                    cc[c].v = vol.values[vol.index(cc[c].x, cc[c].y, cc[c].z)];
+                    if (cc[c].v < 0.0f) has_neg = true;
                     else has_pos = true;
                 }
                 if (!has_neg || !has_pos) continue;
+                for (int c = 0; c < 8; ++c) {
+                    cc[c].p = vol.voxel_to_world(static_cast<float>(cc[c].x), static_cast<float>(cc[c].y), static_cast<float>(cc[c].z));
+                }
 
                 for (int t = 0; t < 6; ++t) {
-                    const Vec3f tp[4] = {cp[kTets[t][0]], cp[kTets[t][1]], cp[kTets[t][2]], cp[kTets[t][3]]};
-                    const float tv[4] = {cv[kTets[t][0]], cv[kTets[t][1]], cv[kTets[t][2]], cv[kTets[t][3]]};
-                    polygonize_tet(tp, tv);
+                    const Corner* const tc[4] = {&cc[kTets[t][0]], &cc[kTets[t][1]], &cc[kTets[t][2]], &cc[kTets[t][3]]};
+                    polygonize_tet(tc);
                 }
             }
         }
@@ -221,21 +272,25 @@ void register_sdf_operators(graph::OperatorRegistry& registry) {
     registry.register_op({
         "sdf.create_cliff_arch",
         "VolumeSDF",
-        "Generates a 3D Signed Distance Field volume of an overhanging cliff massif with a natural rock arch and cavern.",
+        "Generates a 3D Signed Distance Field volume of an overhanging cliff massif with a natural rock arch and cavern. The whole formation (pillars, arch, tunnel, strata and rock noise) scales with size_m; it is designed at the reference size of 60 m. Every boundary sample of the volume is air, so sdf.to_mesh yields a closed surface.",
         0,
         1,
         {
-            {"resolution", "Voxel Resolution", "Grid resolution per axis (24..96)", int64_t{48}},
-            {"size_m", "Domain Size (m)", "Physical cubic span in meters", 60.0},
+            {"resolution", "Voxel Resolution", "Grid resolution per axis (20..128)", int64_t{48}},
+            {"size_m", "Domain Size (m)", "Physical cubic span in meters (10..400); the formation scales with it", 60.0},
             {"seed", "Seed", "3D rock noise seed", int64_t{4040}},
-            {"rock_noise", "Rock Displacement (m)", "3D multi-octave rock roughness", 3.5},
+            {"rock_noise", "Rock Displacement (m)", "3D multi-octave rock roughness, in meters at the reference size of 60 m (scales with size_m)", 3.5},
         },
         [](const NodeInstance& node, const std::vector<GeometryContainer>&, const EvalContext&) -> OpResult {
             OpResult res;
             const uint32_t N = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "resolution", 48), 20, 128));
             const float span = static_cast<float>(std::clamp(param_f64(node, "size_m", 60.0), 10.0, 400.0));
             const uint32_t seed = static_cast<uint32_t>(param_i64(node, "seed", 4040));
-            const float noise_amp = static_cast<float>(param_f64(node, "rock_noise", 3.5));
+            const float noise_amp = static_cast<float>(std::clamp(param_f64(node, "rock_noise", 3.5), -50.0, 50.0));
+            // The formation is authored for a 60 m domain: it is evaluated in that reference frame and the
+            // distances are scaled back, so any size_m gives the same shape (scale == 1 at the default size).
+            const float scale = span / 60.0f;
+            const float inv_scale = 1.0f / scale;
 
             auto vol = std::make_shared<SdfVolume>();
             vol->dim_x = N;
@@ -248,7 +303,7 @@ void register_sdf_operators(graph::OperatorRegistry& registry) {
             for (uint32_t z = 0; z < N; ++z) {
                 for (uint32_t y = 0; y < N; ++y) {
                     for (uint32_t x = 0; x < N; ++x) {
-                        const Vec3f p = vol->voxel_to_world(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
+                        const Vec3f p = vol->voxel_to_world(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)) * inv_scale;
 
                         // Base terrain slab + two massive cliff pillars + overhead rock bridge arch!
                         const float d_ground = p.y - 6.0f;
@@ -270,16 +325,19 @@ void register_sdf_operators(graph::OperatorRegistry& registry) {
                         const float strata = std::sin(p.y * 0.55f) * 0.65f;
                         d += (fbm3d(p * 0.085f, seed) * noise_amp + strata);
 
-                        // Keep outer domain boundary strictly positive so mesh closes cleanly
-                        if (x == 0 || x + 1 == N || y + 1 == N || z == 0 || z + 1 == N) {
+                        // Keep the whole outer domain boundary (the floor included) strictly positive so the
+                        // mesh closes cleanly
+                        if (x == 0 || x + 1 == N || y == 0 || y + 1 == N || z == 0 || z + 1 == N) {
                             d = std::max(d, 1.5f);
                         }
-                        vol->values[vol->index(x, y, z)] = d;
+                        vol->values[vol->index(x, y, z)] = d * scale;
                     }
                 }
             }
 
             res.output.sdf = std::move(vol);
+            res.output.metadata["sdf_size_m"] = std::to_string(span);
+            res.output.metadata["sdf_feature_scale"] = std::to_string(scale);
             res.ok = true;
             return res;
         },
@@ -290,7 +348,7 @@ void register_sdf_operators(graph::OperatorRegistry& registry) {
     registry.register_op({
         "sdf.carve_cave",
         "VolumeSDF",
-        "Carves a smooth winding 3D cave tunnel through an existing SdfVolume using CSG smooth subtraction.",
+        "Carves a smooth winding 3D cave tunnel through an existing SdfVolume using CSG smooth subtraction. The tunnel crosses the volume along X through its centre: its length and sideways drift follow the size of the volume, while radius_m, smooth_k and y_height_m are used as given.",
         1,
         1,
         {
@@ -304,18 +362,35 @@ void register_sdf_operators(graph::OperatorRegistry& registry) {
                 res.error = "sdf.carve_cave requires an SdfVolume on input 0";
                 return res;
             }
+            std::string why;
+            if (!sdf_volume_is_valid(*inputs[0].sdf, why)) {
+                res.error = "sdf.carve_cave: " + why;
+                return res;
+            }
             auto vol = std::make_shared<SdfVolume>(*inputs[0].sdf);
-            const float r = static_cast<float>(std::max(1.0, param_f64(node, "radius_m", 5.5)));
-            const float k = static_cast<float>(std::max(0.1, param_f64(node, "smooth_k", 2.0)));
-            const float cy = static_cast<float>(param_f64(node, "y_height_m", 10.0));
+            const float r = static_cast<float>(std::clamp(param_f64(node, "radius_m", 5.5), 1.0, 1.0e4));
+            const float k = static_cast<float>(std::clamp(param_f64(node, "smooth_k", 2.0), 0.1, 1.0e4));
+            const float cy = static_cast<float>(std::clamp(param_f64(node, "y_height_m", 10.0), -1.0e6, 1.0e6));
+
+            // The tunnel is laid out for a 60 m wide volume centred on the origin (what sdf.create_cliff_arch
+            // makes by default) and follows the actual horizontal extent and centre of the volume.
+            const float span_x = vol->voxel_size_m * static_cast<float>(vol->dim_x - 1u);
+            const float span_z = vol->voxel_size_m * static_cast<float>(vol->dim_z - 1u);
+            const float ctr_x = vol->origin.x + 0.5f * span_x;
+            const float ctr_z = vol->origin.z + 0.5f * span_z;
+            const float scale = std::max(span_x, span_z) > 0.0f ? std::max(span_x, span_z) / 60.0f : 1.0f;
+            const Vec3f cave_a{ctr_x - 28.0f * scale, cy, ctr_z - 6.0f * scale};
+            const Vec3f cave_b{ctr_x + 28.0f * scale, cy + 4.0f * scale, ctr_z + 8.0f * scale};
+            const Vec3f chamber_c{ctr_x, cy + 2.0f * scale, ctr_z};
+            const float blend_k = 2.5f * scale;
 
             for (uint32_t z = 0; z < vol->dim_z; ++z) {
                 for (uint32_t y = 0; y < vol->dim_y; ++y) {
                     for (uint32_t x = 0; x < vol->dim_x; ++x) {
                         const Vec3f p = vol->voxel_to_world(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
-                        const float d_cave = sd_capsule(p, {-28.0f, cy, -6.0f}, {28.0f, cy + 4.0f, 8.0f}, r);
-                        const float d_chamber = sd_sphere(p, {0.0f, cy + 2.0f, 0.0f}, r * 1.45f);
-                        const float d_void = smooth_union(d_cave, d_chamber, 2.5f);
+                        const float d_cave = sd_capsule(p, cave_a, cave_b, r);
+                        const float d_chamber = sd_sphere(p, chamber_c, r * 1.45f);
+                        const float d_void = smooth_union(d_cave, d_chamber, blend_k);
                         const std::size_t idx = vol->index(x, y, z);
                         vol->values[idx] = smooth_subtract(d_void, vol->values[idx], k);
                     }
@@ -334,7 +409,7 @@ void register_sdf_operators(graph::OperatorRegistry& registry) {
     registry.register_op({
         "sdf.to_mesh",
         "VolumeSDF",
-        "Extracts a watertight 3D PolyMesh with smooth SDF normals from an SdfVolume (exportable to MeshShade GLB & Unreal).",
+        "Extracts an indexed, welded 3D PolyMesh with smooth SDF-gradient normals from an SdfVolume by Marching Tetrahedra (exportable to MeshShade GLB & Unreal). The surface is closed wherever the solid does not touch the border of the volume.",
         1,
         1,
         {},
@@ -344,8 +419,15 @@ void register_sdf_operators(graph::OperatorRegistry& registry) {
                 res.error = "sdf.to_mesh requires an SdfVolume on input 0";
                 return res;
             }
+            std::string why;
+            if (!sdf_volume_is_valid(*inputs[0].sdf, why)) {
+                res.error = "sdf.to_mesh: " + why;
+                return res;
+            }
             res.output = inputs[0];
             res.output.mesh = extract_sdf_mesh(*inputs[0].sdf);
+            res.output.metadata["sdf_mesh_vertices"] = std::to_string(res.output.mesh->vertex_count());
+            res.output.metadata["sdf_mesh_triangles"] = std::to_string(res.output.mesh->triangle_count());
             res.ok = true;
             return res;
         },

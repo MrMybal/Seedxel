@@ -51,8 +51,8 @@ struct TerrainGpuParams {
     float ref_world_size = 1024.0f;
     float origin_x = 0.0f;
     float origin_z = 0.0f;
-    float pad0 = 0.0f;
-    float pad1 = 0.0f;
+    int32_t origin_cell_x = 0;   // integer lattice offset of column 0, in cells (tiled worlds)
+    int32_t origin_cell_z = 0;
 };
 
 struct ThermalErosionGpuParams {
@@ -71,10 +71,12 @@ struct HydraulicErosionGpuParams {
     uint32_t height = 512;
     float cell_size = 2.0f;
     float rain_rate = 0.015f;
-    float evaporation = 0.08f;
+    float evaporation = 0.01f;       // fraction of routed water lost per cell travelled
     float sediment_capacity = 2.5f;
     float dissolve_rate = 0.18f;
     float deposit_rate = 0.18f;
+    uint32_t settle = 0;             // 1 on the final pass: all suspended sediment is deposited
+    uint32_t pad0 = 0;
 };
 
 struct TerrainMasksGpuParams {

@@ -5,14 +5,51 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
+#include <queue>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace sx::ops {
 
 namespace {
 
+using world_detail::bilinear_grid;
+using world_detail::clamp_index;
+using world_detail::json_f32;
+using world_detail::json_str;
+using world_detail::optional_layer;
+using world_detail::param_f32;
+using world_detail::param_seed;
+using world_detail::required_height;
+using world_detail::safe_cell;
+
 constexpr float kTwoPi = 6.28318530718f;
+
+// Distance (metres, XZ plane) from a point to segment AB; out_t is the clamped parameter of the closest point.
+float river_segment_distance(float px, float pz, float ax, float az, float bx, float bz, float& out_t) {
+    const float vx = bx - ax;
+    const float vz = bz - az;
+    const float len2 = vx * vx + vz * vz;
+    float t = 0.0f;
+    if (len2 > 1e-12f) {
+        t = std::clamp(((px - ax) * vx + (pz - az) * vz) / len2, 0.0f, 1.0f);
+    }
+    out_t = t;
+    const float dx = px - (ax + vx * t);
+    const float dz = pz - (az + vz * t);
+    return std::sqrt(dx * dx + dz * dz);
+}
+
+// Central difference with the true sample span, so border cells (one-sided stencil) are not under-estimated by 2x.
+// i0 <= i1 are the clamped neighbour indices, 'cell' the grid spacing in metres.
+float span_gradient(float v0, float v1, uint32_t i0, uint32_t i1, float cell) {
+    return (i1 > i0) ? (v1 - v0) / (static_cast<float>(i1 - i0) * cell) : 0.0f;
+}
 
 Vec3f cross3(const Vec3f& a, const Vec3f& b) {
     return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
@@ -79,10 +116,20 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
     using namespace graph;
 
     // 1. water.hydrology_rivers_lakes (Meandering Rivers + Carved Beds + Flooded Lakes + Moisture Mask!)
+    //
+    // Every routing decision reads the UNCARVED input heights; the carved terrain is only ever written. (Reading
+    // the working copy back made each river follow, and keep deepening, its own trench.)
+    //   1. Drainage: a priority-flood over a world-space routing lattice (512 nodes along the longer side, whatever
+    //      the grid resolution) gives every node a receiver
+    //      whose depression-filled elevation is not higher, so a river always reaches the lake level or the border.
+    //   2. Centreline: the receiver chain is smoothed, resampled by arc length and given a gentle seeded meander.
+    //   3. Profile: a monotone water-surface profile is derived from the input heights along that centreline.
+    //   4. Carve: each cell takes min(current, blend(input height, bed)) by its distance to the centreline, which
+    //      is idempotent (overlapping segments / rivers do not compound) and works in metres (non-square cells OK).
     reg.register_op({
         "water.hydrology_rivers_lakes",
         "Hydrology",
-        "Traces meandering steepest-descent rivers across the terrain, carves riverbeds/banks, floods lowland lakes, and outputs water_mask, water_depth, and moisture layers.",
+        "Routes meandering rivers down the depression-filled drainage of the terrain, carves riverbeds/banks, floods lowland lakes, and outputs water_mask, water_depth, and moisture layers.",
         1,
         1,
         {
@@ -99,115 +146,448 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                 return res;
             }
             const auto& in_hf = *inputs[0].heightfield;
-            auto hcol = resolve_heightfield_cpu(in_hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            auto hcol = required_height(in_hf, ctx, res);
             if (!hcol) return res;
 
             const uint32_t W = in_hf.width;
             const uint32_t H = in_hf.height;
+            const std::size_t N = static_cast<std::size_t>(W) * H;
             const uint32_t n_rivers = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "river_count", 2), 1, 16));
-            const float width_m = static_cast<float>(std::clamp(param_f64(node, "river_width_m", 14.0), 2.0, 80.0));
-            const float carve_d = static_cast<float>(std::clamp(param_f64(node, "carve_depth_m", 5.5), 0.5, 40.0));
-            const float lake_ratio = static_cast<float>(std::clamp(param_f64(node, "lake_level_ratio", 0.18), 0.0, 0.55));
-            const uint32_t seed = static_cast<uint32_t>(param_i64(node, "seed", 4242));
+            const float width_m = param_f32(node, "river_width_m", 14.0, 2.0, 80.0);
+            const float carve_d = param_f32(node, "carve_depth_m", 5.5, 0.5, 40.0);
+            const float lake_ratio = param_f32(node, "lake_level_ratio", 0.18, 0.0, 0.55);
+            const uint32_t seed = param_seed(node, "seed", 4242);
 
-            std::vector<float> heights = *hcol;
-            std::vector<float> water_mask(static_cast<std::size_t>(W) * H, 0.0f);
-            std::vector<float> water_depth(static_cast<std::size_t>(W) * H, 0.0f);
-            std::vector<float> moisture(static_cast<std::size_t>(W) * H, 0.15f);
+            const std::vector<float>& src = *hcol; // Uncarved input: routing, profile and carve targets read this
+            std::vector<float> heights = src;      // Working copy: write-only for the river pass
+            std::vector<float> water_mask(N, 0.0f);
+            std::vector<float> water_depth(N, 0.0f);
+            std::vector<float> moisture(N, 0.15f);
 
-            const auto stats = in_hf.compute_stats("height");
-            const float lake_level = stats.min_value + (stats.max_value - stats.min_value) * lake_ratio;
-            const float cell_x = in_hf.cell_size_x();
-            const float cell_z = in_hf.cell_size_z();
-            const int32_t rad_cells = std::max(2, static_cast<int32_t>(std::ceil((width_m * 0.5f) / cell_x)));
+            float min_h = std::numeric_limits<float>::infinity();
+            float max_h = -std::numeric_limits<float>::infinity();
+            for (const float v : src) {
+                if (!std::isfinite(v)) continue;
+                if (v < min_h) min_h = v;
+                if (v > max_h) max_h = v;
+            }
+            if (!(min_h <= max_h)) {
+                min_h = 0.0f;
+                max_h = 0.0f;
+            }
+            const float lake_level = min_h + (max_h - min_h) * lake_ratio;
+
+            const float cell_x = safe_cell(in_hf.cell_size_x());
+            const float cell_z = safe_cell(in_hf.cell_size_z());
+            const float min_cell = std::min(cell_x, cell_z);
+            const float max_cell = std::max(cell_x, cell_z);
+            const float extent_x = static_cast<float>(W - 1u) * cell_x;
+            const float extent_z = static_cast<float>(H - 1u) * cell_z;
+            const int32_t last_x = static_cast<int32_t>(W) - 1;
+            const int32_t last_z = static_cast<int32_t>(H) - 1;
+            // Channel half-width in metres (never thinner than two cells) and the moisture halo around it.
+            const float rad_m = std::max(width_m * 0.5f, 2.0f * max_cell);
+            const float halo_m = rad_m * 3.0f;
+
+            auto sample_src = [&](float wx, float wz) -> float {
+                return bilinear_grid(src, W, H, wx / cell_x, wz / cell_z);
+            };
+
+            // --- 1. Drainage routing lattice ---
+            // The lattice lives in WORLD space: a fixed number of nodes along the longer side, at fixed world
+            // positions, each holding the box-filtered input height around it. The same terrain sampled at 256^2 or
+            // 2048^2 therefore gives (almost) the same routing surface, hence the same springs, the same paths and
+            // the same river lengths. (Springs picked from full-resolution cells with a margin in cells, and a lattice
+            // whose pitch and filtering followed the grid, made every resolution trace different rivers.)
+            // Grids under 128 cells get a proportionally smaller lattice (4 nodes per cell at most).
+            constexpr uint32_t kRouteNodes = 512u;
+            const float max_extent = std::max(extent_x, extent_z);
+            const uint32_t n_long = std::min(kRouteNodes, 4u * std::max(W, H));
+            const float pitch = (max_extent > 0.0f) ? max_extent / static_cast<float>(n_long) : 1.0f;
+            auto lattice_count = [&](float extent) -> uint32_t {
+                if (!(extent > 0.0f)) return 1u;
+                return static_cast<uint32_t>(std::clamp(std::ceil(extent / pitch - 1.0e-3f), 1.0f, static_cast<float>(n_long)));
+            };
+            const uint32_t RW = lattice_count(extent_x);
+            const uint32_t RH = lattice_count(extent_z);
+            const std::size_t RN = static_cast<std::size_t>(RW) * RH;
+            const float pitch_x = extent_x / static_cast<float>(RW);
+            const float pitch_z = extent_z / static_cast<float>(RH);
+
+            // Node (rx, ry) covers the world box [rx, rx + 1) * pitch_x by [ry, ry + 1) * pitch_z. Its height is the
+            // mean of bilinear samples spaced about one grid cell apart inside that box (a single centre sample when
+            // the grid is coarser than the lattice).
+            const uint32_t sub_x = static_cast<uint32_t>(std::clamp(std::ceil(pitch_x / cell_x), 1.0f, 16.0f));
+            const uint32_t sub_z = static_cast<uint32_t>(std::clamp(std::ceil(pitch_z / cell_z), 1.0f, 16.0f));
+            std::vector<float> route_h(RN, max_h);
+            for (uint32_t ry = 0; ry < RH; ++ry) {
+                for (uint32_t rx = 0; rx < RW; ++rx) {
+                    double sum = 0.0;
+                    uint32_t count = 0;
+                    for (uint32_t b = 0; b < sub_z; ++b) {
+                        const float wz = (static_cast<float>(ry) + (static_cast<float>(b) + 0.5f) / static_cast<float>(sub_z)) * pitch_z;
+                        for (uint32_t a = 0; a < sub_x; ++a) {
+                            const float wx = (static_cast<float>(rx) + (static_cast<float>(a) + 0.5f) / static_cast<float>(sub_x)) * pitch_x;
+                            const float v = sample_src(wx, wz);
+                            if (std::isfinite(v)) {
+                                sum += static_cast<double>(v);
+                                ++count;
+                            }
+                        }
+                    }
+                    if (count > 0u) {
+                        route_h[static_cast<std::size_t>(ry) * RW + rx] = static_cast<float>(sum / static_cast<double>(count));
+                    }
+                }
+            }
+
+            // Priority-flood (lowest first, FIFO among equal heights so flats are crossed along near-shortest paths).
+            // The (height, insertion order) key is a strict total order, so the result is fully deterministic.
+            struct FloodEntry {
+                float h;
+                uint32_t order;
+                uint32_t cell;
+            };
+            struct FloodLater {
+                bool operator()(const FloodEntry& a, const FloodEntry& b) const {
+                    if (a.h != b.h) return a.h > b.h;
+                    return a.order > b.order;
+                }
+            };
+            std::priority_queue<FloodEntry, std::vector<FloodEntry>, FloodLater> frontier;
+            std::vector<float> filled = route_h;
+            std::vector<uint32_t> recv(RN, UINT32_MAX);
+            std::vector<uint8_t> closed(RN, 0u);
+            uint32_t flood_order = 0;
+            auto seed_outlet = [&](uint32_t rx, uint32_t ry) {
+                const uint32_t c = ry * RW + rx;
+                if (closed[c] != 0u) return;
+                closed[c] = 1u;
+                recv[c] = c; // World-border cells drain off the map
+                frontier.push({route_h[c], flood_order++, c});
+            };
+            for (uint32_t rx = 0; rx < RW; ++rx) {
+                seed_outlet(rx, 0u);
+                seed_outlet(rx, RH - 1u);
+            }
+            for (uint32_t ry = 0; ry < RH; ++ry) {
+                seed_outlet(0u, ry);
+                seed_outlet(RW - 1u, ry);
+            }
+            constexpr int kNbX[8] = {1, -1, 0, 0, 1, 1, -1, -1};
+            constexpr int kNbY[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+            while (!frontier.empty()) {
+                const FloodEntry cur = frontier.top();
+                frontier.pop();
+                const int32_t cx = static_cast<int32_t>(cur.cell % RW);
+                const int32_t cy = static_cast<int32_t>(cur.cell / RW);
+                for (int k = 0; k < 8; ++k) {
+                    const int32_t qx = cx + kNbX[k];
+                    const int32_t qy = cy + kNbY[k];
+                    if (qx < 0 || qy < 0 || qx >= static_cast<int32_t>(RW) || qy >= static_cast<int32_t>(RH)) continue;
+                    const uint32_t q = static_cast<uint32_t>(qy) * RW + static_cast<uint32_t>(qx);
+                    if (closed[q] != 0u) continue;
+                    closed[q] = 1u;
+                    recv[q] = cur.cell;
+                    filled[q] = std::max(route_h[q], cur.h);
+                    frontier.push({filled[q], flood_order++, q});
+                }
+            }
 
             auto curves = inputs[0].curves ? std::make_shared<CurveNetwork>(*inputs[0].curves)
                                            : std::make_shared<CurveNetwork>();
-            std::size_t total_river_cells = 0;
+            std::size_t total_river_cells = 0; // Distinct cells covered by any river channel
+            uint32_t rivers_traced = 0;
+            uint32_t rivers_over_budget = 0;
+            double total_river_length = 0.0;
+            std::vector<uint8_t> route_used(RN, 0u);
+
+            // Spring candidates are drawn in world metres (5 % border on each side) and ranked by the mean lattice
+            // height over a ~2 % window, so the chosen spring does not depend on the grid resolution either.
+            const float margin_x = 0.05f * extent_x;
+            const float margin_z = 0.05f * extent_z;
+            const int32_t score_r = static_cast<int32_t>(std::max(1u, n_long / 100u));
+            auto route_cell = [](float w, float pitch_axis, uint32_t count) -> uint32_t {
+                if (!(pitch_axis > 0.0f) || !(w > 0.0f)) return 0u;
+                return static_cast<uint32_t>(std::min(static_cast<float>(count - 1u), w / pitch_axis));
+            };
+            auto spring_score = [&](uint32_t rx, uint32_t ry) -> float {
+                const int32_t x0 = std::max(0, static_cast<int32_t>(rx) - score_r);
+                const int32_t x1 = std::min(static_cast<int32_t>(RW) - 1, static_cast<int32_t>(rx) + score_r);
+                const int32_t y0 = std::max(0, static_cast<int32_t>(ry) - score_r);
+                const int32_t y1 = std::min(static_cast<int32_t>(RH) - 1, static_cast<int32_t>(ry) + score_r);
+                double sum = 0.0;
+                for (int32_t y = y0; y <= y1; ++y) {
+                    for (int32_t x = x0; x <= x1; ++x) {
+                        sum += static_cast<double>(route_h[static_cast<std::size_t>(y) * RW + static_cast<std::size_t>(x)]);
+                    }
+                }
+                return static_cast<float>(sum / static_cast<double>((x1 - x0 + 1) * (y1 - y0 + 1)));
+            };
+
+            // Centreline smoothing length in metres (not in lattice nodes): bends tighter than the channel itself are
+            // removed, which also makes the traced length insensitive to node-scale detail.
+            const float route_pitch = std::max(1.0e-3f, 0.5f * (pitch_x + pitch_z));
+            const float smooth_nodes = std::max(0.4f * width_m, 1.5f * route_pitch) / route_pitch;
+            const int smooth_passes = static_cast<int>(std::clamp(std::round(2.0f * smooth_nodes * smooth_nodes), 2.0f, 200.0f));
+
+            // Upper bound on carve work (cell visits) across all rivers, so wide rivers on very fine grids cannot
+            // stall the cook. Rivers that would exceed it are skipped and reported in the metadata.
+            double carve_budget = 1.5e9;
+            const float step_m = 1.15f * min_cell;
+            const std::size_t max_fine = 4u * (static_cast<std::size_t>(W) + H) + 16u;
 
             for (uint32_t r = 0; r < n_rivers; ++r) {
+                // Independent stream per river: hashing (not adding) the river index keeps river r of seed S from
+                // being river r-1 of a neighbouring seed.
+                const uint32_t rseed = hash_u32(hash_u32(seed) ^ ((r + 1u) * 0x9E3779B9u));
+
                 // Pick a high spring point deterministically
-                uint32_t best_x = W / 2, best_y = H / 2;
-                float best_h = -1e9f;
+                float spring_x = 0.5f * extent_x, spring_z = 0.5f * extent_z;
+                uint32_t spring_cell = route_cell(spring_z, pitch_z, RH) * RW + route_cell(spring_x, pitch_x, RW);
+                float best_h = -std::numeric_limits<float>::infinity();
                 for (uint32_t k = 0; k < 48; ++k) {
-                    const uint32_t tx = 12u + static_cast<uint32_t>(hash_unit_f32(seed + r * 31u, k, 1u) * static_cast<float>(W - 24u));
-                    const uint32_t ty = 12u + static_cast<uint32_t>(hash_unit_f32(seed + r * 31u, k, 2u) * static_cast<float>(H - 24u));
-                    const float hv = heights[static_cast<std::size_t>(ty) * W + tx];
-                    if (hv > best_h) { best_h = hv; best_x = tx; best_y = ty; }
+                    const float cand_x = margin_x + hash_unit_f32(rseed, k, 1u) * (extent_x - 2.0f * margin_x);
+                    const float cand_z = margin_z + hash_unit_f32(rseed, k, 2u) * (extent_z - 2.0f * margin_z);
+                    const uint32_t rx = route_cell(cand_x, pitch_x, RW);
+                    const uint32_t ry = route_cell(cand_z, pitch_z, RH);
+                    const float hv = spring_score(rx, ry);
+                    if (hv > best_h) {
+                        best_h = hv;
+                        spring_x = cand_x;
+                        spring_z = cand_z;
+                        spring_cell = ry * RW + rx;
+                    }
                 }
 
-                float fx = static_cast<float>(best_x);
-                float fy = static_cast<float>(best_y);
-                float vx = 0.0f, vy = 0.0f;
-                float cur_elev = best_h;
-                CurveEdge re;
-                re.id = static_cast<uint32_t>(curves->edges.size());
-                re.road_class = RoadClass::River;
-                re.width = width_m;
-
-                for (uint32_t step = 0; step < W * 2u; ++step) {
-                    const int32_t ix = static_cast<int32_t>(std::round(fx));
-                    const int32_t iy = static_cast<int32_t>(std::round(fy));
-                    if (ix <= 2 || iy <= 2 || ix >= static_cast<int32_t>(W) - 3 || iy >= static_cast<int32_t>(H) - 3) break;
-
-                    const float hL = heights[static_cast<std::size_t>(iy) * W + (ix - 1)];
-                    const float hR = heights[static_cast<std::size_t>(iy) * W + (ix + 1)];
-                    const float hD = heights[static_cast<std::size_t>(iy - 1) * W + ix];
-                    const float hU = heights[static_cast<std::size_t>(iy + 1) * W + ix];
-                    float gx = -(hR - hL);
-                    float gy = -(hU - hD);
-                    const float glen = std::sqrt(gx * gx + gy * gy);
-                    if (glen > 1e-4f) { gx /= glen; gy /= glen; }
-                    else { gx = std::cos(static_cast<float>(r) * 2.1f); gy = std::sin(static_cast<float>(r) * 2.1f); }
-
-                    // Momentum + gentle sinusoidal meander
-                    const float meander = std::sin(static_cast<float>(step) * 0.14f + static_cast<float>(r) * 1.7f) * 0.25f;
-                    vx = vx * 0.72f + (gx - gy * meander) * 0.35f;
-                    vy = vy * 0.72f + (gy + gx * meander) * 0.35f;
-                    const float vlen = std::max(1e-4f, std::sqrt(vx * vx + vy * vy));
-                    vx /= vlen; vy /= vlen;
-
-                    // Monotonic downhill river elevation
-                    cur_elev = std::min(cur_elev, heights[static_cast<std::size_t>(iy) * W + ix]);
-                    const float bed_elev = cur_elev - carve_d * (0.4f + 0.6f * std::min(1.0f, static_cast<float>(step) / 40.0f));
-
-                    if (step % 4 == 0) {
-                        re.samples.push_back({fx * cell_x, bed_elev + carve_d * 0.45f, fy * cell_z});
+                // --- 2. Follow the drainage receivers down to the lake level, an earlier river, or the border ---
+                std::vector<uint32_t> chain;
+                {
+                    uint32_t c = spring_cell;
+                    for (std::size_t guard = 0; guard < RN; ++guard) {
+                        chain.push_back(c);
+                        if (route_used[c] != 0u) break;       // Confluence with a river traced earlier
+                        if (filled[c] <= lake_level) break;   // Reached the lake surface
+                        const uint32_t nxt = recv[c];
+                        if (nxt == c || nxt == UINT32_MAX) break; // Left the map
+                        c = nxt;
                     }
+                }
+                if (chain.size() < 2) continue;
 
-                    // Carve smooth U-shaped river channel & paint moisture halo
-                    const int32_t halo = rad_cells * 3;
-                    for (int32_t dz = -halo; dz <= halo; ++dz) {
-                        const int32_t ny = iy + dz;
-                        if (ny < 0 || ny >= static_cast<int32_t>(H)) continue;
-                        for (int32_t dx = -halo; dx <= halo; ++dx) {
-                            const int32_t nx = ix + dx;
-                            if (nx < 0 || nx >= static_cast<int32_t>(W)) continue;
-                            const float d = std::sqrt(static_cast<float>(dx * dx + dz * dz));
-                            const std::size_t idx = static_cast<std::size_t>(ny) * W + nx;
-                            if (d <= static_cast<float>(rad_cells)) {
-                                const float t = 1.0f - (d / static_cast<float>(rad_cells));
-                                const float smooth = t * t * (3.0f - 2.0f * t);
-                                const float target_h = heights[idx] * (1.0f - smooth) + bed_elev * smooth;
+                // Centreline control points in world metres (spring first, then lattice node centres).
+                std::vector<float> px(chain.size()), pz(chain.size());
+                for (std::size_t i = 0; i < chain.size(); ++i) {
+                    px[i] = (static_cast<float>(chain[i] % RW) + 0.5f) * pitch_x;
+                    pz[i] = (static_cast<float>(chain[i] / RW) + 0.5f) * pitch_z;
+                }
+                px[0] = spring_x;
+                pz[0] = spring_z;
+                // Remove the 8-direction staircase and sub-channel wiggles (end points stay fixed).
+                for (int pass = 0; pass < smooth_passes; ++pass) {
+                    float prev_x = px[0], prev_z = pz[0];
+                    for (std::size_t i = 1; i + 1 < px.size(); ++i) {
+                        const float cur_x = px[i], cur_z = pz[i];
+                        px[i] = 0.25f * prev_x + 0.5f * cur_x + 0.25f * px[i + 1];
+                        pz[i] = 0.25f * prev_z + 0.5f * cur_z + 0.25f * pz[i + 1];
+                        prev_x = cur_x;
+                        prev_z = cur_z;
+                    }
+                }
+
+                // Resample by arc length at ~1.15 cells (same marching step as before, now in metres).
+                std::vector<float> acc(px.size(), 0.0f);
+                for (std::size_t i = 1; i < px.size(); ++i) {
+                    const float ddx = px[i] - px[i - 1], ddz = pz[i] - pz[i - 1];
+                    acc[i] = acc[i - 1] + std::sqrt(ddx * ddx + ddz * ddz);
+                }
+                const float total_len = acc.back();
+                if (!(total_len > 0.5f * min_cell)) continue;
+                std::size_t nf = static_cast<std::size_t>(std::ceil(total_len / step_m)) + 1u;
+                nf = std::clamp<std::size_t>(nf, 2u, max_fine);
+                const float ds = total_len / static_cast<float>(nf - 1u);
+                std::vector<float> fx(nf), fz(nf);
+                {
+                    std::size_t seg = 0;
+                    for (std::size_t j = 0; j < nf; ++j) {
+                        const float s = (j + 1u == nf) ? total_len : ds * static_cast<float>(j);
+                        while (seg + 2u < px.size() && acc[seg + 1u] < s) ++seg;
+                        const float seg_len = acc[seg + 1u] - acc[seg];
+                        const float t = (seg_len > 1e-6f) ? std::clamp((s - acc[seg]) / seg_len, 0.0f, 1.0f) : 0.0f;
+                        fx[j] = px[seg] + (px[seg + 1u] - px[seg]) * t;
+                        fz[j] = pz[seg] + (pz[seg + 1u] - pz[seg]) * t;
+                    }
+                }
+
+                // Gentle sinusoidal meander (phase from the seed), tapered at both ends and suppressed wherever it
+                // would push the channel up the valley side.
+                {
+                    const float meander_amp = std::min(0.3f * width_m, 0.6f * rad_m);
+                    const float meander_len = std::max(7.5f * width_m, 8.0f * ds);
+                    const float meander_k = kTwoPi / meander_len;
+                    const float meander_phase = hash_unit_f32(rseed, 0u, 3u) * kTwoPi;
+                    std::vector<float> off(nf, 0.0f), nrm_x(nf, 0.0f), nrm_z(nf, 0.0f);
+                    for (std::size_t j = 1; j + 1u < nf; ++j) {
+                        float tx = fx[j + 1u] - fx[j - 1u], tz = fz[j + 1u] - fz[j - 1u];
+                        const float tl = std::sqrt(tx * tx + tz * tz);
+                        if (!(tl > 1e-6f)) continue;
+                        tx /= tl;
+                        tz /= tl;
+                        nrm_x[j] = -tz;
+                        nrm_z[j] = tx;
+                        const float s = ds * static_cast<float>(j);
+                        const float taper = std::clamp(std::min(s, total_len - s) / (0.5f * meander_len), 0.0f, 1.0f);
+                        float o = meander_amp * taper * std::sin(meander_k * s + meander_phase);
+                        const float h0 = sample_src(fx[j], fz[j]);
+                        bool ok = false;
+                        for (int attempt = 0; attempt < 3 && !ok; ++attempt) {
+                            const float h1 = sample_src(fx[j] + nrm_x[j] * o, fz[j] + nrm_z[j] * o);
+                            if (h1 <= h0 + 0.2f * carve_d) ok = true;
+                            else o *= 0.5f;
+                        }
+                        off[j] = ok ? o : 0.0f;
+                    }
+                    for (int pass = 0; pass < 2; ++pass) {
+                        float prev_o = off[0];
+                        for (std::size_t j = 1; j + 1u < nf; ++j) {
+                            const float cur_o = off[j];
+                            off[j] = 0.25f * prev_o + 0.5f * cur_o + 0.25f * off[j + 1u];
+                            prev_o = cur_o;
+                        }
+                    }
+                    for (std::size_t j = 1; j + 1u < nf; ++j) {
+                        fx[j] = std::clamp(fx[j] + nrm_x[j] * off[j], 0.0f, extent_x);
+                        fz[j] = std::clamp(fz[j] + nrm_z[j] * off[j], 0.0f, extent_z);
+                    }
+                }
+
+                // --- 3. Monotone water-surface profile from the uncarved heights along the centreline ---
+                //   lo[j] = lowest ground met so far (would cut straight through every bump),
+                //   hi[j] = highest ground still ahead (would pond behind every bump, never cutting).
+                // surf = max(lo, hi - breach) is non-increasing downstream: sills up to 'breach' are cut through and
+                // anything taller ponds the reach behind it, so surf never drops more than 'breach' below the ground.
+                std::vector<float> ground(nf), surf(nf);
+                {
+                    for (std::size_t j = 0; j < nf; ++j) {
+                        const float g = sample_src(fx[j], fz[j]);
+                        ground[j] = std::isfinite(g) ? g : (j > 0u ? ground[j - 1u] : max_h);
+                    }
+                    float hi = ground[nf - 1u];
+                    for (std::size_t j = nf; j-- > 0u;) {
+                        hi = std::max(hi, ground[j]);
+                        surf[j] = hi;
+                    }
+                    const float breach = 0.4f * carve_d;
+                    float lo = ground[0];
+                    for (std::size_t j = 0; j < nf; ++j) {
+                        lo = std::min(lo, ground[j]);
+                        surf[j] = std::max(lo, surf[j] - breach);
+                    }
+                }
+                // The river ends where its surface meets the lake level.
+                for (std::size_t j = 0; j < nf; ++j) {
+                    if (surf[j] <= lake_level) {
+                        nf = j + 1u;
+                        break;
+                    }
+                }
+                if (nf < 2u) continue;
+                const float river_len = ds * static_cast<float>(nf - 1u);
+
+                // Channel depth ramps in over the first ~92 m below the spring (40 marching steps at the reference
+                // 2 m cell). The bed is never more than carve_depth below the input ground on the centreline, and the
+                // water level (non-increasing downstream) always stays above the bed:
+                //   bed >= surf - carve * ramp,  water = surf - carve * (ramp - 0.45)  ->  water - bed >= 0.05 * carve
+                //   at a sill (ground = surf + 0.4 * carve): bed = surf - 0.6 * carve < water.
+                std::vector<float> bed(nf), water(nf);
+                for (std::size_t j = 0; j < nf; ++j) {
+                    const float ramp = 0.4f + 0.6f * std::min(1.0f, ds * static_cast<float>(j) / 92.0f);
+                    bed[j] = std::max(surf[j] - carve_d * ramp, ground[j] - carve_d);
+                    water[j] = surf[j] - carve_d * (ramp - 0.45f);
+                }
+
+                // --- 4. Carve by distance to the centreline. Segment length ~ half the channel radius. ---
+                const std::size_t seg_stride = std::max<std::size_t>(1u, static_cast<std::size_t>(std::lround(std::min(0.5f * rad_m / ds, 1.0e6f))));
+                const std::size_t seg_count = (nf - 1u + seg_stride - 1u) / seg_stride;
+                {
+                    const double seg_len = static_cast<double>(ds) * static_cast<double>(seg_stride);
+                    const double box_x = std::min(static_cast<double>(W), (2.0 * halo_m + seg_len) / cell_x + 2.0);
+                    const double box_z = std::min(static_cast<double>(H), (2.0 * halo_m + seg_len) / cell_z + 2.0);
+                    const double estimate = static_cast<double>(seg_count) * box_x * box_z;
+                    if (estimate > carve_budget) {
+                        ++rivers_over_budget;
+                        continue;
+                    }
+                    carve_budget -= estimate;
+                }
+
+                for (std::size_t ja = 0; ja + 1u < nf; ja += seg_stride) {
+                    const std::size_t jb = std::min(ja + seg_stride, nf - 1u);
+                    const float ax = fx[ja], az = fz[ja];
+                    const float bx = fx[jb], bz = fz[jb];
+                    const float bed_a = bed[ja], bed_b = bed[jb];
+                    const float water_a = water[ja], water_b = water[jb];
+
+                    const int32_t gx0 = clamp_index(std::floor((static_cast<double>(std::min(ax, bx)) - halo_m) / cell_x), 0, last_x);
+                    const int32_t gx1 = clamp_index(std::ceil((static_cast<double>(std::max(ax, bx)) + halo_m) / cell_x), 0, last_x);
+                    const int32_t gz0 = clamp_index(std::floor((static_cast<double>(std::min(az, bz)) - halo_m) / cell_z), 0, last_z);
+                    const int32_t gz1 = clamp_index(std::ceil((static_cast<double>(std::max(az, bz)) + halo_m) / cell_z), 0, last_z);
+
+                    for (int32_t gz = gz0; gz <= gz1; ++gz) {
+                        const float wz = static_cast<float>(gz) * cell_z;
+                        for (int32_t gx = gx0; gx <= gx1; ++gx) {
+                            const float wx = static_cast<float>(gx) * cell_x;
+                            float t = 0.0f;
+                            const float d = river_segment_distance(wx, wz, ax, az, bx, bz, t);
+                            const std::size_t idx = static_cast<std::size_t>(gz) * W + static_cast<std::size_t>(gx);
+                            if (d <= rad_m) {
+                                const float tt = 1.0f - (d / rad_m);
+                                const float smooth = tt * tt * (3.0f - 2.0f * tt);
+                                const float bed_h = bed_a + (bed_b - bed_a) * t;
+                                // Blend from the INPUT height, keep the minimum: idempotent, order-independent.
+                                const float target_h = src[idx] * (1.0f - smooth) + bed_h * smooth;
                                 if (target_h < heights[idx]) heights[idx] = target_h;
+                                if (smooth > 0.0f && water_mask[idx] <= 0.0f) ++total_river_cells;
                                 water_mask[idx] = std::max(water_mask[idx], smooth);
-                                water_depth[idx] = std::max(water_depth[idx], smooth * carve_d * 0.6f);
+                                // Nominal channel depth, or the real depth where the river ponds behind a sill.
+                                const float pond = (water_a + (water_b - water_a) * t) - heights[idx];
+                                const float depth = smooth * std::max(carve_d * 0.6f, std::isfinite(pond) ? pond : 0.0f);
+                                water_depth[idx] = std::max(water_depth[idx], depth);
                                 moisture[idx] = 1.0f;
-                                ++total_river_cells;
-                            } else if (d <= static_cast<float>(halo)) {
-                                const float mt = 1.0f - (d - static_cast<float>(rad_cells)) / static_cast<float>(halo - rad_cells);
+                            } else if (d <= halo_m) {
+                                const float mt = 1.0f - (d - rad_m) / (halo_m - rad_m);
                                 moisture[idx] = std::max(moisture[idx], mt * 0.85f);
                             }
                         }
                     }
+                }
 
-                    fx += vx * 1.15f;
-                    fy += vy * 1.15f;
-                    if (cur_elev <= lake_level) break;
+                // River polyline: one sample every ~9 m (at most 2048 per river), always including the mouth.
+                CurveEdge re;
+                re.id = static_cast<uint32_t>(curves->edges.size());
+                re.road_class = RoadClass::River;
+                re.width = width_m;
+                // Rivers are free curves, not part of the street graph: downstream city / navigation operators treat
+                // every CurveNode as a street intersection (city centre = mean of nodes, one waypoint per node), so
+                // no nodes are created for them. UINT32_MAX marks "no node" instead of aliasing node 0.
+                re.start_node = UINT32_MAX;
+                re.end_node = UINT32_MAX;
+                {
+                    std::size_t sample_stride = std::max<std::size_t>(1u, static_cast<std::size_t>(std::lround(std::min(9.2f / ds, 1.0e6f))));
+                    sample_stride = std::max(sample_stride, (nf + 2047u) / 2048u);
+                    for (std::size_t j = 0; j < nf; j += sample_stride) {
+                        re.samples.push_back({fx[j], water[j], fz[j]});
+                    }
+                    if ((nf - 1u) % sample_stride != 0u) {
+                        re.samples.push_back({fx[nf - 1u], water[nf - 1u], fz[nf - 1u]});
+                    }
                 }
                 if (re.samples.size() >= 2) {
                     curves->edges.push_back(std::move(re));
+                    ++rivers_traced;
+                    total_river_length += static_cast<double>(river_len);
                 }
+                for (const uint32_t c : chain) route_used[c] = 1u;
             }
 
             // Flood lowland lake basins below lake_level
@@ -233,6 +613,11 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
             res.output.metadata["hydrology_river_cells"] = std::to_string(total_river_cells);
             res.output.metadata["hydrology_lake_cells"] = std::to_string(lake_cells);
             res.output.metadata["hydrology_lake_level_m"] = std::to_string(lake_level);
+            res.output.metadata["hydrology_rivers"] = std::to_string(rivers_traced);
+            res.output.metadata["hydrology_river_length_m"] = std::to_string(total_river_length);
+            if (rivers_over_budget > 0u) {
+                res.output.metadata["hydrology_rivers_skipped_cost"] = std::to_string(rivers_over_budget);
+            }
             res.ok = true;
             return res;
         },
@@ -258,16 +643,16 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                 return res;
             }
             const auto& in_hf = *inputs[0].heightfield;
-            auto hcol = resolve_heightfield_cpu(in_hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            auto hcol = required_height(in_hf, ctx, res);
             if (!hcol) return res;
-            auto moist_col = in_hf.layer("moisture");
+            auto moist_col = optional_layer(in_hf, "moisture", ctx, &res.pcie_download_bytes);
 
             const uint32_t W = in_hf.width, H = in_hf.height;
             const int64_t season = std::clamp<int64_t>(param_i64(node, "season", 3), 0, 3);
-            const float base_t = static_cast<float>(param_f64(node, "base_temp_c", 14.0));
-            const float snow_k = static_cast<float>(std::clamp(param_f64(node, "snow_strength", 1.0), 0.0, 2.5));
+            const float base_t = param_f32(node, "base_temp_c", 14.0, -120.0, 120.0);
+            const float snow_k = param_f32(node, "snow_strength", 1.0, 0.0, 2.5);
             const float season_offset = (season == 3) ? -14.0f : ((season == 2) ? -3.0f : ((season == 0) ? 0.0f : 6.0f));
-            const float cell_x = in_hf.cell_size_x(), cell_z = in_hf.cell_size_z();
+            const float cell_x = safe_cell(in_hf.cell_size_x()), cell_z = safe_cell(in_hf.cell_size_z());
             const Vec3f sun_dir = normalize({0.45f, 0.72f, 0.52f});
 
             std::vector<float> insolation(static_cast<std::size_t>(W) * H, 0.5f);
@@ -281,8 +666,10 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                     const std::size_t idx = static_cast<std::size_t>(y) * W + x;
                     const uint32_t xm = (x > 0) ? x - 1 : 0, xp = (x + 1 < W) ? x + 1 : W - 1;
                     const uint32_t ym = (y > 0) ? y - 1 : 0, yp = (y + 1 < H) ? y + 1 : H - 1;
-                    const float dx = ((*hcol)[y * W + xp] - (*hcol)[y * W + xm]) / (2.0f * cell_x);
-                    const float dz = ((*hcol)[yp * W + x] - (*hcol)[ym * W + x]) / (2.0f * cell_z);
+                    const std::size_t row = static_cast<std::size_t>(y) * W;
+                    const float dx = span_gradient((*hcol)[row + xm], (*hcol)[row + xp], xm, xp, cell_x);
+                    const float dz = span_gradient((*hcol)[static_cast<std::size_t>(ym) * W + x],
+                                                   (*hcol)[static_cast<std::size_t>(yp) * W + x], ym, yp, cell_z);
                     const Vec3f n = normalize({-dx, 1.0f, -dz});
 
                     const float sun_n = std::clamp(n.x * sun_dir.x + n.y * sun_dir.y + n.z * sun_dir.z, 0.0f, 1.0f);
@@ -316,7 +703,8 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
             res.output = inputs[0];
             res.output.heightfield = std::move(out_hf);
             res.output.metadata["biome_season"] = std::to_string(season);
-            res.output.metadata["biome_snow_coverage"] = std::to_string(snow_sum / static_cast<double>(W * H));
+            res.output.metadata["biome_snow_coverage"] =
+                std::to_string(snow_sum / static_cast<double>(static_cast<std::size_t>(W) * H));
             res.ok = true;
             return res;
         },
@@ -340,20 +728,25 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                 return res;
             }
             const auto& hf = *inputs[0].heightfield;
-            auto hcol = resolve_heightfield_cpu(hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            auto hcol = required_height(hf, ctx, res);
             if (!hcol) return res;
-            auto slope_col = hf.layer("slope");
-            auto water_col = hf.layer("water_mask");
-            auto snow_col = hf.layer("snow_mask");
-            auto road_col = hf.layer("road_mask");
+            // "slope" is produced GPU-resident by terrain.masks_gpu. Heightfield::layer() only returns layers that
+            // already have a CPU mirror, so reading it directly made the rock channel depend on whether some other
+            // node (or a viewport preview) had downloaded the layer earlier. optional_layer() always resolves it.
+            auto slope_col = optional_layer(hf, "slope", ctx, &res.pcie_download_bytes);
+            auto water_col = optional_layer(hf, "water_mask", ctx, &res.pcie_download_bytes);
+            auto snow_col = optional_layer(hf, "snow_mask", ctx, &res.pcie_download_bytes);
+            auto road_col = optional_layer(hf, "road_mask", ctx, &res.pcie_download_bytes);
 
             const uint32_t W = hf.width, H = hf.height;
+            // Non-finite layer values fall back to the neutral default instead of reaching the uint8 casts.
+            auto finite_value = [](float v, float fallback) { return std::isfinite(v) ? v : fallback; };
             std::vector<uint8_t> rgba(static_cast<std::size_t>(W) * H * 4u, 0);
             for (std::size_t i = 0; i < static_cast<std::size_t>(W) * H; ++i) {
-                const float sl = slope_col ? (*slope_col)[i] : 0.1f;
-                const float wt = water_col ? (*water_col)[i] : 0.0f;
-                const float sn = snow_col ? (*snow_col)[i] : 0.0f;
-                const float rd = road_col ? (*road_col)[i] : 0.0f;
+                const float sl = slope_col ? finite_value((*slope_col)[i], 0.1f) : 0.1f;
+                const float wt = water_col ? finite_value((*water_col)[i], 0.0f) : 0.0f;
+                const float sn = snow_col ? finite_value((*snow_col)[i], 0.0f) : 0.0f;
+                const float rd = road_col ? finite_value((*road_col)[i], 0.0f) : 0.0f;
 
                 float w_rock = std::clamp((sl - 0.35f) * 2.5f, 0.0f, 1.0f);
                 float w_bank = std::clamp(wt, 0.0f, 1.0f);
@@ -395,10 +788,10 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
         },
         [](const NodeInstance& node, const std::vector<GeometryContainer>&, const EvalContext&) -> OpResult {
             OpResult res;
-            const float trunk_h = static_cast<float>(std::clamp(param_f64(node, "height_m", 9.0), 1.5, 45.0));
-            const float trunk_r = static_cast<float>(std::clamp(param_f64(node, "trunk_radius_m", 0.42), 0.05, 3.0));
+            const float trunk_h = param_f32(node, "height_m", 9.0, 1.5, 45.0);
+            const float trunk_r = param_f32(node, "trunk_radius_m", 0.42, 0.05, 3.0);
             const uint32_t max_lvl = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "levels", 3), 1, 4));
-            const uint32_t seed = static_cast<uint32_t>(param_i64(node, "seed", 505));
+            const uint32_t seed = param_seed(node, "seed", 505);
 
             auto pos = std::make_shared<std::vector<Vec3f>>();
             auto nrm = std::make_shared<std::vector<Vec3f>>();
@@ -472,8 +865,8 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                 return res;
             }
             const uint32_t vpb = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "vines_per_building", 3), 1, 16));
-            const float ratio = static_cast<float>(std::clamp(param_f64(node, "max_climb_ratio", 0.72), 0.1, 1.0));
-            const uint32_t seed = static_cast<uint32_t>(param_i64(node, "seed", 808));
+            const float ratio = param_f32(node, "max_climb_ratio", 0.72, 0.1, 1.0);
+            const uint32_t seed = param_seed(node, "seed", 808);
 
             auto pos = std::make_shared<std::vector<Vec3f>>();
             auto nrm = std::make_shared<std::vector<Vec3f>>();
@@ -485,16 +878,23 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                 const float bh = static_cast<float>(b.floors) * b.floor_height_m;
                 const float hw = b.width_m * 0.5f;
                 const float hd = b.depth_m * 0.5f;
+                // Skip degenerate footprints instead of feeding NaN / negative sizes into the segment counts.
+                if (!(std::isfinite(bh) && std::isfinite(hw) && std::isfinite(hd)) || bh <= 0.0f || hw <= 0.0f || hd <= 0.0f) continue;
+                // Lateral sway range; collapses to the facade centre on very narrow buildings (no inverted clamp).
+                const float sway_lim = std::max(0.0f, hw - 0.3f);
                 for (uint32_t v = 0; v < vpb; ++v) {
                     const uint32_t salt = b.id * 97u + v * 17u;
+                    // Per-vine stream for the per-segment sway. (Adding the segment index to 'salt' made different
+                    // vines / buildings share sway values: 97*b + 17*v + 7*s is not injective.)
+                    const uint32_t sway_seed = hash_u32(seed ^ hash_u32(salt + 0x9E3779B9u));
                     const float max_y = bh * ratio * (0.45f + 0.55f * hash_unit_f32(seed, salt, 1u));
                     float lx = (hash_unit_f32(seed, salt, 2u) - 0.5f) * (b.width_m * 0.8f);
                     const float lz = (v % 2 == 0) ? (hd + 0.08f) : (-hd - 0.08f);
-                    const uint32_t segs = std::max(3u, static_cast<uint32_t>(max_y / 0.85f));
+                    const uint32_t segs = static_cast<uint32_t>(std::clamp(max_y / 0.85f, 3.0f, 512.0f));
                     Vec3f prev = b.local_to_world({lx, 0.0f, lz});
                     for (uint32_t s = 1; s <= segs; ++s) {
                         const float t = static_cast<float>(s) / static_cast<float>(segs);
-                        lx = std::clamp(lx + (hash_unit_f32(seed, salt + s * 7u, 3u) - 0.5f) * 0.65f, -hw + 0.3f, hw - 0.3f);
+                        lx = std::clamp(lx + (hash_unit_f32(sway_seed, s, 3u) - 0.5f) * 0.65f, -sway_lim, sway_lim);
                         const Vec3f cur = b.local_to_world({lx, max_y * t, lz});
                         append_branch_segment(*pos, *nrm, *uv, *idx, prev, cur, 0.06f * (1.0f - t * 0.5f), 0.04f, 4u);
                         if (s % 2 == 0) {
@@ -540,16 +940,17 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                 return res;
             }
             const auto& in_hf = *inputs[0].heightfield;
-            auto hcol = resolve_heightfield_cpu(in_hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            auto hcol = required_height(in_hf, ctx, res);
             if (!hcol) return res;
 
             const uint32_t W = in_hf.width, H = in_hf.height;
-            const float cell_x = in_hf.cell_size_x(), cell_z = in_hf.cell_size_z();
-            const float s_str = static_cast<float>(std::clamp(param_f64(node, "strata_strength", 0.35), 0.0, 1.0));
-            const float s_step = static_cast<float>(std::clamp(param_f64(node, "strata_step_m", 14.0), 3.0, 60.0));
+            const float cell_x = safe_cell(in_hf.cell_size_x()), cell_z = safe_cell(in_hf.cell_size_z());
+            const float s_str = param_f32(node, "strata_strength", 0.35, 0.0, 1.0);
+            const float s_step = param_f32(node, "strata_step_m", 14.0, 3.0, 60.0);
             constexpr float kPi = 3.14159265358979323846f;
-            const float f_ang = static_cast<float>(param_f64(node, "fault_angle_deg", 32.0)) * (kPi / 180.0f);
-            const float f_lift = static_cast<float>(std::clamp(param_f64(node, "fault_uplift_m", 10.0), -40.0, 40.0));
+            // Bounded and finite: an infinite angle turns cos/sin (and then every height) into NaN.
+            const float f_ang = param_f32(node, "fault_angle_deg", 32.0, -3600.0, 3600.0) * (kPi / 180.0f);
+            const float f_lift = param_f32(node, "fault_uplift_m", 10.0, -40.0, 40.0);
             const int talus_iters = static_cast<int>(std::clamp<int64_t>(param_i64(node, "talus_iterations", 8), 0, 40));
 
             std::vector<float> heights = *hcol;
@@ -645,19 +1046,16 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                 return res;
             }
             const auto& in_hf = *inputs[0].heightfield;
-            auto hcol = resolve_heightfield_cpu(in_hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            auto hcol = required_height(in_hf, ctx, res);
             if (!hcol) return res;
-            FloatColumnPtr flow_col;
-            if (in_hf.hybrid_layer("flow")) {
-                flow_col = resolve_heightfield_cpu(in_hf, "flow", ctx, &res.pcie_download_bytes);
-            }
+            FloatColumnPtr flow_col = optional_layer(in_hf, "flow", ctx, &res.pcie_download_bytes);
 
             const uint32_t W = in_hf.width, H = in_hf.height;
             const std::size_t N = static_cast<std::size_t>(W) * H;
-            const float cell_x = in_hf.cell_size_x(), cell_z = in_hf.cell_size_z();
-            const float init_soil = static_cast<float>(std::clamp(param_f64(node, "soil_depth_m", 4.5), 0.5, 20.0));
+            const float cell_x = safe_cell(in_hf.cell_size_x()), cell_z = safe_cell(in_hf.cell_size_z());
+            const float init_soil = param_f32(node, "soil_depth_m", 4.5, 0.5, 20.0);
             const int steps = static_cast<int>(std::clamp<int64_t>(param_i64(node, "erosion_steps", 10), 1, 40));
-            const float canyon_k = static_cast<float>(std::clamp(param_f64(node, "canyon_strength", 0.55), 0.0, 1.5));
+            const float canyon_k = param_f32(node, "canyon_strength", 0.55, 0.0, 1.5);
 
             std::vector<float> bedrock(N), soil(N, init_soil);
             for (uint32_t y = 0; y < H; ++y) {
@@ -665,12 +1063,14 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                     const std::size_t idx = static_cast<std::size_t>(y) * W + x;
                     const float h = (*hcol)[idx];
                     // Steeper slopes start with thinner soil mantle over hard bedrock strata
-                    const float hL = (*hcol)[static_cast<std::size_t>(y) * W + (x > 0 ? x - 1 : x)];
-                    const float hR = (*hcol)[static_cast<std::size_t>(y) * W + (x + 1 < W ? x + 1 : x)];
-                    const float hD = (*hcol)[static_cast<std::size_t>(y > 0 ? y - 1 : y) * W + x];
-                    const float hU = (*hcol)[static_cast<std::size_t>(y + 1 < H ? y + 1 : y) * W + x];
-                    const float gx = (hR - hL) / (2.0f * cell_x);
-                    const float gz = (hU - hD) / (2.0f * cell_z);
+                    const uint32_t xm = (x > 0) ? x - 1 : x, xp = (x + 1 < W) ? x + 1 : x;
+                    const uint32_t ym = (y > 0) ? y - 1 : y, yp = (y + 1 < H) ? y + 1 : y;
+                    const float hL = (*hcol)[static_cast<std::size_t>(y) * W + xm];
+                    const float hR = (*hcol)[static_cast<std::size_t>(y) * W + xp];
+                    const float hD = (*hcol)[static_cast<std::size_t>(ym) * W + x];
+                    const float hU = (*hcol)[static_cast<std::size_t>(yp) * W + x];
+                    const float gx = span_gradient(hL, hR, xm, xp, cell_x);
+                    const float gz = span_gradient(hD, hU, ym, yp, cell_z);
                     const float sl = std::sqrt(gx * gx + gz * gz);
                     const float s_d = init_soil * std::clamp(1.0f - sl * 1.15f, 0.12f, 1.0f);
                     soil[idx] = s_d;
@@ -679,9 +1079,13 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
             }
 
             // Coupled differential erosion: soft soil scours 6x faster than hard bedrock strata -> exposes crisp rock benches & canyon walls!
+            // Both layers are updated from the state at the start of the pass (delta buffers): updating bedrock in
+            // place made later cells of the same sweep see already-eroded neighbours, i.e. a scan-order bias.
             std::vector<float> d_soil(N, 0.0f);
+            std::vector<float> d_bedrock(N, 0.0f);
             for (int it = 0; it < steps; ++it) {
                 std::fill(d_soil.begin(), d_soil.end(), 0.0f);
+                std::fill(d_bedrock.begin(), d_bedrock.end(), 0.0f);
                 for (uint32_t y = 1; y + 1 < H; ++y) {
                     for (uint32_t x = 1; x + 1 < W; ++x) {
                         const std::size_t idx = static_cast<std::size_t>(y) * W + x;
@@ -694,18 +1098,22 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                             if (dh > max_drop) { max_drop = dh; best_nb = nb[k]; }
                         }
                         if (max_drop > 0.25f) {
-                            const float fl = flow_col ? std::clamp((*flow_col)[idx] * 0.5f, 0.1f, 3.0f) : 0.4f;
+                            const float flow_v = flow_col ? (*flow_col)[idx] : 0.0f;
+                            const float fl = (flow_col && std::isfinite(flow_v)) ? std::clamp(flow_v * 0.5f, 0.1f, 3.0f) : 0.4f;
                             const float scour = std::min(soil[idx], max_drop * 0.14f * canyon_k * fl);
                             d_soil[idx] -= scour;
                             d_soil[best_nb] += scour * 0.65f; // 35% carried downstream, 65% deposited as valley alluvium
                             if (soil[idx] < 0.25f) {
                                 // Hard bedrock erodes slowly, preserving crisp stratigraphic canyon steps
-                                bedrock[idx] -= max_drop * 0.022f * canyon_k * fl;
+                                d_bedrock[idx] -= max_drop * 0.022f * canyon_k * fl;
                             }
                         }
                     }
                 }
-                for (std::size_t i = 0; i < N; ++i) soil[i] = std::max(0.0f, soil[i] + d_soil[i]);
+                for (std::size_t i = 0; i < N; ++i) {
+                    soil[i] = std::max(0.0f, soil[i] + d_soil[i]);
+                    bedrock[i] += d_bedrock[i];
+                }
             }
 
             std::vector<float> heights(N), bedrock_mask(N, 0.0f), waterfall_mask(N, 0.0f);
@@ -765,51 +1173,75 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                 return res;
             }
             const auto& in_hf = *inputs[0].heightfield;
-            auto hcol = resolve_heightfield_cpu(in_hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            auto hcol = required_height(in_hf, ctx, res);
             if (!hcol) return res;
+            if (!(std::isfinite(in_hf.world_size_x) && std::isfinite(in_hf.world_size_z) &&
+                  in_hf.world_size_x > 0.0f && in_hf.world_size_z > 0.0f)) {
+                res.error = "world.generate_countryside requires a heightfield with a finite, positive world size";
+                return res;
+            }
 
             const uint32_t W = in_hf.width, H = in_hf.height;
             const std::size_t N = static_cast<std::size_t>(W) * H;
-            const float cell_x = in_hf.cell_size_x(), cell_z = in_hf.cell_size_z();
+            const float cell_x = safe_cell(in_hf.cell_size_x()), cell_z = safe_cell(in_hf.cell_size_z());
+            const int32_t last_x = static_cast<int32_t>(W) - 1;
+            const int32_t last_z = static_cast<int32_t>(H) - 1;
             const uint32_t field_n = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "field_count", 26), 4, 120));
-            const float pylon_sp = static_cast<float>(std::clamp(param_f64(node, "pylon_spacing_m", 105.0), 40.0, 250.0));
-            const uint32_t seed = static_cast<uint32_t>(param_i64(node, "seed", 7070));
+            const float pylon_sp = param_f32(node, "pylon_spacing_m", 105.0, 40.0, 250.0);
+            const uint32_t seed = param_seed(node, "seed", 7070);
 
-            FloatColumnPtr urban_mask = in_hf.layer("urban_mask");
-            FloatColumnPtr bldg_mask = in_hf.layer("building_mask");
-            FloatColumnPtr road_mask = in_hf.layer("road_mask");
-            FloatColumnPtr water_mask = in_hf.layer("water_mask");
-            FloatColumnPtr wf_mask = in_hf.layer("waterfall_mask");
+            // optional_layer() verifies the element count, so these masks can be indexed with any cell index < N.
+            FloatColumnPtr urban_mask = optional_layer(in_hf, "urban_mask", ctx, &res.pcie_download_bytes);
+            FloatColumnPtr bldg_mask = optional_layer(in_hf, "building_mask", ctx, &res.pcie_download_bytes);
+            FloatColumnPtr road_mask = optional_layer(in_hf, "road_mask", ctx, &res.pcie_download_bytes);
+            FloatColumnPtr water_mask = optional_layer(in_hf, "water_mask", ctx, &res.pcie_download_bytes);
+            FloatColumnPtr wf_mask = optional_layer(in_hf, "waterfall_mask", ctx, &res.pcie_download_bytes);
 
             auto city = inputs[0].city ? std::make_shared<CityLayout>(*inputs[0].city) : std::make_shared<CityLayout>();
             std::vector<float> heights = *hcol;
             std::vector<float> crop_mask(N, 0.0f); // Encodes crop_type/5.0 for terrain shader patchwork!
 
+            // World position -> nearest-lower cell index (NaN-safe, always inside the grid).
+            auto cell_of = [](float w, float world_size, uint32_t count) -> uint32_t {
+                const float u = w / world_size;
+                const float uc = (u == u) ? std::clamp(u, 0.0f, 1.0f) : 0.0f;
+                return std::min(count - 1u, static_cast<uint32_t>(uc * static_cast<float>(count - 1u)));
+            };
             auto sample_grid = [&](const std::vector<float>* col, float wx, float wz) -> float {
                 if (!col || col->size() != N) return 0.0f;
-                const uint32_t gx = static_cast<uint32_t>(std::clamp(wx / in_hf.world_size_x, 0.0f, 1.0f) * static_cast<float>(W - 1u));
-                const uint32_t gy = static_cast<uint32_t>(std::clamp(wz / in_hf.world_size_z, 0.0f, 1.0f) * static_cast<float>(H - 1u));
+                const uint32_t gx = cell_of(wx, in_hf.world_size_x, W);
+                const uint32_t gy = cell_of(wz, in_hf.world_size_z, H);
                 return (*col)[static_cast<std::size_t>(gy) * W + gx];
             };
             auto slope_at = [&](float wx, float wz) -> float {
-                const uint32_t gx = static_cast<uint32_t>(std::clamp(wx / in_hf.world_size_x, 0.0f, 1.0f) * static_cast<float>(W - 1u));
-                const uint32_t gy = static_cast<uint32_t>(std::clamp(wz / in_hf.world_size_z, 0.0f, 1.0f) * static_cast<float>(H - 1u));
+                const uint32_t gx = cell_of(wx, in_hf.world_size_x, W);
+                const uint32_t gy = cell_of(wz, in_hf.world_size_z, H);
                 const uint32_t x0 = gx > 0 ? gx - 1 : gx, x1 = gx + 1 < W ? gx + 1 : gx;
                 const uint32_t y0 = gy > 0 ? gy - 1 : gy, y1 = gy + 1 < H ? gy + 1 : gy;
-                const float dx = (heights[static_cast<std::size_t>(gy) * W + x1] - heights[static_cast<std::size_t>(gy) * W + x0]) / (2.0f * cell_x);
-                const float dz = (heights[static_cast<std::size_t>(y1) * W + gx] - heights[static_cast<std::size_t>(y0) * W + gx]) / (2.0f * cell_z);
+                const float dx = span_gradient(heights[static_cast<std::size_t>(gy) * W + x0],
+                                               heights[static_cast<std::size_t>(gy) * W + x1], x0, x1, cell_x);
+                const float dz = span_gradient(heights[static_cast<std::size_t>(y0) * W + gx],
+                                               heights[static_cast<std::size_t>(y1) * W + gx], y0, y1, cell_z);
                 return std::sqrt(dx * dx + dz * dz);
             };
 
             // 1. Place Peri-Urban Agricultural Parcels (Golden Wheat, Ploughed Loam, Pasture & Slope Terraced Vineyards!)
             const float cx_mid = in_hf.world_size_x * 0.5f, cz_mid = in_hf.world_size_z * 0.5f;
+            // Field ring around the city: 260 m .. 0.46 * world. On worlds too small for that ring (outer radius
+            // <= 260 m, i.e. under ~565 m) the fixed inner radius and 55 m border used to reject every candidate, so
+            // both scale with the world there. Larger worlds keep the original values exactly.
+            const float min_world = std::min(in_hf.world_size_x, in_hf.world_size_z);
+            const float ring_outer = min_world * 0.46f;
+            const float ring_inner = (ring_outer > 260.0f) ? 260.0f : ring_outer * 0.45f;
+            const float field_border = std::min(55.0f, min_world * 0.12f);
             city->agricultural_fields.clear();
             for (uint32_t i = 0; i < field_n * 3u && city->agricultural_fields.size() < field_n; ++i) {
                 const float ang = hash_unit_f32(seed, i, 1u) * 6.2831853f;
-                const float rad = 260.0f + hash_unit_f32(seed, i, 2u) * (std::min(in_hf.world_size_x, in_hf.world_size_z) * 0.46f - 260.0f);
+                const float rad = ring_inner + hash_unit_f32(seed, i, 2u) * (ring_outer - ring_inner);
                 const float fx = cx_mid + std::cos(ang) * rad;
                 const float fz = cz_mid + std::sin(ang) * rad;
-                if (fx < 55.0f || fx > in_hf.world_size_x - 55.0f || fz < 55.0f || fz > in_hf.world_size_z - 55.0f) continue;
+                if (fx < field_border || fx > in_hf.world_size_x - field_border ||
+                    fz < field_border || fz > in_hf.world_size_z - field_border) continue;
                 if (sample_grid(urban_mask.get(), fx, fz) > 0.10f) continue;
                 if (sample_grid(bldg_mask.get(), fx, fz) > 0.05f) continue;
                 if (sample_grid(road_mask.get(), fx, fz) > 0.10f) continue;
@@ -844,10 +1276,10 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
 
                 // Stamp crop_mask + gentle hillside vineyard terracing!
                 const float max_r = std::max(fw, fd) * 0.65f;
-                const int32_t x0 = std::max(0, static_cast<int32_t>(std::floor((fx - max_r) / cell_x)));
-                const int32_t x1 = std::min(static_cast<int32_t>(W) - 1, static_cast<int32_t>(std::ceil((fx + max_r) / cell_x)));
-                const int32_t z0 = std::max(0, static_cast<int32_t>(std::floor((fz - max_r) / cell_z)));
-                const int32_t z1 = std::min(static_cast<int32_t>(H) - 1, static_cast<int32_t>(std::ceil((fz + max_r) / cell_z)));
+                const int32_t x0 = clamp_index(std::floor(static_cast<double>(fx - max_r) / cell_x), 0, last_x);
+                const int32_t x1 = clamp_index(std::ceil(static_cast<double>(fx + max_r) / cell_x), 0, last_x);
+                const int32_t z0 = clamp_index(std::floor(static_cast<double>(fz - max_r) / cell_z), 0, last_z);
+                const int32_t z1 = clamp_index(std::ceil(static_cast<double>(fz + max_r) / cell_z), 0, last_z);
                 for (int32_t gz = z0; gz <= z1; ++gz) {
                     const float wz = static_cast<float>(gz) * cell_z - fz;
                     for (int32_t gx = x0; gx <= x1; ++gx) {
@@ -875,24 +1307,30 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
 
             // 2. High-Voltage Steel Lattice Power Transmission Line sweeping across the rural hills!
             city->power_pylons.clear();
-            const float px_start = 48.0f, px_end = in_hf.world_size_x - 48.0f;
+            // Margins shrink on tiny worlds so the line stays left-to-right and the clamp range never inverts.
+            const float px_margin = std::min(48.0f, in_hf.world_size_x * 0.1f);
+            const float pz_margin = std::min(36.0f, in_hf.world_size_z * 0.25f);
+            const float px_start = px_margin, px_end = in_hf.world_size_x - px_margin;
             const float pz_base = in_hf.world_size_z * 0.87f;
-            const int n_pylons = std::max(4, static_cast<int>((px_end - px_start) / pylon_sp));
+            const int n_pylons = std::clamp(static_cast<int>(std::min((px_end - px_start) / pylon_sp, 4096.0f)), 4, 4096);
             for (int pi = 0; pi <= n_pylons; ++pi) {
                 const float t = static_cast<float>(pi) / static_cast<float>(n_pylons);
                 const float px = px_start + t * (px_end - px_start);
-                const float pz = std::clamp(pz_base - std::sin(t * 3.14159f) * 58.0f, 36.0f, in_hf.world_size_z - 36.0f);
+                const float pz = std::clamp(pz_base - std::sin(t * 3.14159f) * 58.0f, pz_margin, in_hf.world_size_z - pz_margin);
                 if (sample_grid(water_mask.get(), px, pz) > 0.15f) continue;
                 if (sample_grid(bldg_mask.get(), px, pz) > 0.15f) continue;
                 const float py = sample_grid(&heights, px, pz);
                 city->power_pylons.push_back({{px, py, pz}, 0.0f, 22.0f});
             }
+            // Every pylon faces along the line. The last one reuses the direction of the incoming span (it used to
+            // point back at its predecessor, i.e. 180 degrees off the rest of the line).
             for (std::size_t i = 0; i < city->power_pylons.size(); ++i) {
-                const std::size_t nxt = (i + 1 < city->power_pylons.size()) ? (i + 1) : (i > 0 ? i - 1 : 0);
-                if (nxt != i) {
-                    const Vec3f d = city->power_pylons[nxt].pos - city->power_pylons[i].pos;
-                    city->power_pylons[i].yaw_rad = std::atan2(d.x, d.z);
-                }
+                const bool has_next = (i + 1 < city->power_pylons.size());
+                if (!has_next && i == 0) continue;
+                const std::size_t from = has_next ? i : i - 1;
+                const std::size_t to = has_next ? i + 1 : i;
+                const Vec3f d = city->power_pylons[to].pos - city->power_pylons[from].pos;
+                city->power_pylons[i].yaw_rad = std::atan2(d.x, d.z);
             }
 
             // 3. Extract 3D Cliff Waterfalls from steep flow/river drops!
@@ -950,6 +1388,11 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
             res.output.metadata["countryside_fields"] = std::to_string(res.output.city->agricultural_fields.size());
             res.output.metadata["countryside_pylons"] = std::to_string(res.output.city->power_pylons.size());
             res.output.metadata["countryside_waterfalls"] = std::to_string(res.output.city->waterfalls.size());
+            if (res.output.city->agricultural_fields.empty()) {
+                // Explicit, non-fatal diagnosis instead of a silent empty result.
+                res.output.metadata["countryside_note"] =
+                    "no agricultural field could be placed (world too small, too steep, or fully urban / water)";
+            }
             res.ok = true;
             return res;
         },
@@ -973,7 +1416,7 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                 return res;
             }
             const auto& in_hf = *inputs[0].heightfield;
-            auto hcol = resolve_heightfield_cpu(in_hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            auto hcol = required_height(in_hf, ctx, res);
             if (!hcol) return res;
 
             nlohmann::json strokes;
@@ -990,26 +1433,37 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
 
             const uint32_t W = in_hf.width, H = in_hf.height;
             const std::size_t N = static_cast<std::size_t>(W) * H;
-            const float cx = in_hf.cell_size_x(), cz = in_hf.cell_size_z();
+            const float cx = safe_cell(in_hf.cell_size_x()), cz = safe_cell(in_hf.cell_size_z());
+            const int32_t last_x = static_cast<int32_t>(W) - 1;
+            const int32_t last_z = static_cast<int32_t>(H) - 1;
 
             std::vector<float> heights = *hcol;
-            std::vector<float> park_m = in_hf.layer("park_mask") ? *in_hf.layer("park_mask") : std::vector<float>(N, 0.0f);
-            std::vector<float> urban_m = in_hf.layer("urban_mask") ? *in_hf.layer("urban_mask") : std::vector<float>(N, 0.0f);
-            std::vector<float> water_m = in_hf.layer("water_mask") ? *in_hf.layer("water_mask") : std::vector<float>(N, 0.0f);
+            // optional_layer() resolves GPU-resident layers and rejects layers whose size is not W*H, so a stale or
+            // device-only mask can no longer be silently replaced by zeros or indexed out of bounds.
+            auto mask_copy = [&](const char* name) -> std::vector<float> {
+                const auto col = optional_layer(in_hf, name, ctx, &res.pcie_download_bytes);
+                return col ? *col : std::vector<float>(N, 0.0f);
+            };
+            std::vector<float> park_m = mask_copy("park_mask");
+            std::vector<float> urban_m = mask_copy("urban_mask");
+            std::vector<float> water_m = mask_copy("water_mask");
 
             std::size_t applied = 0;
             for (const auto& js : strokes) {
                 if (!js.is_object()) continue;
-                const float sx = js.value("x", in_hf.world_size_x * 0.5f);
-                const float sz = js.value("z", in_hf.world_size_z * 0.5f);
-                const float rad = std::clamp(js.value("radius", 36.0f), 4.0f, 300.0f);
-                const float str = std::clamp(js.value("strength", 1.0f), 0.05f, 5.0f);
-                const std::string zone = js.value("zone", std::string("Park"));
+                // json_f32 / json_str never throw: a stroke such as {"x": "12"} or {"zone": 3} falls back to the
+                // default instead of aborting the whole cook with a nlohmann type_error.
+                const float sx = json_f32(js, "x", in_hf.world_size_x * 0.5f);
+                const float sz = json_f32(js, "z", in_hf.world_size_z * 0.5f);
+                const float rad = std::clamp(json_f32(js, "radius", 36.0f), 4.0f, 300.0f);
+                const float str = std::clamp(json_f32(js, "strength", 1.0f), 0.05f, 5.0f);
+                const std::string zone = json_str(js, "zone", "Park");
+                if (!(std::isfinite(sx) && std::isfinite(sz))) continue;
 
-                const int32_t x0 = std::max(0, static_cast<int32_t>(std::floor((sx - rad) / cx)));
-                const int32_t x1 = std::min(static_cast<int32_t>(W) - 1, static_cast<int32_t>(std::ceil((sx + rad) / cx)));
-                const int32_t z0 = std::max(0, static_cast<int32_t>(std::floor((sz - rad) / cz)));
-                const int32_t z1 = std::min(static_cast<int32_t>(H) - 1, static_cast<int32_t>(std::ceil((sz + rad) / cz)));
+                const int32_t x0 = clamp_index(std::floor(static_cast<double>(sx - rad) / cx), 0, last_x);
+                const int32_t x1 = clamp_index(std::ceil(static_cast<double>(sx + rad) / cx), 0, last_x);
+                const int32_t z0 = clamp_index(std::floor(static_cast<double>(sz - rad) / cz), 0, last_z);
+                const int32_t z1 = clamp_index(std::ceil(static_cast<double>(sz + rad) / cz), 0, last_z);
                 for (int32_t gz = z0; gz <= z1; ++gz) {
                     const float wz = static_cast<float>(gz) * cz;
                     for (int32_t gx = x0; gx <= x1; ++gx) {

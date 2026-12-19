@@ -69,7 +69,7 @@ struct InstancePrototype {
     float footprint_radius = 1.5f;
     float min_scale = 0.8f;
     float max_scale = 1.25f;
-    uint32_t stratum = 0;   // 0=canopy, 1=shrub, 2=ground/rock
+    uint32_t stratum = 0;   // 0=canopy, 1=shrub, 2=ground/rock, 3=modular building kit piece
 };
 
 // SoA lightweight instancing container for millions of foliage, rock, or architectural instances.

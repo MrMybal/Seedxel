@@ -198,25 +198,36 @@ void extract_surface_nets_mesh(const std::vector<float>& field,
         }
     };
 
-    // 2. Connect dual quads across every sign-changing interior grid edge (X, Y, Z)
-    for (uint32_t z = 1; z < cz_n; ++z) {
-        for (uint32_t y = 1; y < cy_n; ++y) {
-            for (uint32_t x = 1; x < cx_n; ++x) {
+    // 2. Connect dual quads across every sign-changing grid edge (X, Y, Z). An edge has four cells around it
+    // as soon as its two transverse coordinates are interior; the coordinate along the edge may start at 0
+    // (skipping those edges left holes wherever the surface met the first grid layer).
+    for (uint32_t z = 0; z < nz; ++z) {
+        const bool in_z = z >= 1u && z < cz_n;
+        for (uint32_t y = 0; y < ny; ++y) {
+            const bool in_y = y >= 1u && y < cy_n;
+            for (uint32_t x = 0; x < nx; ++x) {
+                const bool in_x = x >= 1u && x < cx_n;
                 const float v0 = f_at(x, y, z) - iso;
-                const float vx = f_at(x + 1, y, z) - iso;
-                if ((v0 >= 0.0f) != (vx >= 0.0f)) {
-                    emit_quad(cell_vert[cidx(x, y - 1, z - 1)], cell_vert[cidx(x, y, z - 1)],
-                              cell_vert[cidx(x, y, z)], cell_vert[cidx(x, y - 1, z)], v0 < 0.0f);
+                if (x < cx_n && in_y && in_z) {
+                    const float vx = f_at(x + 1, y, z) - iso;
+                    if ((v0 >= 0.0f) != (vx >= 0.0f)) {
+                        emit_quad(cell_vert[cidx(x, y - 1, z - 1)], cell_vert[cidx(x, y, z - 1)],
+                                  cell_vert[cidx(x, y, z)], cell_vert[cidx(x, y - 1, z)], v0 < 0.0f);
+                    }
                 }
-                const float vy = f_at(x, y + 1, z) - iso;
-                if ((v0 >= 0.0f) != (vy >= 0.0f)) {
-                    emit_quad(cell_vert[cidx(x - 1, y, z - 1)], cell_vert[cidx(x - 1, y, z)],
-                              cell_vert[cidx(x, y, z)], cell_vert[cidx(x, y, z - 1)], v0 < 0.0f);
+                if (y < cy_n && in_x && in_z) {
+                    const float vy = f_at(x, y + 1, z) - iso;
+                    if ((v0 >= 0.0f) != (vy >= 0.0f)) {
+                        emit_quad(cell_vert[cidx(x - 1, y, z - 1)], cell_vert[cidx(x - 1, y, z)],
+                                  cell_vert[cidx(x, y, z)], cell_vert[cidx(x, y, z - 1)], v0 < 0.0f);
+                    }
                 }
-                const float vz = f_at(x, y, z + 1) - iso;
-                if ((v0 >= 0.0f) != (vz >= 0.0f)) {
-                    emit_quad(cell_vert[cidx(x - 1, y - 1, z)], cell_vert[cidx(x, y - 1, z)],
-                              cell_vert[cidx(x, y, z)], cell_vert[cidx(x - 1, y, z)], v0 < 0.0f);
+                if (z < cz_n && in_x && in_y) {
+                    const float vz = f_at(x, y, z + 1) - iso;
+                    if ((v0 >= 0.0f) != (vz >= 0.0f)) {
+                        emit_quad(cell_vert[cidx(x - 1, y - 1, z)], cell_vert[cidx(x, y - 1, z)],
+                                  cell_vert[cidx(x, y, z)], cell_vert[cidx(x - 1, y, z)], v0 < 0.0f);
+                    }
                 }
             }
         }
@@ -259,7 +270,7 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
     reg.register_op({
         "rig.populate_smart_objects",
         "Simulation",
-        "Builds a topologically-sorted CyKine humanoid skeleton (with CyNSD neural skinning metadata) and poses articulated characters onto city Navigation Smart Objects.",
+        "Poses articulated box characters (walk-cycle or seated) onto city Navigation Smart Objects. The 8-bone humanoid hierarchy is built and validated through CyKine when available; CyNSD is only probed (its settings are instantiated), it does not skin the output mesh.",
         1,
         1,
         {
@@ -341,11 +352,12 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
     reg.register_op({
         "sim.neural_cloth",
         "Simulation",
-        "Runs a real multi-step XPBD cloth physics solver (structural, shear & bending constraints, aerodynamic turbulent wind drag/lift, building wall & ground collisions, optional tearing) with CyNCH CSR topology.",
+        "Runs a multi-step XPBD cloth solver on facade banners (structural, shear & bending constraints, gusty world-space wind drag, building wall & ground collisions, optional tearing that opens the mesh). The vertex-triangle adjacency of the result is checked through CyNCH when available.",
         1,
         1,
         {
             {"wind_speed_ms", "Wind Speed (m/s)", "Ambient wind speed driving aerodynamic cloth drag/lift", 8.5},
+            {"wind_dir_deg", "Wind Direction (deg)", "World direction the wind blows towards, from +X turning to +Z; the same for every building", 35.0},
             {"sim_steps", "XPBD Sim Frames", "Number of 60Hz XPBD simulation frames", int64_t{36}},
             {"substeps", "XPBD Substeps", "Constraint projection substeps per frame", int64_t{4}},
             {"tear_strain", "Tear Strain Threshold", "Optional stretch ratio causing cloth tearing (0 = disabled)", 0.0},
@@ -358,6 +370,8 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
                 return res;
             }
             const float wind = static_cast<float>(std::clamp(param_f64(node, "wind_speed_ms", 8.5), 0.0, 45.0));
+            const float wind_dir = static_cast<float>(std::clamp(param_f64(node, "wind_dir_deg", 35.0), -3600.0, 3600.0)) * kPi / 180.0f;
+            const float wind_dx = std::cos(wind_dir), wind_dz = std::sin(wind_dir);
             const int sim_steps = static_cast<int>(std::clamp<int64_t>(param_i64(node, "sim_steps", 36), 1, 240));
             const int substeps = static_cast<int>(std::clamp<int64_t>(param_i64(node, "substeps", 4), 1, 12));
             const float tear_thresh = static_cast<float>(std::max(0.0, param_f64(node, "tear_strain", 0.0)));
@@ -377,6 +391,7 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
             float max_disp = 0.0f;
             std::size_t total_constraints_solved = 0;
             std::size_t torn_seams = 0;
+            std::size_t torn_triangles = 0;
             const float dt_sub = (1.0f / 60.0f) / static_cast<float>(substeps);
 
             for (std::size_t bi = 0; bi < nb; ++bi) {
@@ -384,6 +399,9 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
                 const float banner_w = 1.4f, banner_h = 3.0f;
                 const float attach_y = std::min(static_cast<float>(b.floors) * b.floor_height_m - 0.5f, 6.5f);
                 const float wall_z = b.depth_m * 0.5f + 0.16f;
+                // The wind is one world-space field: bring it into this building's frame (inverse of the
+                // yaw rotation of BuildingSpec::local_to_world) so banners on opposite facades lean the same way.
+                const float b_cos = std::cos(b.yaw_rad), b_sin = std::sin(b.yaw_rad);
 
                 std::vector<Vec3f> x(kVertsPer), prev_x(kVertsPer), rest_x(kVertsPer), vel(kVertsPer, {0, 0, 0});
                 std::vector<float> inv_m(kVertsPer, 1.0f);
@@ -429,7 +447,12 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
                             prev_x[vi] = x[vi];
                             const float gust = 1.0f + 0.45f * std::sin(sim_t * 4.2f + x[vi].y * 1.3f + static_cast<float>(bi));
                             const float swirl = std::cos(sim_t * 3.1f + x[vi].x * 2.2f + static_cast<float>(bi) * 0.7f);
-                            const Vec3f wind_v{wind * 0.35f * swirl, wind * 0.12f * std::sin(sim_t * 5.0f + x[vi].y), wind * gust};
+                            // Mean flow along the wind direction, turbulence across it.
+                            const float world_wx = wind * (gust * wind_dx - 0.35f * swirl * wind_dz);
+                            const float world_wz = wind * (gust * wind_dz + 0.35f * swirl * wind_dx);
+                            const Vec3f wind_v{world_wx * b_cos + world_wz * b_sin,
+                                               wind * 0.12f * std::sin(sim_t * 5.0f + x[vi].y),
+                                               -world_wx * b_sin + world_wz * b_cos};
                             const Vec3f rel_v = wind_v - vel[vi];
                             const Vec3f acc = Vec3f{0.0f, -9.81f, 0.0f} + rel_v * (0.42f * std::min(20.0f, len3(rel_v)) * 0.14f);
                             vel[vi] = (vel[vi] + acc * dt_sub) * 0.992f;
@@ -478,12 +501,31 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
                         uv->push_back({ut, vt});
                     }
                 }
+                // A torn seam must open the surface: drop every triangle that has a broken edge.
+                std::unordered_set<uint64_t> broken_edges;
+                for (const auto& c : cons) {
+                    if (!c.broken) continue;
+                    const uint32_t lo = std::min(c.a, c.b), hi = std::max(c.a, c.b);
+                    broken_edges.insert((static_cast<uint64_t>(lo) << 32) | hi);
+                }
+                auto edge_torn = [&](uint32_t va, uint32_t vb) -> bool {
+                    if (broken_edges.empty()) return false;
+                    const uint32_t lo = std::min(va, vb), hi = std::max(va, vb);
+                    return broken_edges.count((static_cast<uint64_t>(lo) << 32) | hi) != 0u;
+                };
+                auto emit_tri = [&](uint32_t la, uint32_t lb, uint32_t lc) {
+                    if (edge_torn(la, lb) || edge_torn(lb, lc) || edge_torn(lc, la)) {
+                        ++torn_triangles;
+                        return;
+                    }
+                    idx->push_back(base_v + la); idx->push_back(base_v + lb); idx->push_back(base_v + lc);
+                };
                 for (uint32_t r = 0; r < kRows; ++r) {
                     for (uint32_t c = 0; c < kCols; ++c) {
-                        const uint32_t a = base_v + r * kStride + c;
+                        const uint32_t a = r * kStride + c;
                         const uint32_t d = a + kStride;
-                        idx->push_back(a); idx->push_back(d); idx->push_back(a + 1);
-                        idx->push_back(a + 1); idx->push_back(d); idx->push_back(d + 1);
+                        emit_tri(a, d, a + 1);
+                        emit_tri(a + 1, d, d + 1);
                     }
                 }
             }
@@ -510,6 +552,7 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
             res.output.metadata["cloth_constraints_solved"] = std::to_string(total_constraints_solved);
             res.output.metadata["cloth_max_displacement_m"] = std::to_string(max_disp);
             res.output.metadata["cloth_torn_seams"] = std::to_string(torn_seams);
+            res.output.metadata["cloth_torn_triangles"] = std::to_string(torn_triangles);
             res.output.metadata["used_cynch"] = used_cynch ? "true" : "false";
             res.ok = true;
             return res;
@@ -521,7 +564,7 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
     reg.register_op({
         "sim.neural_fluid",
         "Simulation",
-        "Runs a mass-conserving 2.5D Shallow-Water Equations (Virtual Pipe) hydraulic fluid solver over terrain & urban building obstacles (river_flow, dam_break, coastal_flood) coupled with CyNFS MAC-grid Poisson setup.",
+        "Runs a volume-conserving 2.5D shallow-water (virtual pipe) solver over terrain and building obstacles (river_flow, dam_break, coastal_flood) with a CFL-limited time step and Manning friction. When CyNFS is available it also reports the fluid-cell count of a coarse 3D MAC discretisation of the flooded region (diagnostic only).",
         1,
         1,
         {
@@ -529,6 +572,7 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
             {"sim_steps", "Shallow-Water Steps", "Number of hydraulic time steps (10..300)", int64_t{64}},
             {"sim_res", "Solver Grid Resolution", "2.5D simulation grid resolution (64..256)", int64_t{128}},
             {"grid_res", "3D CyNFS MAC Grid", "CyNFS 3D MAC grid resolution per axis (8..32)", int64_t{16}},
+            {"boundary", "Domain Boundary", "closed: walls at the map edge, water volume is conserved; open: water leaves at the map edge (reported in metadata)", std::string("closed")},
         },
         [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
             OpResult res;
@@ -539,20 +583,40 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
             const auto& hf = *inputs[0].heightfield;
             auto hcol = resolve_heightfield_cpu(hf, "height", ctx, &res.pcie_download_bytes, &res.error);
             if (!hcol) return res;
-            auto water_col = hf.layer("water_mask");
-            auto wdepth_col = hf.layer("water_depth");
-            auto bldg_col = hf.layer("building_mask");
+            const std::size_t native_count = static_cast<std::size_t>(hf.width) * hf.height;
+            if (hf.width < 2u || hf.height < 2u || hcol->size() != native_count) {
+                res.error = "sim.neural_fluid: heightfield is too small or its height layer has the wrong size";
+                return res;
+            }
+            // Optional input layers may only exist in VRAM: fetch them through the hybrid accessor.
+            auto cpu_layer = [&](const char* name) -> FloatColumnPtr {
+                if (!hf.hybrid_layer(name)) return nullptr;
+                auto col = resolve_heightfield_cpu(hf, name, ctx, &res.pcie_download_bytes);
+                return (col && col->size() == native_count) ? col : nullptr;
+            };
+            auto water_col = cpu_layer("water_mask");
+            auto wdepth_col = cpu_layer("water_depth");
+            auto bldg_col = cpu_layer("building_mask");
 
             const std::string scenario = param_str(node, "scenario", "river_flow");
+            const std::string boundary = param_str(node, "boundary", "closed");
+            if (scenario != "river_flow" && scenario != "dam_break" && scenario != "coastal_flood") {
+                res.error = "sim.neural_fluid: unknown scenario '" + scenario + "' (river_flow, dam_break, coastal_flood)";
+                return res;
+            }
+            if (boundary != "closed" && boundary != "open") {
+                res.error = "sim.neural_fluid: unknown boundary '" + boundary + "' (closed, open)";
+                return res;
+            }
+            const bool open_boundary = (boundary == "open");
             const int sim_steps = static_cast<int>(std::clamp<int64_t>(param_i64(node, "sim_steps", 64), 4, 400));
             const uint32_t S = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "sim_res", 128), 32, 256));
             const uint32_t gres = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "grid_res", 16), 8, 32));
 
-            // 1. Initialize 2.5D Shallow-Water Virtual-Pipe grid on SxS domain (impermeable walls on buildings!)
+            // 1. Initialize the 2.5D shallow-water grid on an SxS domain (buildings are raised beds: walls).
             const std::size_t SN = static_cast<std::size_t>(S) * S;
-            const float dx = hf.world_size_x / static_cast<float>(S - 1u);
-            const float dz = hf.world_size_z / static_cast<float>(S - 1u);
-            const float pipe_len = std::max(1.0f, 0.5f * (dx + dz));
+            const float dx = std::max(1e-3f, hf.world_size_x / static_cast<float>(S - 1u));
+            const float dz = std::max(1e-3f, hf.world_size_z / static_cast<float>(S - 1u));
             const float cell_area = dx * dz;
 
             std::vector<float> terr(SN, 0.0f), depth(SN, 0.0f);
@@ -571,6 +635,7 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
                     h_max = std::max(h_max, h);
                     const bool is_bldg = bldg_col && ((*bldg_col)[src] > 0.45f);
                     terr[dst] = h + (is_bldg ? 24.0f : 0.0f); // Buildings act as solid hydraulic barriers!
+                    if (is_bldg) continue;
                     if (wdepth_col && (*wdepth_col)[src] > 0.01f) depth[dst] = (*wdepth_col)[src];
                     else if (water_col && (*water_col)[src] > 0.1f) depth[dst] = (*water_col)[src] * 2.2f;
                 }
@@ -588,9 +653,14 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
                     }
                 }
             } else if (scenario == "coastal_flood") {
+                // A surge is released over the sea: every cell below the shoreline starts with its water
+                // surface at the surge level, the land above the shoreline starts dry and is flooded by the
+                // solver. (Filling everything below the surge level at once is already the hydrostatic
+                // equilibrium: nothing would move.)
+                const float shore_level = h_min + h_span * 0.22f;
                 const float surge_level = h_min + h_span * 0.34f;
                 for (std::size_t i = 0; i < SN; ++i) {
-                    if (terr[i] < surge_level) depth[i] = std::max(depth[i], surge_level - terr[i]);
+                    if (terr[i] < shore_level) depth[i] = std::max(depth[i], surge_level - terr[i]);
                 }
             } else {
                 // river_flow: ensure headwater sources feed upper gullies
@@ -604,53 +674,121 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
                 }
             }
 
-            // 2. Mass-conserving Virtual-Pipe Shallow-Water Equations integration!
-            const float dt = 0.22f;
+            double initial_volume = 0.0;
+            for (std::size_t i = 0; i < SN; ++i) initial_volume += static_cast<double>(depth[i]) * cell_area;
+
+            // 2. Virtual-pipe shallow-water integration.
+            //    - Every cell owns four outflow pipes (m^3/s). A pipe accelerates under the water-surface
+            //      difference through a cross-section of (face width x donor depth), which gives the
+            //      shallow-water wave speed sqrt(g d), and is slowed by Manning bed friction (implicit).
+            //      The model has no momentum advection, so on very steep beds nothing but friction would
+            //      bound the speed: flow is capped at a Froude number of 2.5, about where real torrents
+            //      break into roll waves and hydraulic jumps.
+            //    - The step is limited by the CFL condition of the fastest wave on the grid, so the solver
+            //      stays stable whatever the cell size; sim_steps steps therefore cover less simulated time
+            //      on fine grids (reported as fluid_sim_time_s).
+            //    - Outflow is scaled so that a cell never gives more water than it holds, and every cell,
+            //      border included, is updated from the same fluxes: volume is conserved exactly. With an
+            //      open boundary the water crossing the map edge is removed and accounted for.
             const float g_grav = 9.81f;
-            const float pipe_area = pipe_len * 0.85f;
-            const float flux_coeff = dt * pipe_area * g_grav / pipe_len;
-            const float damp = 0.965f;
+            const float manning_n2 = 0.05f * 0.05f;   // rough natural terrain
+            const float froude_max = 2.5f;
+            const float dt_max = 0.22f;
+            const float cfl = 0.45f;
+            const float min_cell = std::min(dx, dz);
+            constexpr float kDry = 1e-5f;
+            double outflow_volume = 0.0;
+            double sim_time = 0.0;
+            std::vector<float> depth_prev(SN, 0.0f);
+
+            auto pipe_flux = [&](float f_prev, float d_donor, float surface_drop, float face_w, float len, float dt) -> float {
+                const float area = face_w * d_donor;
+                float fn = f_prev + dt * g_grav * area * surface_drop / len;
+                if (fn <= 0.0f || area <= 0.0f) return 0.0f;
+                const float u = fn / area;
+                fn /= 1.0f + dt * g_grav * manning_n2 * u / std::pow(d_donor, 4.0f / 3.0f);
+                return std::min(fn, area * froude_max * std::sqrt(g_grav * d_donor));
+            };
 
             for (int step = 0; step < sim_steps; ++step) {
-                // Step A: Update 4-way outflow pipe fluxes from hydrostatic surface gradient + mass-conservation scaling K
-                for (uint32_t y = 1; y + 1 < S; ++y) {
-                    for (uint32_t x = 1; x + 1 < S; ++x) {
+                float max_wave = 0.0f;
+                for (std::size_t i = 0; i < SN; ++i) {
+                    if (depth[i] > kDry) max_wave = std::max(max_wave, speed[i] + std::sqrt(g_grav * depth[i]));
+                }
+                const float dt = (max_wave > 0.0f) ? std::min(dt_max, cfl * min_cell / max_wave) : dt_max;
+                sim_time += dt;
+
+                // Step A: outflow pipe fluxes of every cell from the previous depths.
+                for (uint32_t y = 0; y < S; ++y) {
+                    for (uint32_t x = 0; x < S; ++x) {
                         const std::size_t i = static_cast<std::size_t>(y) * S + x;
-                        if (depth[i] < 1e-4f) { fL[i] = fR[i] = fT[i] = fB[i] = 0.0f; continue; }
-                        const float Hc = terr[i] + depth[i];
-                        fL[i] = std::max(0.0f, fL[i] * damp + flux_coeff * (Hc - (terr[i - 1] + depth[i - 1])));
-                        fR[i] = std::max(0.0f, fR[i] * damp + flux_coeff * (Hc - (terr[i + 1] + depth[i + 1])));
-                        fT[i] = std::max(0.0f, fT[i] * damp + flux_coeff * (Hc - (terr[i - S] + depth[i - S])));
-                        fB[i] = std::max(0.0f, fB[i] * damp + flux_coeff * (Hc - (terr[i + S] + depth[i + S])));
+                        const float d = depth[i];
+                        if (d < kDry) { fL[i] = fR[i] = fT[i] = fB[i] = 0.0f; continue; }
+                        const float Hc = terr[i] + d;
+                        // Outside the map: a wall (no pipe), or a free outfall at bed level when open.
+                        auto drop_to = [&](bool inside, std::size_t j) -> float {
+                            return inside ? (Hc - (terr[j] + depth[j])) : d;
+                        };
+                        const bool has_l = x > 0u, has_r = x + 1u < S, has_t = y > 0u, has_b = y + 1u < S;
+                        fL[i] = (has_l || open_boundary) ? pipe_flux(fL[i], d, drop_to(has_l, has_l ? i - 1 : i), dz, dx, dt) : 0.0f;
+                        fR[i] = (has_r || open_boundary) ? pipe_flux(fR[i], d, drop_to(has_r, has_r ? i + 1 : i), dz, dx, dt) : 0.0f;
+                        fT[i] = (has_t || open_boundary) ? pipe_flux(fT[i], d, drop_to(has_t, has_t ? i - S : i), dx, dz, dt) : 0.0f;
+                        fB[i] = (has_b || open_boundary) ? pipe_flux(fB[i], d, drop_to(has_b, has_b ? i + S : i), dx, dz, dt) : 0.0f;
 
                         const float out_sum = fL[i] + fR[i] + fT[i] + fB[i];
-                        if (out_sum > 1e-6f) {
-                            const float K = std::min(1.0f, (depth[i] * cell_area) / (out_sum * dt));
+                        if (out_sum > 0.0f) {
+                            const float K = std::min(1.0f, (d * cell_area) / (out_sum * dt));
                             fL[i] *= K; fR[i] *= K; fT[i] *= K; fB[i] *= K;
                         }
                     }
                 }
-                // Step B: Update water depth & physical velocity field from net pipe flux
-                for (uint32_t y = 1; y + 1 < S; ++y) {
-                    for (uint32_t x = 1; x + 1 < S; ++x) {
+                // Step B: depth and velocity of every cell from the net pipe flux.
+                depth_prev = depth;
+                for (uint32_t y = 0; y < S; ++y) {
+                    for (uint32_t x = 0; x < S; ++x) {
                         const std::size_t i = static_cast<std::size_t>(y) * S + x;
-                        const float in_f = fR[i - 1] + fL[i + 1] + fB[i - S] + fT[i + S];
+                        const bool has_l = x > 0u, has_r = x + 1u < S, has_t = y > 0u, has_b = y + 1u < S;
+                        const float in_l = has_l ? fR[i - 1] : 0.0f;
+                        const float in_r = has_r ? fL[i + 1] : 0.0f;
+                        const float in_t = has_t ? fB[i - S] : 0.0f;
+                        const float in_b = has_b ? fT[i + S] : 0.0f;
+                        const float in_f = in_l + in_r + in_t + in_b;
                         const float out_f = fL[i] + fR[i] + fT[i] + fB[i];
+                        if (open_boundary) {
+                            const float leaving = (has_l ? 0.0f : fL[i]) + (has_r ? 0.0f : fR[i]) +
+                                                  (has_t ? 0.0f : fT[i]) + (has_b ? 0.0f : fB[i]);
+                            outflow_volume += static_cast<double>(leaving) * dt;
+                        }
                         const float d_prev = depth[i];
                         const float d_new = std::max(0.0f, d_prev + (in_f - out_f) * dt / cell_area);
                         depth[i] = d_new;
 
-                        const float d_avg = std::max(0.15f, 0.5f * (d_prev + d_new));
-                        const float qx = 0.5f * ((fR[i - 1] - fL[i]) + (fR[i] - fL[i + 1]));
-                        const float qz = 0.5f * ((fB[i - S] - fT[i]) + (fB[i] - fT[i + S]));
-                        vel_x[i] = std::clamp(qx / (pipe_len * d_avg), -30.0f, 30.0f);
-                        vel_z[i] = std::clamp(qz / (pipe_len * d_avg), -30.0f, 30.0f);
-                        speed[i] = std::sqrt(vel_x[i] * vel_x[i] + vel_z[i] * vel_z[i]);
+                        // Cell velocity: mean of the water velocity through its two faces on each axis. A
+                        // pipe moves water at flux / (face width x donor depth); dividing the net flux by
+                        // this cell's own depth instead would report dx/dt at every wetting front.
+                        auto pipe_speed = [&](float flux, std::size_t donor, float face_w) -> float {
+                            const float dd = depth_prev[donor];
+                            return (flux > 0.0f && dd > kDry) ? flux / (face_w * dd) : 0.0f;
+                        };
+                        const float u_left = (has_l ? pipe_speed(in_l, i - 1, dz) : 0.0f) - pipe_speed(fL[i], i, dz);
+                        const float u_right = pipe_speed(fR[i], i, dz) - (has_r ? pipe_speed(in_r, i + 1, dz) : 0.0f);
+                        const float w_top = (has_t ? pipe_speed(in_t, i - S, dx) : 0.0f) - pipe_speed(fT[i], i, dx);
+                        const float w_bottom = pipe_speed(fB[i], i, dx) - (has_b ? pipe_speed(in_b, i + S, dx) : 0.0f);
+                        vel_x[i] = 0.5f * (u_left + u_right);
+                        vel_z[i] = 0.5f * (w_top + w_bottom);
+                        speed[i] = (d_new > kDry) ? std::sqrt(vel_x[i] * vel_x[i] + vel_z[i] * vel_z[i]) : 0.0f;
                         // Whitewater foam accumulates at fast cascades & hydraulic jumps (flux convergence!)
                         const float conv = std::max(0.0f, (in_f - out_f) / std::max(1.0f, cell_area));
                         foam_s[i] = std::clamp(foam_s[i] * 0.94f + (speed[i] * 0.08f + conv * 0.6f) * (d_new > 0.08f ? 1.0f : 0.0f), 0.0f, 1.0f);
                     }
                 }
+            }
+
+            double final_volume = 0.0;
+            float sim_max_speed = 0.0f;
+            for (std::size_t i = 0; i < SN; ++i) {
+                final_volume += static_cast<double>(depth[i]) * cell_area;
+                if (depth[i] > 0.02f) sim_max_speed = std::max(sim_max_speed, speed[i]);
             }
 
             // 3. CyNFS 3D MAC-grid obstacle + Poisson system coupling
@@ -698,10 +836,7 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
                        (grid[static_cast<std::size_t>(y1) * S + x0] * (1.0f - tx) + grid[static_cast<std::size_t>(y1) * S + x1] * tx) * ty;
             };
 
-            double total_vol = 0.0;
-            float max_spd = 0.0f;
             std::size_t wet_cells = 0;
-            const float native_cell_area = hf.cell_size_x() * hf.cell_size_z();
             for (uint32_t y = 0; y < H; ++y) {
                 const float v = static_cast<float>(y) / static_cast<float>(H - 1u);
                 for (uint32_t x = 0; x < W; ++x) {
@@ -715,8 +850,7 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
                     out_vz[idx] = bilerp(vel_z, u, v);
                     out_spd[idx] = bilerp(speed, u, v);
                     out_foam[idx] = bilerp(foam_s, u, v);
-                    if (d > 0.08f) { ++wet_cells; total_vol += static_cast<double>(d) * native_cell_area; }
-                    if (out_spd[idx] > max_spd) max_spd = out_spd[idx];
+                    if (d > 0.08f) ++wet_cells;
                 }
             }
 
@@ -734,8 +868,13 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
             res.output.metadata["used_cynfs"] = used_cynfs ? "true" : "false";
             res.output.metadata["fluid_scenario"] = scenario;
             res.output.metadata["shallow_water_steps"] = std::to_string(sim_steps);
-            res.output.metadata["fluid_total_volume_m3"] = std::to_string(total_vol);
-            res.output.metadata["fluid_max_speed_ms"] = std::to_string(max_spd);
+            // Volumes are measured on the solver grid (the upsampled layers are a display resampling).
+            res.output.metadata["fluid_boundary"] = boundary;
+            res.output.metadata["fluid_initial_volume_m3"] = std::to_string(initial_volume);
+            res.output.metadata["fluid_total_volume_m3"] = std::to_string(final_volume);
+            res.output.metadata["fluid_boundary_outflow_m3"] = std::to_string(outflow_volume);
+            res.output.metadata["fluid_sim_time_s"] = std::to_string(sim_time);
+            res.output.metadata["fluid_max_speed_ms"] = std::to_string(sim_max_speed);
             res.output.metadata["fluid_wet_cells"] = std::to_string(wet_cells);
             res.ok = true;
             return res;
@@ -747,7 +886,7 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
     reg.register_op({
         "sim.fluid_3d_eulerian",
         "Simulation",
-        "Runs a full 3D Eulerian Navier-Stokes Stable Fluids solver (Semi-Lagrangian advection, vorticity confinement, divergence-free Gauss-Seidel Poisson projection) and extracts a smooth 3D liquid/smoke PolyMesh via Surface Nets.",
+        "Runs a 3D Eulerian Stable Fluids solver (semi-Lagrangian advection, vorticity confinement, SOR pressure projection that removes the central-difference divergence) and extracts a smooth 3D liquid/smoke PolyMesh via Surface Nets. Sources scale with the grid, so grid_res changes the detail, not the motion.",
         0,
         1,
         {
@@ -792,6 +931,16 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
 
             const float dt = 0.08f;
             float div_before = 0.0f, div_after = 0.0f, max_spd = 0.0f;
+            // Velocities are stored in cells per second. Every source speed, acceleration and length is
+            // authored for the 36-cell reference grid and scaled with the resolution, so the flow covers
+            // the same fraction of the domain whatever grid_res is.
+            const float gs = static_cast<float>(N - 1u) / 35.0f;
+            const uint32_t smoke_y0 = std::max(1u, static_cast<uint32_t>(std::lround(2.0f * gs)));
+            const uint32_t smoke_y1 = std::max(smoke_y0 + 1u, static_cast<uint32_t>(std::lround(5.0f * gs)));
+            const uint32_t jet_y1 = std::max(2u, static_cast<uint32_t>(std::lround(4.0f * gs)));
+            // Over-relaxation tuned for the pressure sub-lattices (N/2 cells across).
+            const float sor_omega = 2.0f / (1.0f + std::sin(kPi / std::max(4.0f, static_cast<float>(N) * 0.5f)));
+            auto interior = [&](uint32_t c) -> bool { return c >= 1u && c + 1u < N; };
 
             // Seed initial liquid blob when in liquid_splash mode
             if (mode == "liquid_splash") {
@@ -816,27 +965,27 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
                             const float r2 = (x - cx) * (x - cx) + (z - cz) * (z - cz);
                             if (mode == "smoke_plume") {
                                 const float noz_r = N * 0.13f;
-                                if (y >= 2 && y <= 5 && r2 < noz_r * noz_r) {
+                                if (y >= smoke_y0 && y <= smoke_y1 && r2 < noz_r * noz_r) {
                                     phi[i] = 1.0f;
-                                    v[i] = std::max(v[i], 9.2f);
-                                    const float ang = static_cast<float>(st) * 0.42f + static_cast<float>(y) * 0.6f;
-                                    u[i] += 2.2f * std::sin(ang) * dt;
-                                    w[i] += 2.2f * std::cos(ang * 1.15f) * dt;
+                                    v[i] = std::max(v[i], 9.2f * gs);
+                                    const float ang = static_cast<float>(st) * 0.42f + (static_cast<float>(y) / gs) * 0.6f;
+                                    u[i] += 2.2f * gs * std::sin(ang) * dt;
+                                    w[i] += 2.2f * gs * std::cos(ang * 1.15f) * dt;
                                 }
                                 // Thermal buoyancy + upper-level crosswind curl so the plume blooms into a turbulent mushroom cap!
-                                v[i] += 6.2f * phi[i] * dt;
+                                v[i] += 6.2f * gs * phi[i] * dt;
                                 if (y > N / 2u) {
-                                    u[i] += 1.6f * phi[i] * std::sin(static_cast<float>(z) * 0.35f + static_cast<float>(st) * 0.2f) * dt;
-                                    w[i] += 1.4f * phi[i] * std::cos(static_cast<float>(x) * 0.35f - static_cast<float>(st) * 0.17f) * dt;
+                                    u[i] += 1.6f * gs * phi[i] * std::sin((static_cast<float>(z) / gs) * 0.35f + static_cast<float>(st) * 0.2f) * dt;
+                                    w[i] += 1.4f * gs * phi[i] * std::cos((static_cast<float>(x) / gs) * 0.35f - static_cast<float>(st) * 0.17f) * dt;
                                 }
                             } else if (mode == "fountain_jet") {
-                                if (y >= 1 && y <= 4 && r2 < (N * 0.10f) * (N * 0.10f)) {
+                                if (y >= 1 && y <= jet_y1 && r2 < (N * 0.10f) * (N * 0.10f)) {
                                     phi[i] = 1.0f;
-                                    v[i] = 11.5f;
+                                    v[i] = 11.5f * gs;
                                 }
-                                v[i] -= 3.8f * phi[i] * dt; // Gravity pullback into parabolic fountain arc!
+                                v[i] -= 3.8f * gs * phi[i] * dt; // Gravity pullback into parabolic fountain arc!
                             } else { // liquid_splash
-                                v[i] -= 4.2f * phi[i] * dt;
+                                v[i] -= 4.2f * gs * phi[i] * dt;
                             }
                         }
                     }
@@ -877,29 +1026,43 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
                     }
                 }
 
-                // 3. Divergence-Free Pressure Projection (20-iter Gauss-Seidel Poisson solve enforcing div(u) = 0!)
+                // 3. Pressure projection.
+                // Velocities are collocated and both the divergence and the pressure gradient use central
+                // differences, so the Laplacian that makes the projection exact is the product of those two
+                // operators: it couples a cell with the cells two steps away (masked next to the walls, whose
+                // velocity stays 0). Solving that system drives the central-difference divergence to zero; the
+                // compact 7-point Laplacian only gives an approximate projection, however many sweeps it gets.
                 div_before = 0.0f;
                 for (uint32_t z = 1; z + 1 < N; ++z) {
                     for (uint32_t y = 1; y + 1 < N; ++y) {
                         for (uint32_t x = 1; x + 1 < N; ++x) {
                             const std::size_t i = id(x, y, z);
-                            const float d = -0.5f * ((u[id(x + 1, y, z)] - u[id(x - 1, y, z)]) +
-                                                     (v[id(x, y + 1, z)] - v[id(x, y - 1, z)]) +
-                                                     (w[id(x, y, z + 1)] - w[id(x, y, z - 1)]));
+                            const float d = 0.5f * ((u[id(x + 1, y, z)] - u[id(x - 1, y, z)]) +
+                                                    (v[id(x, y + 1, z)] - v[id(x, y - 1, z)]) +
+                                                    (w[id(x, y, z + 1)] - w[id(x, y, z - 1)]));
                             div[i] = d;
                             prs[i] = 0.0f;
                             div_before = std::max(div_before, std::abs(d));
                         }
                     }
                 }
-                for (int it = 0; it < 20; ++it) {
+                for (int it = 0; it < 80; ++it) {
                     for (uint32_t z = 1; z + 1 < N; ++z) {
                         for (uint32_t y = 1; y + 1 < N; ++y) {
                             for (uint32_t x = 1; x + 1 < N; ++x) {
                                 const std::size_t i = id(x, y, z);
-                                prs[i] = (div[i] + prs[id(x - 1, y, z)] + prs[id(x + 1, y, z)] +
-                                          prs[id(x, y - 1, z)] + prs[id(x, y + 1, z)] +
-                                          prs[id(x, y, z - 1)] + prs[id(x, y, z + 1)]) / 6.0f;
+                                float sum = 0.0f;
+                                float cnt = 0.0f;
+                                // A neighbour two cells away takes part when the cell in between is fluid.
+                                if (interior(x + 1u)) { sum += prs[id(x + 2, y, z)]; cnt += 1.0f; }
+                                if (interior(x - 1u)) { sum += prs[id(x - 2, y, z)]; cnt += 1.0f; }
+                                if (interior(y + 1u)) { sum += prs[id(x, y + 2, z)]; cnt += 1.0f; }
+                                if (interior(y - 1u)) { sum += prs[id(x, y - 2, z)]; cnt += 1.0f; }
+                                if (interior(z + 1u)) { sum += prs[id(x, y, z + 2)]; cnt += 1.0f; }
+                                if (interior(z - 1u)) { sum += prs[id(x, y, z - 2)]; cnt += 1.0f; }
+                                if (cnt <= 0.0f) continue;
+                                const float gs_value = (sum - 4.0f * div[i]) / cnt;
+                                prs[i] += sor_omega * (gs_value - prs[i]);
                             }
                         }
                     }
@@ -974,7 +1137,8 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
             res.output.metadata["fluid3d_mode"] = mode;
             res.output.metadata["fluid3d_steps"] = std::to_string(steps);
             res.output.metadata["fluid3d_grid"] = std::to_string(N);
-            res.output.metadata["fluid3d_max_speed"] = std::to_string(max_spd);
+            res.output.metadata["fluid3d_max_speed"] = std::to_string(max_spd);          // grid cells per second
+            res.output.metadata["fluid3d_max_speed_ms"] = std::to_string(max_spd * cell_m); // metres per second
             res.output.metadata["fluid3d_divergence_before"] = std::to_string(div_before);
             res.output.metadata["fluid3d_divergence_after"] = std::to_string(div_after);
             res.output.metadata["fluid3d_mesh_tris"] = std::to_string(res.output.mesh->triangle_count());
@@ -989,7 +1153,7 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
     reg.register_op({
         "sim.neural_softbody",
         "Simulation",
-        "Runs a multi-step XPBD elastic soft-body solver (structural edge constraints, volume-preserving shape matching, gravity drop/bounce, wind impulse, and per-vertex CyNSB collider contact) on any PolyMesh.",
+        "Runs a multi-step XPBD elastic soft-body solver on any PolyMesh: coincident vertices are welded first (so triangle soups hold together), then structural edge constraints, rotation-aware shape matching, gravity drop/bounce, wind impulse and per-vertex ground contact (through the CyNSB plane collider when available).",
         1,
         1,
         {
@@ -1010,34 +1174,78 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
             const int sim_steps = static_cast<int>(std::clamp<int64_t>(param_i64(node, "sim_steps", 36), 1, 200));
 
             const auto& in_p = *inputs[0].mesh->positions;
-            const std::size_t nv = in_p.size();
-            float min_y = in_p[0].y;
+            const std::size_t nv_in = in_p.size();
+            Vec3f bmin = in_p[0], bmax = in_p[0];
+            for (const auto& v : in_p) {
+                if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+                    res.error = "sim.neural_softbody: input mesh has non-finite vertex positions";
+                    return res;
+                }
+                bmin = {std::min(bmin.x, v.x), std::min(bmin.y, v.y), std::min(bmin.z, v.z)};
+                bmax = {std::max(bmax.x, v.x), std::max(bmax.y, v.y), std::max(bmax.z, v.z)};
+            }
+            const float min_y = bmin.y;
+
+            // Weld coincident vertices. Meshes that duplicate vertices per face (flat-shaded boxes, marching
+            // output) would otherwise get constraints that never link one triangle to the next: every
+            // triangle would be its own body. The representative is the first vertex at a position, so the
+            // result does not depend on hash iteration order.
+            std::vector<uint32_t> weld(nv_in, 0u);
+            std::vector<Vec3f> rest_p;
+            {
+                const float diag = len3(bmax - bmin);
+                const float inv_eps = 1.0f / std::max(1e-7f, diag * 1e-5f);
+                std::unordered_map<uint64_t, uint32_t> first_at;
+                first_at.reserve(nv_in);
+                rest_p.reserve(nv_in);
+                for (std::size_t i = 0; i < nv_in; ++i) {
+                    // Each axis quantizes to at most ~1e5 steps: 21 bits per axis.
+                    const uint64_t qx = static_cast<uint64_t>(std::llround((in_p[i].x - bmin.x) * inv_eps)) & 0x1FFFFFu;
+                    const uint64_t qy = static_cast<uint64_t>(std::llround((in_p[i].y - bmin.y) * inv_eps)) & 0x1FFFFFu;
+                    const uint64_t qz = static_cast<uint64_t>(std::llround((in_p[i].z - bmin.z) * inv_eps)) & 0x1FFFFFu;
+                    const uint64_t key = (qx << 42) | (qy << 21) | qz;
+                    const auto ins = first_at.try_emplace(key, static_cast<uint32_t>(rest_p.size()));
+                    if (ins.second) rest_p.push_back(in_p[i]);
+                    weld[i] = ins.first->second;
+                }
+            }
+            const std::size_t nv = rest_p.size();
+
             Vec3f rest_cen{0, 0, 0};
-            for (const auto& v : in_p) { min_y = std::min(min_y, v.y); rest_cen = rest_cen + v; }
+            for (const auto& v : rest_p) rest_cen = rest_cen + v;
             rest_cen = rest_cen * (1.0f / static_cast<float>(nv));
 
             std::vector<Vec3f> x(nv), prev_x(nv), vel(nv, {0, 0, 0}), rest_off(nv);
             for (std::size_t i = 0; i < nv; ++i) {
-                rest_off[i] = in_p[i] - rest_cen;
-                x[i] = {in_p[i].x, in_p[i].y + drop_h, in_p[i].z};
+                rest_off[i] = rest_p[i] - rest_cen;
+                x[i] = {rest_p[i].x, rest_p[i].y + drop_h, rest_p[i].z};
                 prev_x[i] = x[i];
             }
 
-            // Build structural edge distance constraints from triangle mesh connectivity
+            // Build structural edge distance constraints from the welded triangle connectivity
+            // (an un-indexed mesh is read as a triangle list).
             struct EdgeC { uint32_t a, b; float rest; };
             std::vector<EdgeC> edges;
-            if (inputs[0].mesh->indices) {
-                const auto& mi = *inputs[0].mesh->indices;
+            {
                 std::unordered_set<uint64_t> seen;
-                edges.reserve(mi.size());
                 auto add_e = [&](uint32_t a, uint32_t b) {
-                    if (a == b || a >= nv || b >= nv) return;
+                    if (a == b) return;
                     if (a > b) std::swap(a, b);
                     const uint64_t k = (static_cast<uint64_t>(a) << 32) | b;
-                    if (seen.insert(k).second) edges.push_back({a, b, len3(in_p[a] - in_p[b])});
+                    if (seen.insert(k).second) edges.push_back({a, b, len3(rest_p[a] - rest_p[b])});
                 };
-                for (std::size_t t = 0; t + 2 < mi.size(); t += 3) {
-                    add_e(mi[t], mi[t + 1]); add_e(mi[t + 1], mi[t + 2]); add_e(mi[t + 2], mi[t]);
+                auto add_tri = [&](std::size_t ia, std::size_t ib, std::size_t ic) {
+                    if (ia >= nv_in || ib >= nv_in || ic >= nv_in) return;
+                    const uint32_t a = weld[ia], b = weld[ib], c = weld[ic];
+                    add_e(a, b); add_e(b, c); add_e(c, a);
+                };
+                if (inputs[0].mesh->indices && !inputs[0].mesh->indices->empty()) {
+                    const auto& mi = *inputs[0].mesh->indices;
+                    edges.reserve(mi.size());
+                    for (std::size_t t = 0; t + 2 < mi.size(); t += 3) add_tri(mi[t], mi[t + 1], mi[t + 2]);
+                } else {
+                    edges.reserve(nv_in);
+                    for (std::size_t t = 0; t + 2 < nv_in; t += 3) add_tri(t, t + 1, t + 2);
                 }
             }
 
@@ -1051,6 +1259,9 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
             const float compliance = 0.004f / stiff;
             const float shape_k = std::clamp(0.06f * stiff, 0.04f, 0.42f);
             std::size_t ground_contacts = 0;
+            // Rotation of the body relative to its rest pose (unit quaternion w, x, y, z), warm-started
+            // from one substep to the next.
+            float rq[4] = {1.0f, 0.0f, 0.0f, 0.0f};
 
             for (int f = 0; f < sim_steps; ++f) {
                 for (int sb = 0; sb < substeps; ++sb) {
@@ -1073,12 +1284,65 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
                         x[e.a] = x[e.a] + corr;
                         x[e.b] = x[e.b] - corr;
                     }
-                    // 3. Volume-Preserving Elastic Shape Matching around live centroid
+                    // 3. Shape matching towards the rest shape, moved to the live centroid and rotated by the
+                    //    best-fit rotation of the current pose (without the rotation the goal shape keeps its
+                    //    rest orientation and fights any tumbling of the body).
                     Vec3f cur_cen{0, 0, 0};
                     for (const auto& v : x) cur_cen = cur_cen + v;
                     cur_cen = cur_cen * (1.0f / static_cast<float>(nv));
+                    double apq[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
                     for (std::size_t i = 0; i < nv; ++i) {
-                        const Vec3f goal = cur_cen + rest_off[i];
+                        const double p[3] = {x[i].x - cur_cen.x, x[i].y - cur_cen.y, x[i].z - cur_cen.z};
+                        const double q[3] = {rest_off[i].x, rest_off[i].y, rest_off[i].z};
+                        for (int r = 0; r < 3; ++r) {
+                            for (int c = 0; c < 3; ++c) apq[r][c] += p[r] * q[c];
+                        }
+                    }
+                    float rot[3][3];
+                    auto quat_to_matrix = [&]() {
+                        const float qw = rq[0], qx = rq[1], qy = rq[2], qz = rq[3];
+                        rot[0][0] = 1.0f - 2.0f * (qy * qy + qz * qz); rot[0][1] = 2.0f * (qx * qy - qw * qz); rot[0][2] = 2.0f * (qx * qz + qw * qy);
+                        rot[1][0] = 2.0f * (qx * qy + qw * qz); rot[1][1] = 1.0f - 2.0f * (qx * qx + qz * qz); rot[1][2] = 2.0f * (qy * qz - qw * qx);
+                        rot[2][0] = 2.0f * (qx * qz - qw * qy); rot[2][1] = 2.0f * (qy * qz + qw * qx); rot[2][2] = 1.0f - 2.0f * (qx * qx + qy * qy);
+                    };
+                    quat_to_matrix();
+                    // Iterative extraction of the rotational part of apq (Mueller et al. 2016).
+                    for (int it = 0; it < 6; ++it) {
+                        double om[3] = {0, 0, 0};
+                        double denom = 0.0;
+                        for (int c = 0; c < 3; ++c) {
+                            const double rc[3] = {rot[0][c], rot[1][c], rot[2][c]};
+                            const double ac[3] = {apq[0][c], apq[1][c], apq[2][c]};
+                            om[0] += rc[1] * ac[2] - rc[2] * ac[1];
+                            om[1] += rc[2] * ac[0] - rc[0] * ac[2];
+                            om[2] += rc[0] * ac[1] - rc[1] * ac[0];
+                            denom += rc[0] * ac[0] + rc[1] * ac[1] + rc[2] * ac[2];
+                        }
+                        const double scale = 1.0 / (std::abs(denom) + 1e-9);
+                        om[0] *= scale; om[1] *= scale; om[2] *= scale;
+                        const double angle = std::sqrt(om[0] * om[0] + om[1] * om[1] + om[2] * om[2]);
+                        if (angle < 1e-9) break;
+                        const double half = 0.5 * angle;
+                        const double sh = std::sin(half) / angle;
+                        const float dw = static_cast<float>(std::cos(half));
+                        const float dx = static_cast<float>(om[0] * sh), dy = static_cast<float>(om[1] * sh), dz = static_cast<float>(om[2] * sh);
+                        const float qw = rq[0], qx = rq[1], qy = rq[2], qz = rq[3];
+                        rq[0] = dw * qw - dx * qx - dy * qy - dz * qz;
+                        rq[1] = dw * qx + dx * qw + dy * qz - dz * qy;
+                        rq[2] = dw * qy - dx * qz + dy * qw + dz * qx;
+                        rq[3] = dw * qz + dx * qy - dy * qx + dz * qw;
+                        const float qn = std::sqrt(rq[0] * rq[0] + rq[1] * rq[1] + rq[2] * rq[2] + rq[3] * rq[3]);
+                        if (qn > 1e-12f) { rq[0] /= qn; rq[1] /= qn; rq[2] /= qn; rq[3] /= qn; }
+                        else { rq[0] = 1.0f; rq[1] = rq[2] = rq[3] = 0.0f; }
+                        quat_to_matrix();
+                    }
+                    for (std::size_t i = 0; i < nv; ++i) {
+                        const Vec3f& ro = rest_off[i];
+                        const Vec3f goal{
+                            cur_cen.x + rot[0][0] * ro.x + rot[0][1] * ro.y + rot[0][2] * ro.z,
+                            cur_cen.y + rot[1][0] * ro.x + rot[1][1] * ro.y + rot[1][2] * ro.z,
+                            cur_cen.z + rot[2][0] * ro.x + rot[2][1] * ro.y + rot[2][2] * ro.z,
+                        };
                         x[i] = x[i] + (goal - x[i]) * shape_k;
                     }
                     // 4. Per-Vertex CyNSB Ground Collider Projection + Friction/Restitution
@@ -1106,10 +1370,14 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
                 }
             }
 
+            // Back to the input topology: every input vertex follows its welded representative.
+            auto out_p = std::make_shared<std::vector<Vec3f>>(nv_in);
             float max_disp = 0.0f;
-            for (std::size_t i = 0; i < nv; ++i) max_disp = std::max(max_disp, len3(x[i] - in_p[i]));
+            for (std::size_t i = 0; i < nv_in; ++i) {
+                (*out_p)[i] = x[weld[i]];
+                max_disp = std::max(max_disp, len3((*out_p)[i] - in_p[i]));
+            }
 
-            auto out_p = std::make_shared<std::vector<Vec3f>>(std::move(x));
             auto m = std::make_shared<PolyMesh>(*inputs[0].mesh);
             m->positions = out_p;
             if (m->indices) {
@@ -1123,6 +1391,8 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
             res.output.metadata["used_cynsb"] = used_cynsb ? "true" : "false";
             res.output.metadata["softbody_xpbd_steps"] = std::to_string(sim_steps);
             res.output.metadata["softbody_constraints"] = std::to_string(edges.size());
+            res.output.metadata["softbody_input_vertices"] = std::to_string(nv_in);
+            res.output.metadata["softbody_welded_vertices"] = std::to_string(nv);
             res.output.metadata["softbody_ground_contacts"] = std::to_string(ground_contacts);
             res.output.metadata["softbody_max_displacement_m"] = std::to_string(max_disp);
             res.ok = true;
@@ -1135,7 +1405,7 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
     reg.register_op({
         "sim.crowd_and_traffic",
         "Simulation",
-        "Simulates multi-agent pedestrians and vehicles navigating along the CyVekyr NavigationGraph with social-force/ORCA collision avoidance and animated CyKine walk cycles.",
+        "Simulates pedestrians and vehicles walking the NavigationGraph link by link with a simple same-class repulsion force for local avoidance, and outputs a snapshot mesh (box vehicles, box characters posed on their walk phase).",
         1,
         1,
         {
@@ -1220,10 +1490,14 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
                 }
             }
 
-            // Multi-step graph navigation + Social-Force / ORCA local collision avoidance!
+            // Multi-step graph navigation + local repulsion avoidance
             const float dt = 0.1f;
             std::size_t avoidance_events = 0;
+            std::vector<Vec3f> pos_at_step_start(agents.size());
             for (int st = 0; st < steps; ++st) {
+                // Everyone reacts to where the others were at the start of the step, so the outcome does
+                // not depend on the order agents are stored in.
+                for (std::size_t i = 0; i < agents.size(); ++i) pos_at_step_start[i] = agents[i].pos;
                 for (std::size_t i = 0; i < agents.size(); ++i) {
                     auto& a = agents[i];
                     const Vec3f target = nav.waypoints[a.next_wp].position;
@@ -1243,11 +1517,11 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
                     }
                     Vec3f pref_v = to_t * (a.speed_ms / std::max(1e-4f, dist));
 
-                    // Local Social-Force / ORCA repulsion from nearby same-class agents
+                    // Local repulsion from nearby same-class agents
                     Vec3f avoid{0, 0, 0};
                     for (std::size_t j = 0; j < agents.size(); ++j) {
                         if (i == j || agents[j].is_vehicle != a.is_vehicle) continue;
-                        Vec3f d = a.pos - agents[j].pos;
+                        Vec3f d = pos_at_step_start[i] - pos_at_step_start[j];
                         d.y = 0.0f;
                         const float sep = len3(d);
                         const float safe_r = (a.radius + agents[j].radius) * (a.is_vehicle ? 2.4f : 1.6f);

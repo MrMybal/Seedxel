@@ -20,8 +20,65 @@ TiledWorldReport execute_tiled_world(const Graph& template_graph,
     report.tile_resolution = cfg.tile_resolution;
 
     const auto t0 = std::chrono::steady_clock::now();
+    // The configuration comes straight from MCP / Python callers: validate everything that sizes a buffer.
+    constexpr uint32_t kMaxTilesPerAxis = 256u;
+    constexpr uint32_t kMaxPaddedResolution = 4096u; // terrain.generate_gpu clamps width/height to this
+    constexpr uint64_t kMaxTotalCells = uint64_t{1} << 28; // 1 GiB of cropped float heights
     if (cfg.tiles_x == 0 || cfg.tiles_y == 0 || cfg.tile_resolution < 16) {
         report.error = "Invalid TiledWorldConfig dimensions";
+        return report;
+    }
+    if (cfg.tiles_x > kMaxTilesPerAxis || cfg.tiles_y > kMaxTilesPerAxis) {
+        report.error = "TiledWorldConfig: at most " + std::to_string(kMaxTilesPerAxis) + " tiles per axis";
+        return report;
+    }
+    if (cfg.tile_resolution > kMaxPaddedResolution || cfg.halo_cells > kMaxPaddedResolution ||
+        cfg.tile_resolution + 2u * cfg.halo_cells > kMaxPaddedResolution) {
+        report.error = "TiledWorldConfig: tile_resolution + 2 * halo_cells must not exceed " +
+                       std::to_string(kMaxPaddedResolution) + " (got " + std::to_string(cfg.tile_resolution) +
+                       " + 2 * " + std::to_string(cfg.halo_cells) + ")";
+        return report;
+    }
+    if (!std::isfinite(cfg.tile_world_size_m) || cfg.tile_world_size_m < 1.0f || cfg.tile_world_size_m > 1.0e7f) {
+        report.error = "TiledWorldConfig: tile_world_size_m must be a finite size between 1 m and 1e7 m";
+        return report;
+    }
+    const uint64_t total_cells = static_cast<uint64_t>(cfg.tiles_x) * cfg.tiles_y *
+                                 static_cast<uint64_t>(cfg.tile_resolution) * cfg.tile_resolution;
+    if (total_cells > kMaxTotalCells) {
+        report.error = "TiledWorldConfig: tiles_x * tiles_y * tile_resolution^2 exceeds the " +
+                       std::to_string(kMaxTotalCells) + " cell budget";
+        return report;
+    }
+
+    // Tiling works by re-targeting the terrain source of each tile (resolution, origin, span).
+    // A graph without such a source would cook the same field for every tile and could not be cropped.
+    bool has_terrain_source = false;
+    // Erosion is not local: a thermal pass looks one cell away, a hydraulic pass routes water and
+    // sediment from neighbours whose own routing depends on their neighbours (two cells), plus one
+    // settling pass. Two tiles only agree on their shared border if the halo covers that reach.
+    uint64_t erosion_reach = 0;
+    for (const auto& [id, node] : template_graph.nodes()) {
+        (void)id;
+        if (node.type == "terrain.generate_gpu") has_terrain_source = true;
+        if (node.type == "terrain.erode_gpu") {
+            const uint64_t thermal = static_cast<uint64_t>(std::clamp<int64_t>(param_i64(node, "thermal_iterations", 30), 0, 500));
+            const uint64_t hydraulic = static_cast<uint64_t>(std::clamp<int64_t>(param_i64(node, "hydraulic_iterations", 40), 0, 500));
+            erosion_reach += thermal + (hydraulic > 0 ? 2u * hydraulic + 2u : 0u);
+        }
+        if (node.type == "terrain.remap") {
+            // In automatic mode the remap normalises by the min/max of the heightfield it is given, i.e.
+            // of each tile separately: neighbouring tiles would be shaped by different curves.
+            if (!(param_f64(node, "input_max", 0.0) > param_f64(node, "input_min", 0.0))) {
+                report.error = "Tiled cook: terrain.remap node '" + node.name + "' normalises by the height range of "
+                               "each tile, which breaks tile borders. Set its input_min / input_max to a fixed range.";
+                return report;
+            }
+        }
+    }
+    if (!has_terrain_source) {
+        report.error = "Tiled cook needs a terrain.generate_gpu node in the graph: it is the node re-targeted "
+                       "per tile (size, origin, world span)";
         return report;
     }
 
@@ -30,10 +87,15 @@ TiledWorldReport execute_tiled_world(const Graph& template_graph,
         std::filesystem::create_directories(cfg.output_dir, ec);
     }
 
-    const uint32_t padded_res = cfg.tile_resolution + 2u * cfg.halo_cells;
+    // Widen the halo to the erosion reach (plus a small margin), as far as the padded tile still fits.
+    const uint32_t max_halo = (kMaxPaddedResolution - cfg.tile_resolution) / 2u;
+    const uint32_t wanted_halo = static_cast<uint32_t>(std::min<uint64_t>(erosion_reach > 0 ? erosion_reach + 2u : 0u, max_halo));
+    const uint32_t halo_cells = std::max(cfg.halo_cells, wanted_halo);
+    report.effective_halo_cells = halo_cells;
+
+    const uint32_t padded_res = cfg.tile_resolution + 2u * halo_cells;
     const float cell_size = cfg.tile_world_size_m / static_cast<float>(cfg.tile_resolution - 1u);
     const float padded_world_size = cell_size * static_cast<float>(padded_res - 1u);
-    const float halo_m = cell_size * static_cast<float>(cfg.halo_cells);
 
     report.tiles.reserve(static_cast<std::size_t>(cfg.tiles_x) * cfg.tiles_y);
 
@@ -51,8 +113,13 @@ TiledWorldReport execute_tiled_world(const Graph& template_graph,
                     tile_graph.set_param(id, "height", static_cast<int64_t>(padded_res));
                     tile_graph.set_param(id, "world_size", static_cast<double>(padded_world_size));
                     tile_graph.set_param(id, "ref_world_size", static_cast<double>(cfg.tile_world_size_m));
-                    tile_graph.set_param(id, "origin_x", static_cast<double>(tile_ox - halo_m));
-                    tile_graph.set_param(id, "origin_z", static_cast<double>(tile_oz - halo_m));
+                    // Address the shared world lattice with integers: tile (tx, ty) starts at cell
+                    // tx * (R - 1) - halo. Positions computed from "origin in metres + u * span" differ by
+                    // rounding from one tile to the next, and erosion amplifies such differences.
+                    tile_graph.set_param(id, "origin_x", 0.0);
+                    tile_graph.set_param(id, "origin_z", 0.0);
+                    tile_graph.set_param(id, "origin_cell_x", static_cast<int64_t>(tx) * static_cast<int64_t>(cfg.tile_resolution - 1u) - static_cast<int64_t>(halo_cells));
+                    tile_graph.set_param(id, "origin_cell_z", static_cast<int64_t>(ty) * static_cast<int64_t>(cfg.tile_resolution - 1u) - static_cast<int64_t>(halo_cells));
                 }
             }
 
@@ -62,8 +129,23 @@ TiledWorldReport execute_tiled_world(const Graph& template_graph,
                 return report;
             }
 
-            auto hcol = resolve_heightfield_cpu(*cook.output.heightfield, "height", ctx, nullptr, &report.error);
-            if (!hcol) return report;
+            const Heightfield& tile_hf = *cook.output.heightfield;
+            auto hcol = resolve_heightfield_cpu(tile_hf, "height", ctx, nullptr, &report.error);
+            if (!hcol) {
+                if (report.error.empty()) report.error = "Tile height layer could not be resolved";
+                return report;
+            }
+            // The crop below indexes a padded_res x padded_res field. A downstream node that resamples,
+            // imports or replaces the heightfield would otherwise make it read out of bounds.
+            if (tile_hf.width != padded_res || tile_hf.height != padded_res ||
+                hcol->size() < static_cast<std::size_t>(padded_res) * padded_res) {
+                report.error = "Tile (" + std::to_string(tx) + "," + std::to_string(ty) + ") output is " +
+                               std::to_string(tile_hf.width) + "x" + std::to_string(tile_hf.height) +
+                               " but the tiled cook expects " + std::to_string(padded_res) + "x" +
+                               std::to_string(padded_res) + " (tile_resolution + 2 * halo); the graph output "
+                               "must keep the resolution of its terrain.generate_gpu source";
+                return report;
+            }
 
             TileResult tr;
             tr.tx = tx;
@@ -76,8 +158,8 @@ TiledWorldReport execute_tiled_world(const Graph& template_graph,
             float max_h = -std::numeric_limits<float>::infinity();
             for (uint32_t y = 0; y < cfg.tile_resolution; ++y) {
                 for (uint32_t x = 0; x < cfg.tile_resolution; ++x) {
-                    const uint32_t sx = x + cfg.halo_cells;
-                    const uint32_t sy = y + cfg.halo_cells;
+                    const uint32_t sx = x + halo_cells;
+                    const uint32_t sy = y + halo_cells;
                     const float v = (*hcol)[static_cast<std::size_t>(sy) * padded_res + sx];
                     tr.cropped_heights[static_cast<std::size_t>(y) * cfg.tile_resolution + x] = v;
                     if (v < min_h) min_h = v;
@@ -147,6 +229,7 @@ TiledWorldReport execute_tiled_world(const Graph& template_graph,
             {"tiles_y", cfg.tiles_y},
             {"tile_resolution", cfg.tile_resolution},
             {"halo_cells", cfg.halo_cells},
+            {"effective_halo_cells", report.effective_halo_cells},
             {"tile_world_size_m", cfg.tile_world_size_m},
             {"max_border_seam_error", report.max_border_seam_error},
             {"tiles", std::move(jtiles)},
@@ -154,6 +237,11 @@ TiledWorldReport execute_tiled_world(const Graph& template_graph,
         const auto mpath = std::filesystem::path(cfg.output_dir) / "world_tiles.json";
         std::ofstream mout(mpath);
         mout << manifest.dump(2) << '\n';
+        mout.flush();
+        if (!mout) {
+            report.error = "Could not write tiled world manifest: " + mpath.string();
+            return report;
+        }
         report.manifest_path = mpath.string();
     }
 

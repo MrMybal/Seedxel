@@ -16,8 +16,8 @@ struct TerrainParams
     float refWorldSize;
     float originX;
     float originZ;
-    float _pad0;
-    float _pad1;
+    int originCellX;   // integer lattice offset of column 0, in cells (tiled worlds)
+    int originCellZ;
 };
 
 [[vk::push_constant]]
@@ -87,13 +87,19 @@ void computeMain(uint3 tid : SV_DispatchThreadID)
     if (tid.x >= gParams.width || tid.y >= gParams.height)
         return;
 
-    float2 uv = float2(
-        float(tid.x) / max(1.0, float(gParams.width - 1)),
-        float(tid.y) / max(1.0, float(gParams.height - 1))
+    // Sample positions sit on a world lattice: (integer cell index) * cell size. Two tiles that overlap
+    // address the same lattice nodes with the same integers, so they compute bit-identical heights there.
+    float2 cellSize = float2(
+        gParams.worldSize / max(1.0, float(gParams.width - 1)),
+        gParams.worldSize / max(1.0, float(gParams.height - 1))
+    );
+    float2 lattice = float2(
+        float(int(tid.x) + gParams.originCellX),
+        float(int(tid.y) + gParams.originCellZ)
     );
 
     float refSpan = gParams.refWorldSize > 1e-3 ? gParams.refWorldSize : max(1.0, gParams.worldSize);
-    float2 worldP = float2(gParams.originX, gParams.originZ) + uv * gParams.worldSize;
+    float2 worldP = float2(gParams.originX, gParams.originZ) + lattice * cellSize;
     float2 p = (worldP / refSpan) * gParams.frequency;
 
     // Domain warping for natural geological mountain chains and folded ridges

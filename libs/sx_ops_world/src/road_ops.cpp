@@ -4,34 +4,52 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
+#include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace sx::ops {
 
 namespace {
 
+using world_detail::clamp_index;
+using world_detail::json_f32;
+using world_detail::optional_layer;
+using world_detail::param_f32;
+using world_detail::param_seed;
+using world_detail::required_height;
+using world_detail::safe_cell;
+
 constexpr float kPi = 3.14159265358979323846f;
 
-float sample_hf_bilinear(const Heightfield& hf, const std::vector<float>& data, float wx, float wz) {
-    const float u = std::clamp(wx / std::max(1e-4f, hf.world_size_x), 0.0f, 1.0f);
-    const float v = std::clamp(wz / std::max(1e-4f, hf.world_size_z), 0.0f, 1.0f);
-    const float fx = u * static_cast<float>(hf.width - 1u);
-    const float fy = v * static_cast<float>(hf.height - 1u);
-    const uint32_t x0 = static_cast<uint32_t>(fx);
-    const uint32_t y0 = static_cast<uint32_t>(fy);
-    const uint32_t x1 = std::min(x0 + 1u, hf.width - 1u);
-    const uint32_t y1 = std::min(y0 + 1u, hf.height - 1u);
-    const float tx = fx - static_cast<float>(x0);
-    const float ty = fy - static_cast<float>(y0);
+// Hard cap on the half-extent (in blocks) of the generated street lattice. Keeps node / edge counts and the
+// lattice allocation bounded no matter which world_size / city_radius / block_size combination is requested.
+constexpr int kMaxHalfCells = 128;
 
-    const float h00 = data[static_cast<std::size_t>(y0) * hf.width + x0];
-    const float h10 = data[static_cast<std::size_t>(y0) * hf.width + x1];
-    const float h01 = data[static_cast<std::size_t>(y1) * hf.width + x0];
-    const float h11 = data[static_cast<std::size_t>(y1) * hf.width + x1];
-    const float a = h00 + (h10 - h00) * tx;
-    const float b = h01 + (h11 - h01) * tx;
-    return a + (b - a) * ty;
+// World-space bilinear sample (NaN-safe: non-finite coordinates sample the grid origin).
+float sample_hf_bilinear(const Heightfield& hf, const std::vector<float>& data, float wx, float wz) {
+    const float u_raw = wx / std::max(1e-4f, hf.world_size_x);
+    const float v_raw = wz / std::max(1e-4f, hf.world_size_z);
+    const float u = (u_raw == u_raw) ? std::clamp(u_raw, 0.0f, 1.0f) : 0.0f;
+    const float v = (v_raw == v_raw) ? std::clamp(v_raw, 0.0f, 1.0f) : 0.0f;
+    return world_detail::bilinear_grid(data, hf.width, hf.height,
+                                       u * static_cast<float>(hf.width - 1u),
+                                       v * static_cast<float>(hf.height - 1u));
+}
+
+bool is_finite_point(const Vec3f& p) {
+    return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+}
+
+// A surface edge that ordinary vehicles can reach from the street network (used to pick ramp touch-down nodes).
+bool is_drivable_surface_edge(const CurveEdge& e) {
+    if (e.samples.size() < 2 || e.is_tunnel || e.is_elevated) return false;
+    return e.road_class == RoadClass::Highway || e.road_class == RoadClass::Avenue ||
+           e.road_class == RoadClass::Street || e.road_class == RoadClass::Alley;
 }
 
 float sample_slope_deg(const Heightfield& hf, const std::vector<float>& heights, float wx, float wz) {
@@ -77,25 +95,57 @@ struct RoadBuilder {
     float snap_radius = 18.0f;
     const Heightfield& hf;
     const std::vector<float>& heights;
+    // Snap lookup: node ids bucketed by a grid whose cell is slightly larger than snap_radius, so every node within
+    // snap_radius of a query lies in the 3x3 neighbourhood. Only point lookups are performed (no iteration over the
+    // map), so the result does not depend on the hash table layout.
+    std::unordered_map<uint64_t, std::vector<uint32_t>> snap_cells;
 
+    static uint64_t snap_key(int32_t cx, int32_t cz) {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(cx)) << 32) |
+               static_cast<uint64_t>(static_cast<uint32_t>(cz));
+    }
+
+    int32_t snap_coord(float v) const {
+        const double cell = static_cast<double>(std::max(1e-3f, snap_radius)) * 1.001 + 1e-3;
+        return clamp_index(std::floor(static_cast<double>(v) / cell), -1000000000, 1000000000);
+    }
+
+    // Returns the lowest-id existing node within snap_radius (same answer as a linear scan in creation order),
+    // otherwise appends a new node. O(1) expected instead of O(nodes).
     uint32_t find_or_add_node(float x, float z) {
         const float r2 = snap_radius * snap_radius;
-        for (const auto& n : net.nodes) {
-            const float dx = n.position.x - x;
-            const float dz = n.position.z - z;
-            if (dx * dx + dz * dz <= r2) {
-                return n.id;
+        const int32_t cx = snap_coord(x);
+        const int32_t cz = snap_coord(z);
+        uint32_t best = UINT32_MAX;
+        for (int32_t oz = -1; oz <= 1; ++oz) {
+            for (int32_t ox = -1; ox <= 1; ++ox) {
+                const auto it = snap_cells.find(snap_key(cx + ox, cz + oz));
+                if (it == snap_cells.end()) continue;
+                for (const uint32_t nid : it->second) {
+                    const float dx = net.nodes[nid].position.x - x;
+                    const float dz = net.nodes[nid].position.z - z;
+                    if (dx * dx + dz * dz <= r2 && nid < best) {
+                        best = nid;
+                    }
+                }
             }
         }
+        if (best != UINT32_MAX) return best;
+
         CurveNode node;
         node.id = static_cast<uint32_t>(net.nodes.size());
         node.position = {x, sample_hf_bilinear(hf, heights, x, z), z};
         net.nodes.push_back(node);
+        snap_cells[snap_key(cx, cz)].push_back(node.id);
         return node.id;
     }
 
+    // O(degree): add_edge keeps incident_edges in sync while the network is being built.
     bool has_edge_between(uint32_t a, uint32_t b) const {
-        for (const auto& e : net.edges) {
+        if (a >= net.nodes.size() || b >= net.nodes.size()) return false;
+        for (const uint32_t eid : net.nodes[a].incident_edges) {
+            if (eid >= net.edges.size()) continue;
+            const auto& e = net.edges[eid];
             if ((e.start_node == a && e.end_node == b) || (e.start_node == b && e.end_node == a)) {
                 return true;
             }
@@ -323,21 +373,30 @@ void register_road_operators(graph::OperatorRegistry& reg) {
                 return res;
             }
             const auto& hf = *inputs[0].heightfield;
-            auto hcol = resolve_heightfield_cpu(hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            auto hcol = required_height(hf, ctx, res);
             if (!hcol) return res;
-
-            FloatColumnPtr flow_col;
-            if (hf.hybrid_layer("flow")) {
-                flow_col = resolve_heightfield_cpu(hf, "flow", ctx, &res.pcie_download_bytes);
+            if (!(std::isfinite(hf.world_size_x) && std::isfinite(hf.world_size_z) &&
+                  hf.world_size_x > 0.0f && hf.world_size_z > 0.0f)) {
+                res.error = "roads.generate_network requires a heightfield with a finite, positive world size";
+                return res;
             }
-            FloatColumnPtr water_col = hf.layer("water_mask");
+
+            FloatColumnPtr flow_col = optional_layer(hf, "flow", ctx, &res.pcie_download_bytes);
+            FloatColumnPtr water_col = optional_layer(hf, "water_mask", ctx, &res.pcie_download_bytes);
 
             const std::string pattern = param_str(node, "pattern", "organic_city");
-            const uint32_t seed = static_cast<uint32_t>(param_i64(node, "seed", 2026));
-            const float block_size = static_cast<float>(std::clamp(param_f64(node, "block_size", 95.0), 30.0, 300.0));
-            const float max_slope = static_cast<float>(std::clamp(param_f64(node, "max_slope_deg", 24.0), 5.0, 60.0));
-            const float radius = static_cast<float>(std::clamp(param_f64(node, "city_radius", 420.0), 80.0, hf.world_size_x * 0.48));
-            const float bridge_flow = static_cast<float>(param_f64(node, "bridge_flow_threshold", 2.2));
+            const uint32_t seed = param_seed(node, "seed", 2026);
+            const float requested_block = param_f32(node, "block_size", 95.0, 30.0, 300.0);
+            const float max_slope = param_f32(node, "max_slope_deg", 24.0, 5.0, 60.0);
+            // The network must fit inside the smaller world dimension. The lower bound collapses on tiny worlds so
+            // that std::clamp never sees lo > hi.
+            const double max_radius = std::max(1.0, 0.48 * static_cast<double>(std::min(hf.world_size_x, hf.world_size_z)));
+            const double min_radius = std::min(80.0, max_radius);
+            const float radius = param_f32(node, "city_radius", 420.0, min_radius, max_radius);
+            const float bridge_flow = param_f32(node, "bridge_flow_threshold", 2.2, -1.0e9, 1.0e9);
+            // Bound the lattice: when radius / block_size would exceed kMaxHalfCells the blocks are enlarged instead
+            // of allocating (and scanning) an unbounded grid.
+            const float block_size = std::max(requested_block, radius / static_cast<float>(kMaxHalfCells));
 
             // Locate lowest-slope, dry, buildable hub near terrain center.
             float hub_x = hf.world_size_x * 0.5f;
@@ -358,7 +417,7 @@ void register_road_operators(graph::OperatorRegistry& reg) {
                 }
             }
 
-            RoadBuilder rb{{}, block_size * 0.28f, hf, *hcol};
+            RoadBuilder rb{{}, block_size * 0.28f, hf, *hcol, {}};
 
             auto in_bounds = [&](float x, float z) {
                 const float margin = 24.0f;
@@ -413,17 +472,24 @@ void register_road_operators(graph::OperatorRegistry& reg) {
 
             if (pattern == "radial") {
                 const int spokes = 6;
-                const int rings = std::max(2, static_cast<int>(radius / block_size));
-                std::vector<std::vector<uint32_t>> ring_nodes(static_cast<std::size_t>(rings));
+                const int rings = std::clamp(static_cast<int>(radius / block_size), 2, kMaxHalfCells);
+                // ring_nodes[r][sp] == UINT32_MAX means "spoke sp never reached ring r" (blocked by the world margin).
+                std::vector<std::vector<uint32_t>> ring_nodes(
+                    static_cast<std::size_t>(rings), std::vector<uint32_t>(static_cast<std::size_t>(spokes), UINT32_MAX));
 
                 for (int sp = 0; sp < spokes; ++sp) {
                     const float base_ang = (static_cast<float>(sp) / static_cast<float>(spokes)) * (2.0f * kPi);
                     uint32_t prev = hub_id;
                     for (int r = 0; r < rings; ++r) {
-                        const float jitter = (hash_unit_f32(seed, static_cast<uint32_t>(sp * 31 + r), 1u) - 0.5f) * 0.12f;
+                        // Unique (spoke, ring) stream index: rings <= kMaxHalfCells < 65536.
+                        const uint32_t jitter_idx = static_cast<uint32_t>(sp) * 65536u + static_cast<uint32_t>(r);
+                        const float jitter = (hash_unit_f32(seed, jitter_idx, 1u) - 0.5f) * 0.12f;
                         const uint32_t nxt = trace_segment(prev, base_ang + jitter, block_size,
                                                            (sp % 2 == 0) ? RoadClass::Avenue : RoadClass::Street, true);
-                        ring_nodes[static_cast<std::size_t>(r)].push_back(nxt);
+                        // A blocked spoke (no progress) ends here: its start node must not be reused as the node of
+                        // every outer ring, otherwise the ring pass fans long bogus edges into it.
+                        if (nxt == prev) break;
+                        ring_nodes[static_cast<std::size_t>(r)][static_cast<std::size_t>(sp)] = nxt;
                         prev = nxt;
                     }
                 }
@@ -432,6 +498,7 @@ void register_road_operators(graph::OperatorRegistry& reg) {
                     for (std::size_t i = 0; i < rn.size(); ++i) {
                         const uint32_t a = rn[i];
                         const uint32_t b = rn[(i + 1) % rn.size()];
+                        if (a == UINT32_MAX || b == UINT32_MAX || a == b) continue;
                         const Vec3f pa = rb.net.nodes[a].position;
                         const Vec3f pb = rb.net.nodes[b].position;
                         std::vector<Vec3f> seg;
@@ -452,7 +519,7 @@ void register_road_operators(graph::OperatorRegistry& reg) {
                 const float base_rot = organic ? (hash_unit_f32(seed, 7u, 1u) * 0.45f - 0.22f) : 0.0f;
                 const TensorField2D tensor{hf, *hcol, water_col.get(), hub_x, hub_z, radius, base_rot};
 
-                const int half_cells = std::max(2, static_cast<int>(radius / block_size));
+                const int half_cells = std::clamp(static_cast<int>(radius / block_size), 2, kMaxHalfCells);
                 const int grid_n = half_cells * 2 + 1;
                 std::vector<uint32_t> grid_ids(static_cast<std::size_t>(grid_n) * grid_n, UINT32_MAX);
                 auto at_grid = [&](int gx, int gz) -> uint32_t& {
@@ -628,11 +695,17 @@ void register_road_operators(graph::OperatorRegistry& reg) {
             }
 
             // Preserve any existing River curves from upstream water.hydrology_rivers_lakes!
+            // The node list is rebuilt from scratch here, so the upstream node ids of a river are meaningless in the
+            // new network. Rivers are free curves, not part of the street graph (downstream city / navigation code
+            // treats every CurveNode as a street intersection), so they carry the "no node" id UINT32_MAX instead of
+            // aliasing node 0 (the hub).
             if (inputs[0].curves) {
                 for (const auto& prev_e : inputs[0].curves->edges) {
                     if (prev_e.road_class == RoadClass::River) {
                         CurveEdge re = prev_e;
                         re.id = static_cast<uint32_t>(rb.net.edges.size());
+                        re.start_node = UINT32_MAX;
+                        re.end_node = UINT32_MAX;
                         rb.net.edges.push_back(std::move(re));
                     }
                 }
@@ -640,6 +713,10 @@ void register_road_operators(graph::OperatorRegistry& reg) {
 
             res.output = inputs[0];
             res.output.curves = std::make_shared<CurveNetwork>(std::move(rb.net));
+            if (block_size > requested_block) {
+                // The requested lattice exceeded kMaxHalfCells blocks per side; report the block size actually used.
+                res.output.metadata["roads_effective_block_size_m"] = std::to_string(block_size);
+            }
             res.ok = true;
             return res;
         },
@@ -667,11 +744,12 @@ void register_road_operators(graph::OperatorRegistry& reg) {
 
             const auto& in_hf = *inputs[0].heightfield;
             const auto& net = *inputs[0].curves;
-            auto hcol = resolve_heightfield_cpu(in_hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            auto hcol = required_height(in_hf, ctx, res);
             if (!hcol) return res;
 
-            const float emb = static_cast<float>(std::max(1.0, param_f64(node, "embankment_width", 14.0)));
-            const float strength = static_cast<float>(std::clamp(param_f64(node, "flatten_strength", 1.0), 0.0, 1.0));
+            // Bounded blend width: an unbounded value turns every segment's bounding box into the whole grid.
+            const float emb = param_f32(node, "embankment_width", 14.0, 1.0, 250.0);
+            const float strength = param_f32(node, "flatten_strength", 1.0, 0.0, 1.0);
 
             const std::size_t n = static_cast<std::size_t>(in_hf.width) * in_hf.height;
             std::vector<float> graded = *hcol;
@@ -680,27 +758,35 @@ void register_road_operators(graph::OperatorRegistry& reg) {
             std::vector<float> best_weight(n, 0.0f);
             std::vector<float> target_h(n, 0.0f);
 
-            const float cell_x = in_hf.cell_size_x();
-            const float cell_z = in_hf.cell_size_z();
+            const float cell_x = safe_cell(in_hf.cell_size_x());
+            const float cell_z = safe_cell(in_hf.cell_size_z());
+            const int32_t last_x = static_cast<int32_t>(in_hf.width) - 1;
+            const int32_t last_z = static_cast<int32_t>(in_hf.height) - 1;
+            const float extent_x = static_cast<float>(last_x) * cell_x;
+            const float extent_z = static_cast<float>(last_z) * cell_z;
 
             for (const auto& edge : net.edges) {
                 if (edge.samples.size() < 2 || edge.road_class == RoadClass::River || edge.is_tunnel) continue;
-                const float half_road = edge.total_width() * 0.5f;
+                const float total_w = edge.total_width();
+                const float half_road = std::isfinite(total_w) ? std::clamp(total_w * 0.5f, 0.0f, 250.0f) : 0.0f;
                 const float max_r = half_road + emb;
 
                 for (std::size_t s = 1; s < edge.samples.size(); ++s) {
                     const Vec3f& a = edge.samples[s - 1];
                     const Vec3f& b = edge.samples[s];
+                    // Non-finite samples would poison road_dist (max(0, NaN) == 0) and break the index maths.
+                    if (!is_finite_point(a) || !is_finite_point(b)) continue;
 
                     const float min_x = std::min(a.x, b.x) - max_r;
                     const float max_x = std::max(a.x, b.x) + max_r;
                     const float min_z = std::min(a.z, b.z) - max_r;
                     const float max_z = std::max(a.z, b.z) + max_r;
+                    if (max_x < 0.0f || max_z < 0.0f || min_x > extent_x || min_z > extent_z) continue;
 
-                    const int32_t gx0 = std::max(0, static_cast<int32_t>(std::floor(min_x / cell_x)));
-                    const int32_t gx1 = std::min(static_cast<int32_t>(in_hf.width) - 1, static_cast<int32_t>(std::ceil(max_x / cell_x)));
-                    const int32_t gz0 = std::max(0, static_cast<int32_t>(std::floor(min_z / cell_z)));
-                    const int32_t gz1 = std::min(static_cast<int32_t>(in_hf.height) - 1, static_cast<int32_t>(std::ceil(max_z / cell_z)));
+                    const int32_t gx0 = clamp_index(std::floor(static_cast<double>(min_x) / cell_x), 0, last_x);
+                    const int32_t gx1 = clamp_index(std::ceil(static_cast<double>(max_x) / cell_x), 0, last_x);
+                    const int32_t gz0 = clamp_index(std::floor(static_cast<double>(min_z) / cell_z), 0, last_z);
+                    const int32_t gz1 = clamp_index(std::ceil(static_cast<double>(max_z) / cell_z), 0, last_z);
 
                     for (int32_t gz = gz0; gz <= gz1; ++gz) {
                         const float wz = static_cast<float>(gz) * cell_z;
@@ -773,14 +859,17 @@ void register_road_operators(graph::OperatorRegistry& reg) {
                 return res;
             }
 
-            const float y_off = static_cast<float>(param_f64(node, "deck_offset_m", 0.15));
+            const float y_off = param_f32(node, "deck_offset_m", 0.15, -1000.0, 1000.0);
             auto positions = std::make_shared<std::vector<Vec3f>>();
             auto normals = std::make_shared<std::vector<Vec3f>>();
             auto uvs = std::make_shared<std::vector<Vec2f>>();
             auto indices = std::make_shared<std::vector<uint32_t>>();
+            std::size_t meshed_edges = 0;
 
             for (const auto& edge : inputs[0].curves->edges) {
-                if (edge.samples.size() < 2) continue;
+                // Rivers share the CurveNetwork container but are water, not pavement: never extrude them as road.
+                if (edge.samples.size() < 2 || edge.road_class == RoadClass::River) continue;
+                ++meshed_edges;
                 const float half_w = edge.total_width() * 0.5f;
                 const uint32_t base_v = static_cast<uint32_t>(positions->size());
                 float accum_v = 0.0f;
@@ -833,6 +922,7 @@ void register_road_operators(graph::OperatorRegistry& reg) {
 
             res.output = inputs[0];
             res.output.mesh = std::move(mesh);
+            res.output.metadata["road_mesh_edges"] = std::to_string(meshed_edges);
             res.ok = true;
             return res;
         },
@@ -859,18 +949,23 @@ void register_road_operators(graph::OperatorRegistry& reg) {
                 return res;
             }
             const auto& hf = *inputs[0].heightfield;
-            auto hcol = resolve_heightfield_cpu(hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            auto hcol = required_height(hf, ctx, res);
             if (!hcol) return res;
+            if (!(std::isfinite(hf.world_size_x) && std::isfinite(hf.world_size_z) &&
+                  hf.world_size_x > 0.0f && hf.world_size_z > 0.0f)) {
+                res.error = "roads.generate_highway_and_tunnels requires a heightfield with a finite, positive world size";
+                return res;
+            }
 
             CurveNetwork net = inputs[0].curves ? *inputs[0].curves : CurveNetwork{};
-            const float clearance = static_cast<float>(std::clamp(param_f64(node, "clearance_m", 11.0), 4.0, 35.0));
-            const float tunnel_cover = static_cast<float>(std::clamp(param_f64(node, "tunnel_cover_m", 6.5), 2.5, 40.0));
-            const float z_ratio = static_cast<float>(std::clamp(param_f64(node, "corridor_z_ratio", 0.30), 0.12, 0.88));
+            const float clearance = param_f32(node, "clearance_m", 11.0, 4.0, 35.0);
+            const float tunnel_cover = param_f32(node, "tunnel_cover_m", 6.5, 2.5, 40.0);
+            const float z_ratio = param_f32(node, "corridor_z_ratio", 0.30, 0.12, 0.88);
             const bool add_ramps = param_bool(node, "add_interchange_ramps", true);
 
             const float W = hf.world_size_x;
             const float D = hf.world_size_z;
-            const float margin = 28.0f;
+            const float margin = std::min(28.0f, 0.25f * W);
 
             // Cubic Bezier expressway sweeping smoothly across the terrain shoulder & elevated over the urban edge
             const Vec3f c0{margin, 0.0f, D * (z_ratio + 0.08f)};
@@ -946,14 +1041,93 @@ void register_road_operators(graph::OperatorRegistry& reg) {
             uint32_t tunnel_edges = 0;
             uint32_t ramp_edges = 0;
 
-            // Emit contiguous highway runs cleanly split at viaduct/tunnel portal transitions
+            // Plan the interchange ramps BEFORE emitting the highway, so the highway can be split at every ramp tap
+            // and each ramp shares a real node with it. (A ramp that merely touches an interior highway sample is
+            // unreachable for anything that walks the graph, e.g. the navigation builder.)
+            struct RampPlan {
+                int tap_sample = 0;        // Index into raw_pts where the ramp leaves the highway
+                uint32_t surface_node = 0; // Street node the ramp lands on
+                int dir = 0;               // 0 = forward diamond off-ramp, 1 = sweeping cloverleaf/trumpet loop on-ramp
+                float tx = 0.0f;
+                float tz = 0.0f;
+                float nx = 0.0f;
+                float nz = 0.0f;
+                float side_sign = 1.0f;
+            };
+            std::vector<RampPlan> ramp_plans;
+            std::vector<uint8_t> split_at(static_cast<std::size_t>(N), 0u);
+
+            const std::size_t orig_nodes = inputs[0].curves ? inputs[0].curves->nodes.size() : 0u;
+            if (add_ramps && orig_nodes > 0u) {
+                // Only nodes that carry a drivable surface road may receive a ramp: not the orphan lattice nodes left
+                // behind by pruning, not rail / river / tunnel / viaduct nodes.
+                std::vector<uint8_t> drivable_node(orig_nodes, 0u);
+                for (const auto& oe : inputs[0].curves->edges) {
+                    if (!is_drivable_surface_edge(oe)) continue;
+                    if (oe.start_node < orig_nodes) drivable_node[oe.start_node] = 1u;
+                    if (oe.end_node < orig_nodes) drivable_node[oe.end_node] = 1u;
+                }
+
+                const int tap_indices[2] = {N / 3, (2 * N) / 3};
+                for (int r_i = 0; r_i < 2; ++r_i) {
+                    const int idx = tap_indices[r_i];
+                    if (mode[static_cast<std::size_t>(idx)] == 2u) continue; // Don't branch a ramp inside solid rock!
+                    const Vec3f tap = raw_pts[static_cast<std::size_t>(idx)];
+                    const Vec3f tap_next = raw_pts[static_cast<std::size_t>(std::min(N - 1, idx + 1))];
+                    float tx = tap_next.x - tap.x, tz = tap_next.z - tap.z;
+                    const float tl = std::max(1e-4f, std::sqrt(tx * tx + tz * tz));
+                    tx /= tl; tz /= tl;
+                    const float nx = -tz, nz = tx;
+
+                    // Pick nearest drivable surface street node 45..165m away from the viaduct tap
+                    uint32_t best_surf = UINT32_MAX;
+                    float best_d = 1e9f;
+                    for (std::size_t ni = 0; ni < orig_nodes; ++ni) {
+                        if (drivable_node[ni] == 0u) continue;
+                        const Vec3f& np = net.nodes[ni].position;
+                        const float dx = np.x - tap.x, dz = np.z - tap.z;
+                        const float d = std::sqrt(dx * dx + dz * dz);
+                        if (d >= 45.0f && d <= 165.0f && d < best_d) {
+                            best_d = d;
+                            best_surf = static_cast<uint32_t>(ni);
+                        }
+                    }
+                    if (best_surf == UINT32_MAX) continue;
+
+                    const Vec3f dst = net.nodes[best_surf].position;
+                    const float side_sign = ((dst.x - tap.x) * nx + (dst.z - tap.z) * nz >= 0.0f) ? 1.0f : -1.0f;
+
+                    // Twin bidirectional ramps: [0] forward diamond off-ramp + [1] sweeping cloverleaf/trumpet loop on-ramp!
+                    for (int dir = 0; dir < 2; ++dir) {
+                        const int t_idx = std::clamp(idx + (dir == 0 ? 0 : -2), 1, N - 2);
+                        if (mode[static_cast<std::size_t>(t_idx)] == 2u) continue;
+                        RampPlan rp;
+                        rp.tap_sample = t_idx;
+                        rp.surface_node = best_surf;
+                        rp.dir = dir;
+                        rp.tx = tx;
+                        rp.tz = tz;
+                        rp.nx = nx;
+                        rp.nz = nz;
+                        rp.side_sign = side_sign;
+                        ramp_plans.push_back(rp);
+                        split_at[static_cast<std::size_t>(t_idx)] = 1u;
+                    }
+                }
+            }
+
+            // Emit contiguous highway runs cleanly split at viaduct/tunnel portal transitions and at ramp taps
+            std::vector<uint32_t> sample_node(static_cast<std::size_t>(N), UINT32_MAX);
             uint32_t prev_nid = add_hw_node(raw_pts.front());
+            sample_node[0] = prev_nid;
             int seg_start = 0;
             for (int i = 1; i < N; ++i) {
                 const bool is_last = (i == N - 1);
-                if (is_last || mode[static_cast<std::size_t>(i)] != mode[static_cast<std::size_t>(seg_start)]) {
-                    const int seg_end = is_last ? i : i;
+                const bool mode_change = mode[static_cast<std::size_t>(i)] != mode[static_cast<std::size_t>(seg_start)];
+                if (is_last || mode_change || split_at[static_cast<std::size_t>(i)] != 0u) {
+                    const int seg_end = i;
                     const uint32_t end_nid = add_hw_node(raw_pts[static_cast<std::size_t>(seg_end)]);
+                    sample_node[static_cast<std::size_t>(seg_end)] = end_nid;
                     CurveEdge e;
                     e.id = static_cast<uint32_t>(net.edges.size());
                     e.start_node = prev_nid;
@@ -982,81 +1156,89 @@ void register_road_operators(graph::OperatorRegistry& reg) {
                 }
             }
 
-            // Build full bidirectional multi-level interchange ramps (outer diamond off-ramp + curved cloverleaf/trumpet loop on-ramp!)
-            if (add_ramps && !net.nodes.empty()) {
-                const int tap_indices[2] = {N / 3, (2 * N) / 3};
-                for (int r_i = 0; r_i < 2; ++r_i) {
-                    const int idx = tap_indices[r_i];
-                    if (mode[static_cast<std::size_t>(idx)] == 2u) continue; // Don't branch a ramp inside solid rock!
-                    const Vec3f& tap = raw_pts[static_cast<std::size_t>(idx)];
-                    const Vec3f& tap_next = raw_pts[static_cast<std::size_t>(std::min(N - 1, idx + 1))];
-                    float tx = tap_next.x - tap.x, tz = tap_next.z - tap.z;
-                    const float tl = std::max(1e-4f, std::sqrt(tx * tx + tz * tz));
-                    tx /= tl; tz /= tl;
-                    const float nx = -tz, nz = tx;
+            // Build the planned interchange ramps. Each ramp starts on the highway node created at its tap sample.
+            // The descending part that still clears the ground is an elevated edge; the touch-down tail that runs
+            // at grade is a separate surface edge, so roads.grade_terrain grades it and road_dist accounts for it.
+            constexpr int kRampSamples = 19;
+            constexpr float kElevatedClearance = 2.8f; // Same threshold that classifies viaduct samples above
+            for (const RampPlan& rp : ramp_plans) {
+                const uint32_t tap_nid = sample_node[static_cast<std::size_t>(rp.tap_sample)];
+                if (tap_nid == UINT32_MAX || rp.surface_node >= net.nodes.size()) continue;
+                const uint32_t surf_nid = rp.surface_node;
+                // Copies, not references: add_hw_node below may reallocate net.nodes.
+                const Vec3f rtap = raw_pts[static_cast<std::size_t>(rp.tap_sample)];
+                const Vec3f dst = net.nodes[surf_nid].position;
+                const float dsign = (rp.dir == 0) ? 1.0f : -1.0f;
+                const float lat1 = (rp.dir == 1 ? 26.0f : 8.0f) * rp.side_sign;
+                const float lat2 = (rp.dir == 1 ? 38.0f : 16.0f) * rp.side_sign;
 
-                    // Pick nearest surface street node 45..165m away from the viaduct tap
-                    uint32_t best_surf = UINT32_MAX;
-                    float best_d = 1e9f;
-                    const std::size_t orig_nodes = inputs[0].curves ? inputs[0].curves->nodes.size() : 0u;
-                    for (std::size_t ni = 0; ni < orig_nodes; ++ni) {
-                        const Vec3f& np = net.nodes[ni].position;
-                        const float dx = np.x - tap.x, dz = np.z - tap.z;
-                        const float d = std::sqrt(dx * dx + dz * dz);
-                        if (d >= 45.0f && d <= 165.0f && d < best_d) {
-                            best_d = d;
-                            best_surf = static_cast<uint32_t>(ni);
-                        }
+                const Vec3f p1{
+                    rtap.x + rp.tx * (36.0f * dsign) + rp.nx * lat1,
+                    rtap.y - 1.4f,
+                    rtap.z + rp.tz * (36.0f * dsign) + rp.nz * lat1,
+                };
+                const Vec3f p2{
+                    (rtap.x + dst.x) * 0.5f + rp.nx * lat2 - rp.tx * (18.0f * dsign),
+                    (rtap.y + dst.y) * 0.5f,
+                    (rtap.z + dst.z) * 0.5f + rp.nz * lat2 - rp.tz * (18.0f * dsign),
+                };
+
+                std::vector<Vec3f> ramp_pts(static_cast<std::size_t>(kRampSamples));
+                std::vector<float> ramp_clear(static_cast<std::size_t>(kRampSamples), 0.0f);
+                for (int k = 0; k < kRampSamples; ++k) {
+                    const float t = static_cast<float>(k) / static_cast<float>(kRampSamples - 1);
+                    const float u = 1.0f - t;
+                    const float rx = u * u * u * rtap.x + 3.0f * u * u * t * p1.x + 3.0f * u * t * t * p2.x + t * t * t * dst.x;
+                    const float rz = u * u * u * rtap.z + 3.0f * u * u * t * p1.z + 3.0f * u * t * t * p2.z + t * t * t * dst.z;
+                    const float g_y = sample_hf_bilinear(hf, *hcol, rx, rz);
+                    const float smooth_t = t * t * (3.0f - 2.0f * t);
+                    const float ry = std::max(g_y + 0.15f, rtap.y * (1.0f - smooth_t) + dst.y * smooth_t);
+                    ramp_pts[static_cast<std::size_t>(k)] = {rx, ry, rz};
+                    ramp_clear[static_cast<std::size_t>(k)] = ry - g_y;
+                }
+                // The end samples coincide exactly with the nodes they connect.
+                ramp_pts.front() = rtap;
+                ramp_clear.front() = rtap.y - ground_y[static_cast<std::size_t>(rp.tap_sample)];
+                ramp_pts.back() = dst;
+                ramp_clear.back() = dst.y - sample_hf_bilinear(hf, *hcol, dst.x, dst.z);
+
+                // First sample of the at-grade tail: every sample from 'touch' to the end is below the viaduct clearance.
+                int touch = kRampSamples;
+                while (touch > 0 && ramp_clear[static_cast<std::size_t>(touch - 1)] < kElevatedClearance) --touch;
+
+                auto emit_ramp = [&](uint32_t a_nid, uint32_t b_nid, int k0, int k1, bool elevated) {
+                    CurveEdge ramp;
+                    ramp.id = static_cast<uint32_t>(net.edges.size());
+                    ramp.start_node = a_nid;
+                    ramp.end_node = b_nid;
+                    ramp.road_class = RoadClass::Highway;
+                    ramp.width = 6.4f;
+                    ramp.sidewalk_width = 0.7f;
+                    ramp.lanes = 2;
+                    ramp.speed_limit_kmh = 65.0f;
+                    ramp.is_elevated = elevated;
+                    float max_clear = 0.0f;
+                    for (int k = k0; k <= k1; ++k) {
+                        ramp.samples.push_back(ramp_pts[static_cast<std::size_t>(k)]);
+                        max_clear = std::max(max_clear, ramp_clear[static_cast<std::size_t>(k)]);
                     }
-                    if (best_surf == UINT32_MAX) continue;
+                    ramp.deck_clearance_m = elevated ? std::max(2.0f, max_clear) : 0.0f;
+                    net.nodes[a_nid].incident_edges.push_back(ramp.id);
+                    net.nodes[b_nid].incident_edges.push_back(ramp.id);
+                    net.edges.push_back(std::move(ramp));
+                    ++ramp_edges;
+                };
 
-                    const Vec3f& dst = net.nodes[best_surf].position;
-                    const float side_sign = ((dst.x - tap.x) * nx + (dst.z - tap.z) * nz >= 0.0f) ? 1.0f : -1.0f;
-
-                    // Emit twin bidirectional ramps: [0] forward diamond off-ramp + [1] sweeping cloverleaf/trumpet loop on-ramp!
-                    for (int dir = 0; dir < 2; ++dir) {
-                        const float dsign = (dir == 0) ? 1.0f : -1.0f;
-                        const int t_idx = std::clamp(idx + (dir == 0 ? 0 : -2), 1, N - 2);
-                        const Vec3f& rtap = raw_pts[static_cast<std::size_t>(t_idx)];
-                        const uint32_t tap_nid = add_hw_node(rtap);
-
-                        const Vec3f p1{
-                            rtap.x + tx * (36.0f * dsign) + nx * (dir == 1 ? 26.0f * side_sign : 8.0f * side_sign),
-                            rtap.y - 1.4f,
-                            rtap.z + tz * (36.0f * dsign) + nz * (dir == 1 ? 26.0f * side_sign : 8.0f * side_sign),
-                        };
-                        const Vec3f p2{
-                            (rtap.x + dst.x) * 0.5f + nx * ((dir == 1 ? 38.0f : 16.0f) * side_sign) - tx * (18.0f * dsign),
-                            (rtap.y + dst.y) * 0.5f,
-                            (rtap.z + dst.z) * 0.5f + nz * ((dir == 1 ? 38.0f : 16.0f) * side_sign) - tz * (18.0f * dsign),
-                        };
-
-                        CurveEdge ramp;
-                        ramp.id = static_cast<uint32_t>(net.edges.size());
-                        ramp.start_node = tap_nid;
-                        ramp.end_node = best_surf;
-                        ramp.road_class = RoadClass::Highway;
-                        ramp.width = 6.4f;
-                        ramp.sidewalk_width = 0.7f;
-                        ramp.lanes = 2;
-                        ramp.speed_limit_kmh = 65.0f;
-                        ramp.is_elevated = true;
-                        ramp.deck_clearance_m = std::max(2.0f, rtap.y - ground_y[static_cast<std::size_t>(t_idx)]);
-                        for (int k = 0; k <= 18; ++k) {
-                            const float t = static_cast<float>(k) / 18.0f;
-                            const float u = 1.0f - t;
-                            const float rx = u * u * u * rtap.x + 3.0f * u * u * t * p1.x + 3.0f * u * t * t * p2.x + t * t * t * dst.x;
-                            const float rz = u * u * u * rtap.z + 3.0f * u * u * t * p1.z + 3.0f * u * t * t * p2.z + t * t * t * dst.z;
-                            const float g_y = sample_hf_bilinear(hf, *hcol, rx, rz);
-                            const float smooth_t = t * t * (3.0f - 2.0f * t);
-                            const float ry = std::max(g_y + 0.15f, rtap.y * (1.0f - smooth_t) + dst.y * smooth_t);
-                            ramp.samples.push_back({rx, ry, rz});
-                        }
-                        net.nodes[tap_nid].incident_edges.push_back(ramp.id);
-                        net.nodes[best_surf].incident_edges.push_back(ramp.id);
-                        net.edges.push_back(std::move(ramp));
-                        ++ramp_edges;
-                    }
+                if (touch == 0) {
+                    // Tap on a surface stretch of the highway: the whole ramp runs at grade.
+                    emit_ramp(tap_nid, surf_nid, 0, kRampSamples - 1, false);
+                } else if (touch >= kRampSamples - 1) {
+                    // No at-grade tail of at least one segment: the ramp stays a single elevated edge.
+                    emit_ramp(tap_nid, surf_nid, 0, kRampSamples - 1, true);
+                } else {
+                    const uint32_t touch_nid = add_hw_node(ramp_pts[static_cast<std::size_t>(touch)]);
+                    emit_ramp(tap_nid, touch_nid, 0, touch, true);
+                    emit_ramp(touch_nid, surf_nid, touch, kRampSamples - 1, false);
                 }
             }
 
@@ -1089,15 +1271,28 @@ void register_road_operators(graph::OperatorRegistry& reg) {
                 return res;
             }
             const auto& hf = *inputs[0].heightfield;
-            auto hcol = resolve_heightfield_cpu(hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            auto hcol = required_height(hf, ctx, res);
             if (!hcol) return res;
-            FloatColumnPtr water_col = hf.layer("water_mask");
+            if (!(std::isfinite(hf.world_size_x) && std::isfinite(hf.world_size_z) &&
+                  hf.world_size_x > 0.0f && hf.world_size_z > 0.0f)) {
+                res.error = "roads.generate_rail_and_quays requires a heightfield with a finite, positive world size";
+                return res;
+            }
+            FloatColumnPtr water_col = optional_layer(hf, "water_mask", ctx, &res.pcie_download_bytes);
 
             CurveNetwork net = inputs[0].curves ? *inputs[0].curves : CurveNetwork{};
-            const float z_ratio = static_cast<float>(std::clamp(param_f64(node, "corridor_z_ratio", 0.72), 0.15, 0.88));
-            const float amp = static_cast<float>(std::clamp(param_f64(node, "curve_amplitude_m", 68.0), 10.0, 150.0));
+            const float z_ratio = param_f32(node, "corridor_z_ratio", 0.72, 0.15, 0.88);
+            const float requested_amp = param_f32(node, "curve_amplitude_m", 68.0, 10.0, 150.0);
             const float W = hf.world_size_x, D = hf.world_size_z;
-            const float margin = 24.0f;
+            // Margins shrink on tiny worlds so the clamp range below never inverts.
+            const float margin = std::min(24.0f, 0.25f * W);
+            const float margin_z = std::min(24.0f, 0.25f * D);
+
+            // The alignment is z(x) = z0 + amp * sin(k * x + c) with k = 1.4 * pi / span, whose tightest curve radius
+            // is 1 / (amp * k^2). Cap the amplitude so the advertised R >= 120 m also holds on small worlds.
+            const float span = std::max(1.0f, W - 2.0f * margin);
+            const float wave_k = (1.4f * kPi) / span;
+            const float amp = std::min(requested_amp, 1.0f / (120.0f * wave_k * wave_k));
 
             // Gentle large-radius (R >= 120m) double-track railway alignment sweeping through the southern valley
             const int N = 52;
@@ -1106,7 +1301,7 @@ void register_road_operators(graph::OperatorRegistry& reg) {
             for (int i = 0; i < N; ++i) {
                 const float t = static_cast<float>(i) / static_cast<float>(N - 1);
                 const float wx = margin + t * (W - 2.0f * margin);
-                const float wz = std::clamp(D * z_ratio + std::sin(t * kPi * 1.4f - 0.5f) * amp, margin, D - margin);
+                const float wz = std::clamp(D * z_ratio + std::sin(t * kPi * 1.4f - 0.5f) * amp, margin_z, D - margin_z);
                 gy[static_cast<std::size_t>(i)] = sample_hf_bilinear(hf, *hcol, wx, wz);
                 pts[static_cast<std::size_t>(i)] = {wx, gy[static_cast<std::size_t>(i)], wz};
             }
@@ -1170,15 +1365,24 @@ void register_road_operators(graph::OperatorRegistry& reg) {
             }
 
             // Pick best dry central point along rail corridor for the Grand Railway Terminal!
-            int best_st = N / 2;
+            // The middle half of the corridor is searched first; if it has no ballast-track sample the whole corridor
+            // is searched, then bridge samples, so the terminal only ends up inside a tunnel when nothing else exists.
+            int best_st = -1;
             float best_score = 1e9f;
-            for (int i = N / 4; i <= (3 * N) / 4; ++i) {
-                if (mode[static_cast<std::size_t>(i)] != 0u) continue;
-                const float dx = pts[static_cast<std::size_t>(i)].x - W * 0.5f;
-                const float sl = sample_slope_deg(hf, *hcol, pts[static_cast<std::size_t>(i)].x, pts[static_cast<std::size_t>(i)].z);
-                const float sc = std::abs(dx) * 0.2f + sl * 6.0f;
-                if (sc < best_score) { best_score = sc; best_st = i; }
-            }
+            auto scan_station = [&](int lo, int hi, uint8_t wanted_mode) {
+                for (int i = lo; i <= hi; ++i) {
+                    if (mode[static_cast<std::size_t>(i)] != wanted_mode) continue;
+                    const float dx = pts[static_cast<std::size_t>(i)].x - W * 0.5f;
+                    const float sl = sample_slope_deg(hf, *hcol, pts[static_cast<std::size_t>(i)].x, pts[static_cast<std::size_t>(i)].z);
+                    const float sc = std::abs(dx) * 0.2f + sl * 6.0f;
+                    if (sc < best_score) { best_score = sc; best_st = i; }
+                }
+            };
+            scan_station(N / 4, (3 * N) / 4, 0u);
+            if (best_st < 0) scan_station(1, N - 2, 0u);
+            if (best_st < 0) scan_station(1, N - 2, 1u);
+            if (best_st < 0) best_st = N / 2;
+            const uint8_t st_mode = mode[static_cast<std::size_t>(best_st)];
             const Vec3f st_p = pts[static_cast<std::size_t>(best_st)];
             const Vec3f st_n = pts[static_cast<std::size_t>(std::min(N - 1, best_st + 1))];
             const float st_yaw = std::atan2(st_n.x - st_p.x, st_n.z - st_p.z);
@@ -1189,6 +1393,10 @@ void register_road_operators(graph::OperatorRegistry& reg) {
             res.output.metadata["rail_station_x"] = std::to_string(st_p.x);
             res.output.metadata["rail_station_z"] = std::to_string(st_p.z);
             res.output.metadata["rail_station_yaw"] = std::to_string(st_yaw);
+            res.output.metadata["rail_station_on"] = (st_mode == 0u) ? "track" : ((st_mode == 1u) ? "bridge" : "tunnel");
+            if (amp < requested_amp) {
+                res.output.metadata["rail_effective_curve_amplitude_m"] = std::to_string(amp);
+            }
             res.ok = true;
             return res;
         },
@@ -1215,7 +1423,7 @@ void register_road_operators(graph::OperatorRegistry& reg) {
                 return res;
             }
             const auto& hf = *inputs[0].heightfield;
-            auto hcol = resolve_heightfield_cpu(hf, "height", ctx, &res.pcie_download_bytes, &res.error);
+            auto hcol = required_height(hf, ctx, res);
             if (!hcol) return res;
 
             nlohmann::json jpts;
@@ -1230,11 +1438,20 @@ void register_road_operators(graph::OperatorRegistry& reg) {
                 return res;
             }
 
+            // Keep-out border; collapses on tiny (or degenerate) worlds so the clamp range never inverts.
+            const float world_x = (std::isfinite(hf.world_size_x) && hf.world_size_x > 0.0f) ? hf.world_size_x : 1.0f;
+            const float world_z = (std::isfinite(hf.world_size_z) && hf.world_size_z > 0.0f) ? hf.world_size_z : 1.0f;
+            const float lo_x = std::min(8.0f, 0.5f * world_x), hi_x = world_x - lo_x;
+            const float lo_z = std::min(8.0f, 0.5f * world_z), hi_z = world_z - lo_z;
+
+            constexpr std::size_t kMaxControlPoints = 4096;
             std::vector<Vec3f> ctrl;
             for (const auto& jp : jpts) {
                 if (!jp.is_object()) continue;
-                const float x = std::clamp(jp.value("x", 0.0f), 8.0f, hf.world_size_x - 8.0f);
-                const float z = std::clamp(jp.value("z", 0.0f), 8.0f, hf.world_size_z - 8.0f);
+                if (ctrl.size() >= kMaxControlPoints) break;
+                // json_f32 never throws: a missing or non-numeric coordinate reads as 0 (then clamps to the border).
+                const float x = std::clamp(json_f32(jp, "x", 0.0f), lo_x, hi_x);
+                const float z = std::clamp(json_f32(jp, "z", 0.0f), lo_z, hi_z);
                 ctrl.push_back({x, sample_hf_bilinear(hf, *hcol, x, z), z});
             }
 
@@ -1242,7 +1459,7 @@ void register_road_operators(graph::OperatorRegistry& reg) {
             if (ctrl.size() >= 2) {
                 const std::string rc_str = param_str(node, "road_class", "Avenue");
                 const bool is_elev = param_bool(node, "elevated", false);
-                const float clr = static_cast<float>(std::clamp(param_f64(node, "clearance_m", 10.0), 0.0, 40.0));
+                const float clr = param_f32(node, "clearance_m", 10.0, 0.0, 40.0);
 
                 RoadClass rc = RoadClass::Avenue;
                 if (rc_str == "Highway") rc = RoadClass::Highway;
@@ -1265,8 +1482,8 @@ void register_road_operators(graph::OperatorRegistry& reg) {
                             return 0.5f * ((2.0f * b) + (-a + c) * t + (2.0f * a - 5.0f * b + 4.0f * c - d) * t2 +
                                            (-a + 3.0f * b - 3.0f * c + d) * t3);
                         };
-                        const float sx = std::clamp(cr(p0.x, p1.x, p2.x, p3.x), 8.0f, hf.world_size_x - 8.0f);
-                        const float sz = std::clamp(cr(p0.z, p1.z, p2.z, p3.z), 8.0f, hf.world_size_z - 8.0f);
+                        const float sx = std::clamp(cr(p0.x, p1.x, p2.x, p3.x), lo_x, hi_x);
+                        const float sz = std::clamp(cr(p0.z, p1.z, p2.z, p3.z), lo_z, hi_z);
                         const float sy = sample_hf_bilinear(hf, *hcol, sx, sz) + (is_elev ? clr : 0.0f);
                         samples.push_back({sx, sy, sz});
                     }

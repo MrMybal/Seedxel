@@ -10,10 +10,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <string>
 #include <tuple>
+#include <vector>
 
 namespace sx::ops {
 
@@ -28,6 +31,50 @@ const char* layer_name_str(StreamingLayer l) {
         case StreamingLayer::L4_MicroCm: return "L4_MicroCm";
     }
     return "L1_Meso";
+}
+
+// Instance prototypes are looked up by id (the id normally equals the index in the prototype table).
+const InstancePrototype* find_instance_prototype(const InstanceSet& inst, uint32_t pid) {
+    if (pid < inst.prototypes.size() && inst.prototypes[pid].id == pid) return &inst.prototypes[pid];
+    for (const auto& p : inst.prototypes) {
+        if (p.id == pid) return &p;
+    }
+    return nullptr;
+}
+
+// Instance families by prototype stratum: 0 = canopy trees, 1-2 = shrubs / ground cover / rocks,
+// >= 3 (or category "modular_piece") = architectural kit modules appended by city.assemble_modular_kit.
+enum class InstanceFamily { Canopy, Near, ModularKit };
+
+InstanceFamily classify_instance(const InstanceSet& inst, uint32_t pid) {
+    const InstancePrototype* proto = find_instance_prototype(inst, pid);
+    if (!proto) return InstanceFamily::Near;
+    if (proto->stratum >= 3u || proto->category == "modular_piece") return InstanceFamily::ModularKit;
+    return proto->stratum == 0u ? InstanceFamily::Canopy : InstanceFamily::Near;
+}
+
+bool is_finite_xz(const Vec3f& p) {
+    return std::isfinite(p.x) && std::isfinite(p.z);
+}
+
+// A name that is used as a file name inside an export directory must not be able to leave it.
+bool is_plain_file_name(const std::string& name) {
+    if (name.empty() || name == "." || name == "..") return false;
+    for (const char ch : name) {
+        if (ch == '/' || ch == '\\' || ch == ':' || static_cast<unsigned char>(ch) < 0x20u) return false;
+    }
+    return name.find("..") == std::string::npos;
+}
+
+// Layer names become file names: keep letters, digits, '_' and '-' only.
+std::string safe_file_stem(const std::string& name) {
+    std::string out;
+    out.reserve(name.size());
+    for (const char ch : name) {
+        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+        out.push_back(ok ? ch : '_');
+    }
+    return out.empty() ? std::string("layer") : out;
 }
 
 struct CellKey {
@@ -119,11 +166,15 @@ void register_game_operators(graph::OperatorRegistry& registry) {
                 for (const auto& b : in.city->buildings) {
                     const float total_h = static_cast<float>(b.floors) * b.floor_height_m;
                     // Merged simplified physics box collider per building shell (replaces hundreds of wall colliders!)
+                    // The box covers what the building really occupies: the polygonal footprint (oriented bounding
+                    // box in the facade frame) or the rectangle plus its L / U wings.
+                    float fx0 = 0.0f, fx1 = 0.0f, fz0 = 0.0f, fz1 = 0.0f;
+                    b.local_footprint_bounds(fx0, fx1, fz0, fz1);
                     pkg->simplified_colliders.push_back({
                         b.id,
                         "box",
-                        {b.center.x, b.center.y + total_h * 0.5f, b.center.z},
-                        {b.width_m * 0.5f, total_h * 0.5f, b.depth_m * 0.5f},
+                        b.local_to_world({(fx0 + fx1) * 0.5f, total_h * 0.5f, (fz0 + fz1) * 0.5f}),
+                        {(fx1 - fx0) * 0.5f, total_h * 0.5f, (fz1 - fz0) * 0.5f},
                         b.yaw_rad,
                     });
 
@@ -161,6 +212,7 @@ void register_game_operators(graph::OperatorRegistry& registry) {
 
                 // Street props -> L2_Near
                 for (const auto& prop : in.city->street_props) {
+                    if (!is_finite_xz(prop.world_pos)) continue;
                     auto& c2 = get_cell(StreamingLayer::L2_Near, prop.world_pos.x, prop.world_pos.z, l2_sz, 220.0f, "DL_City_StreetProps");
                     c2.instance_count += 1;
                     c2.estimated_triangles += 120;
@@ -173,9 +225,21 @@ void register_game_operators(graph::OperatorRegistry& registry) {
             // Foliage InstanceSet: Canopy trees -> L1_Meso, Shrubs/Ground/Rocks -> L2_Near
             if (in.instances && !in.instances->empty()) {
                 const auto& inst = *in.instances;
-                for (std::size_t i = 0; i < inst.count(); ++i) {
-                    const uint32_t pid = inst.prototype_ids[i];
-                    const bool is_canopy = (pid < inst.prototypes.size() && inst.prototypes[pid].stratum == 0);
+                const std::size_t inst_count = std::min(inst.positions.size(), inst.prototype_ids.size());
+                for (std::size_t i = 0; i < inst_count; ++i) {
+                    if (!is_finite_xz(inst.positions[i])) continue;
+                    const InstanceFamily family = classify_instance(inst, inst.prototype_ids[i]);
+                    if (family == InstanceFamily::ModularKit) {
+                        // Architectural kit modules stream with the building exteriors, not with the foliage.
+                        auto& cell = get_cell(StreamingLayer::L1_Meso, inst.positions[i].x, inst.positions[i].z, l1_sz, 1200.0f, "DL_City_ModularKit");
+                        cell.instance_count += 1;
+                        cell.estimated_triangles += 48;
+                        cell.bounds.expand(inst.positions[i]);
+                        cell.unique_meshes = std::max<std::size_t>(cell.unique_meshes, 6);
+                        ++pkg->total_instances;
+                        continue;
+                    }
+                    const bool is_canopy = (family == InstanceFamily::Canopy);
                     auto& cell = is_canopy
                                      ? get_cell(StreamingLayer::L1_Meso, inst.positions[i].x, inst.positions[i].z, l1_sz, 1000.0f, "DL_Foliage_Canopy")
                                      : get_cell(StreamingLayer::L2_Near, inst.positions[i].x, inst.positions[i].z, l2_sz, 180.0f, "DL_Foliage_Near");
@@ -192,6 +256,7 @@ void register_game_operators(graph::OperatorRegistry& registry) {
                 if (micro_strat == "cells") {
                     const auto& md = *in.micro_details;
                     for (std::size_t i = 0; i < md.count(); ++i) {
+                        if (!is_finite_xz(md.positions[i])) continue;
                         auto& c4 = get_cell(StreamingLayer::L4_MicroCm, md.positions[i].x, md.positions[i].z, l4_sz, 28.0f, "DL_Micro_Details_CM");
                         c4.instance_count += 1;
                         c4.estimated_triangles += 8;
@@ -245,7 +310,14 @@ void register_game_operators(graph::OperatorRegistry& registry) {
                 return res;
             }
             const auto& in = inputs[0];
-            const std::filesystem::path root(param_str(node, "output_dir", "ue5_world_package"));
+            // output_dir is the user's chosen destination (any relative or absolute directory); every file name
+            // used inside it is fixed or sanitised, so nothing is written outside of it.
+            const std::string out_dir = param_str(node, "output_dir", "ue5_world_package");
+            if (out_dir.empty()) {
+                res.error = "game.export_ue5_package: output_dir must not be empty";
+                return res;
+            }
+            const std::filesystem::path root = std::filesystem::path(out_dir).lexically_normal();
             const bool export_glbs = param_bool(node, "export_baked_glbs", true);
 
             std::error_code ec;
@@ -259,6 +331,8 @@ void register_game_operators(graph::OperatorRegistry& registry) {
                 {"schema", "seedxel.ue5_package.v1"},
                 {"target_unreal", "5.5+"},
                 {"coordinate_system", "RightHanded_YUp_Meters_ConvertTo_UE_LeftHanded_ZUp_cm"},
+                // Every yaw_rad of the package (buildings, placements, furniture, colliders, instances)
+                {"yaw_convention", "local +X -> world (cos, 0, sin); local +Z (front) -> world (-sin, 0, cos)"},
             };
 
             // 1. Landscape & Weightmaps (32-bit float OpenEXR)
@@ -274,7 +348,7 @@ void register_game_operators(graph::OperatorRegistry& registry) {
                 for (const auto& lname : hf.layer_names()) {
                     auto col = resolve_heightfield_cpu(hf, lname, ctx, &res.pcie_download_bytes);
                     if (!col) continue;
-                    const auto exr_rel = "landscape/" + lname + ".exr";
+                    const auto exr_rel = "landscape/" + safe_file_stem(lname) + ".exr";
                     if (!io::write_exr_f32((root / exr_rel).string(), hf.width, hf.height, col->data(), &res.error)) {
                         return res;
                     }
@@ -298,8 +372,22 @@ void register_game_operators(graph::OperatorRegistry& registry) {
                         {"floors", b.floors},
                         {"floor_height_m", b.floor_height_m},
                         {"data_layer", "DL_City_Exteriors"},
+                        {"shape", static_cast<int>(b.shape)},
+                        {"roof_style", static_cast<int>(b.roof_style)},
+                        {"civic_kind", static_cast<int>(b.civic_kind)},
+                        {"is_landmark", b.is_landmark},
+                        {"entrance_m", {b.entrance_world_pos.x, b.entrance_world_pos.y, b.entrance_world_pos.z}},
                         {"placements", nlohmann::json::array()},
                     };
+                    // Exact outline of wall-to-wall (polygonal) buildings; width_m / depth_m then only describe
+                    // the rectangular interior proxy. Empty for rectangular footprints.
+                    nlohmann::json jpoly = nlohmann::json::array();
+                    if (b.shape == BuildingFootprintShape::Polygonal) {
+                        for (const auto& pv : b.footprint_polygon) {
+                            jpoly.push_back({pv.x, pv.y, pv.z});
+                        }
+                    }
+                    jb_ext["footprint_polygon_m"] = std::move(jpoly);
                     nlohmann::json jb_int{
                         {"building_id", b.id},
                         {"data_layer", "DL_Building_" + std::to_string(b.id) + "_Interior"},
@@ -347,36 +435,84 @@ void register_game_operators(graph::OperatorRegistry& registry) {
             // 3. Partitioned HISM Foliage Cells (L1 Canopy + L2 Near)
             if (in.instances && !in.instances->empty()) {
                 const auto& inst = *in.instances;
-                nlohmann::json protos = nlohmann::json::array();
+                nlohmann::json foliage_protos = nlohmann::json::array();
+                nlohmann::json kit_protos = nlohmann::json::array();
                 for (const auto& p : inst.prototypes) {
-                    protos.push_back({{"id", p.id}, {"name", p.name}, {"category", p.category}, {"stratum", p.stratum}});
+                    const bool is_kit = (p.stratum >= 3u || p.category == "modular_piece");
+                    nlohmann::json jp{{"id", p.id}, {"name", p.name}, {"category", p.category}, {"stratum", p.stratum}};
+                    if (!p.asset_path.empty()) jp["asset_path"] = p.asset_path;
+                    if (is_kit) kit_protos.push_back(std::move(jp));
+                    else foliage_protos.push_back(std::move(jp));
+                }
+
+                // The HISM grids use the cell sizes chosen by game.segment_world when it ran upstream, so the
+                // exported cells are the ones listed in the manifest's streaming section.
+                float l1_csz = 128.0f;
+                float l2_csz = 32.0f;
+                if (in.game_package) {
+                    bool found_l1 = false, found_l2 = false;
+                    for (const auto& c : in.game_package->cells) {
+                        if (!(c.cell_size_m > 0.0f)) continue;
+                        if (!found_l1 && c.layer == StreamingLayer::L1_Meso) {
+                            l1_csz = c.cell_size_m;
+                            found_l1 = true;
+                        } else if (!found_l2 && c.layer == StreamingLayer::L2_Near) {
+                            l2_csz = c.cell_size_m;
+                            found_l2 = true;
+                        }
+                        if (found_l1 && found_l2) break;
+                    }
                 }
 
                 nlohmann::json l1_cells = nlohmann::json::object();
                 nlohmann::json l2_cells = nlohmann::json::object();
-                for (std::size_t i = 0; i < inst.count(); ++i) {
+                nlohmann::json kit_cells = nlohmann::json::object();
+                std::size_t foliage_count = 0;
+                std::size_t kit_count = 0;
+                const std::size_t inst_count = std::min(inst.positions.size(), inst.prototype_ids.size());
+                for (std::size_t i = 0; i < inst_count; ++i) {
+                    if (!is_finite_xz(inst.positions[i])) continue;
                     const uint32_t pid = inst.prototype_ids[i];
-                    const bool is_canopy = (pid < inst.prototypes.size() && inst.prototypes[pid].stratum == 0);
-                    const float csz = is_canopy ? 128.0f : 32.0f;
+                    const InstanceFamily family = classify_instance(inst, pid);
+                    const float csz = (family == InstanceFamily::Near) ? l2_csz : l1_csz;
                     const int32_t cx = static_cast<int32_t>(std::floor(inst.positions[i].x / csz));
                     const int32_t cz = static_cast<int32_t>(std::floor(inst.positions[i].z / csz));
                     const std::string key = std::to_string(cx) + "_" + std::to_string(cz);
                     nlohmann::json item = {
                         inst.positions[i].x, inst.positions[i].y, inst.positions[i].z,
-                        inst.yaw_radians[i], inst.scales[i], pid, inst.health[i],
+                        i < inst.yaw_radians.size() ? inst.yaw_radians[i] : 0.0f,
+                        i < inst.scales.size() ? inst.scales[i] : 1.0f,
+                        pid,
+                        i < inst.health.size() ? inst.health[i] : 1.0f,
                     };
-                    if (is_canopy) l1_cells[key].push_back(std::move(item));
-                    else l2_cells[key].push_back(std::move(item));
+                    if (family == InstanceFamily::ModularKit) {
+                        kit_cells[key].push_back(std::move(item));
+                        ++kit_count;
+                    } else {
+                        if (family == InstanceFamily::Canopy) l1_cells[key].push_back(std::move(item));
+                        else l2_cells[key].push_back(std::move(item));
+                        ++foliage_count;
+                    }
                 }
                 std::ofstream(root / "foliage/hism_L1_canopy.json")
-                    << nlohmann::json{{"cell_size_m", 128.0}, {"cull_distance_m", 1000.0}, {"prototypes", protos}, {"cells", std::move(l1_cells)}}.dump() << '\n';
+                    << nlohmann::json{{"cell_size_m", l1_csz}, {"cull_distance_m", 1000.0}, {"prototypes", foliage_protos}, {"cells", std::move(l1_cells)}}.dump() << '\n';
                 std::ofstream(root / "foliage/hism_L2_near.json")
-                    << nlohmann::json{{"cell_size_m", 32.0}, {"cull_distance_m", 180.0}, {"prototypes", protos}, {"cells", std::move(l2_cells)}}.dump() << '\n';
+                    << nlohmann::json{{"cell_size_m", l2_csz}, {"cull_distance_m", 180.0}, {"prototypes", foliage_protos}, {"cells", std::move(l2_cells)}}.dump() << '\n';
                 manifest["foliage"] = {
-                    {"total_instances", inst.count()},
+                    {"total_instances", foliage_count},
                     {"hism_L1_file", "foliage/hism_L1_canopy.json"},
                     {"hism_L2_file", "foliage/hism_L2_near.json"},
                 };
+                if (kit_count > 0) {
+                    // Architectural kit modules (city.assemble_modular_kit) are building parts, not foliage.
+                    std::ofstream(root / "buildings/modular_kit_hism.json")
+                        << nlohmann::json{{"cell_size_m", l1_csz}, {"cull_distance_m", 1200.0}, {"prototypes", kit_protos}, {"cells", std::move(kit_cells)}}.dump() << '\n';
+                    manifest["modular_kit"] = {
+                        {"total_instances", kit_count},
+                        {"hism_file", "buildings/modular_kit_hism.json"},
+                        {"data_layer", "DL_City_ModularKit"},
+                    };
+                }
             }
 
             // 4. ZoneGraph / Multi-Agent Navigation & Smart Objects
@@ -501,11 +637,21 @@ void register_game_operators(graph::OperatorRegistry& registry) {
         },
         [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
             OpResult res;
-            const std::filesystem::path root(param_str(node, "output_dir", "ue5_pcg_export"));
+            const std::string out_dir = param_str(node, "output_dir", "ue5_pcg_export");
+            if (out_dir.empty()) {
+                res.error = "unreal.export_pcg: output_dir must not be empty";
+                return res;
+            }
+            const std::filesystem::path root = std::filesystem::path(out_dir).lexically_normal();
+            // graph_name becomes a file name inside output_dir: it must not be a path that can leave it.
+            const std::string gname = param_str(node, "graph_name", "PCG_SeedxelMicroScatter");
+            if (!is_plain_file_name(gname) || std::filesystem::path(gname).is_absolute()) {
+                res.error = "unreal.export_pcg: graph_name must be a plain asset name (no path separators, ':' or '..')";
+                return res;
+            }
             std::error_code ec;
             std::filesystem::create_directories(root, ec);
 
-            const std::string gname = param_str(node, "graph_name", "PCG_SeedxelMicroScatter");
             const bool do_hlsl = param_bool(node, "transpile_slang_to_hlsl", true);
 
             nlohmann::json pcg_graph{
