@@ -1,5 +1,6 @@
 add_library(sx_ops_game STATIC
     src/game_ops.cpp
+    src/json_file.cpp
 )
 add_library(Seedxel::OpsGame ALIAS sx_ops_game)
 

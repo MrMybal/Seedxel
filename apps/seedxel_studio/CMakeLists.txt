@@ -1,7 +1,12 @@
 add_executable(seedxel-studio
     src/main.cpp
     src/installation.cpp
+    src/scene_job.cpp
 )
+if(WIN32)
+    # UTF-8 as the process code page: the narrow Windows calls of the libraries accept every file name.
+    target_sources(seedxel-studio PRIVATE seedxel-studio.manifest)
+endif()
 target_link_libraries(seedxel-studio PRIVATE
     Seedxel::Mcp
     CyUI::Core

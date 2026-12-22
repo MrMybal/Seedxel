@@ -5,8 +5,15 @@ target_include_directories(sx_tinyexr_miniz PUBLIC "${tinyexr_SOURCE_DIR}/deps/m
 set_target_properties(sx_tinyexr_miniz PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(sx_io STATIC
+    src/mesh_util.cpp
     src/exr_io.cpp
     src/glb_io.cpp
+    src/obj_io.cpp
+    src/fbx_io.cpp
+    src/usda_io.cpp
+    src/blend_io.cpp
+    src/uasset_io.cpp
+    src/destruction_io.cpp
     src/universal_mesh_io.cpp
     src/modular_kit_io.cpp
     src/file_watcher.cpp

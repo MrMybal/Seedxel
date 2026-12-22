@@ -1,5 +1,8 @@
 #include "sx/ops/world_ops.hpp"
 
+#include "road_junctions.hpp"
+#include "sx/core/parallel.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -83,6 +86,18 @@ float dist_point_to_segment_2d(float px, float pz,
     const float dx = px - cx;
     const float dz = pz - cz;
     return std::sqrt(dx * dx + dz * dz);
+}
+
+// Largest value of a layer along AB, sampled every 3 m so a narrow river between two road samples is seen.
+float max_along_segment(const Heightfield& hf, const std::vector<float>& data, const Vec3f& a, const Vec3f& b) {
+    const float len = std::hypot(b.x - a.x, b.z - a.z);
+    const int steps = static_cast<int>(std::clamp(std::ceil(len / 3.0f), 1.0f, 1024.0f));
+    float best = 0.0f;
+    for (int k = 0; k <= steps; ++k) {
+        const float t = static_cast<float>(k) / static_cast<float>(steps);
+        best = std::max(best, sample_hf_bilinear(hf, data, a.x + (b.x - a.x) * t, a.z + (b.z - a.z) * t));
+    }
+    return best;
 }
 
 float quintic_smoothstep(float edge0, float edge1, float x) {
@@ -216,8 +231,7 @@ struct RoadBuilder {
                 if (fl > max_flow) max_flow = fl;
             }
             if (water_mask) {
-                const float wm = sample_hf_bilinear(hf, *water_mask, edge.samples[i].x, edge.samples[i].z);
-                if (wm > max_water) max_water = wm;
+                max_water = std::max(max_water, max_along_segment(hf, *water_mask, edge.samples[i > 0 ? i - 1 : 0], edge.samples[i]));
             }
             edge.samples[i].y = ground_y * 0.65f + linear_y * 0.35f;
         }
@@ -346,6 +360,314 @@ struct TensorField2D {
     }
 };
 
+// Replaces one occurrence of `from` in a node's incident edges.
+void replace_incident(CurveNode& node, uint32_t from, uint32_t to) {
+    for (auto it = node.incident_edges.rbegin(); it != node.incident_edges.rend(); ++it) {
+        if (*it == from) {
+            *it = to;
+            return;
+        }
+    }
+}
+
+// Node of edge `eid` at parameter t of its segment `seg`: one of its ends when it lies within merge_m of it,
+// otherwise a new node that cuts the edge in two. The first part keeps the id `eid`.
+uint32_t split_edge(CurveNetwork& net, uint32_t eid, std::size_t seg, float t, float merge_m) {
+    const CurveEdge source = net.edges[eid];
+    const Vec3f p = source.samples[seg] + (source.samples[seg + 1] - source.samples[seg]) * t;
+    for (const uint32_t end : {source.start_node, source.end_node}) {
+        if (end < net.nodes.size() &&
+            std::hypot(net.nodes[end].position.x - p.x, net.nodes[end].position.z - p.z) <= merge_m) return end;
+    }
+    const uint32_t nid = static_cast<uint32_t>(net.nodes.size());
+    const uint32_t tail_id = static_cast<uint32_t>(net.edges.size());
+    CurveEdge head = source, tail = source;
+    const auto cut = static_cast<std::ptrdiff_t>(seg + 1);
+    head.samples.assign(source.samples.begin(), source.samples.begin() + cut);
+    if (head.samples.size() > 1 && t < 1.0e-3f) head.samples.pop_back();
+    head.samples.push_back(p);
+    tail.samples.assign(1, p);
+    tail.samples.insert(tail.samples.end(), source.samples.begin() + cut + (t > 0.999f && seg + 2 < source.samples.size() ? 1 : 0),
+                        source.samples.end());
+    head.end_node = nid;
+    tail.id = tail_id;
+    tail.start_node = nid;
+    if (source.end_node < net.nodes.size()) replace_incident(net.nodes[source.end_node], eid, tail_id);
+    CurveNode node;
+    node.id = nid;
+    node.position = p;
+    node.incident_edges = {eid, tail_id};
+    net.nodes.push_back(std::move(node));
+    net.edges[eid] = std::move(head);
+    net.edges.push_back(std::move(tail));
+    return nid;
+}
+
+struct DrawnRoad {
+    RoadClass road_class = RoadClass::Avenue;
+    float width = 10.5f;
+    float sidewalk = 2.2f;
+    uint32_t lanes = 2;
+    float speed_limit_kmh = 60.0f;
+};
+
+bool parse_drawn_road(const std::string& name, DrawnRoad& out) {
+    std::string key;
+    for (const char ch : name) key.push_back(ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch - 'A' + 'a') : ch);
+    if (key == "avenue") out = {RoadClass::Avenue, 10.5f, 2.2f, 2u, 60.0f};
+    else if (key == "highway") out = {RoadClass::Highway, 14.0f, 2.2f, 4u, 100.0f};
+    else if (key == "street") out = {RoadClass::Street, 7.0f, 2.0f, 2u, 40.0f};
+    else if (key == "alley") out = {RoadClass::Alley, 4.5f, 1.0f, 1u, 25.0f};
+    else if (key == "path") out = {RoadClass::Path, 2.4f, 0.0f, 1u, 6.0f};
+    else if (key == "rail") out = {RoadClass::Rail, 5.4f, 0.0f, 2u, 160.0f};
+    else if (key == "river") out = {RoadClass::River, 10.5f, 0.0f, 2u, 0.0f};
+    else return false;
+    return true;
+}
+
+struct DrawnRoadStats {
+    std::size_t edges = 0;
+    std::size_t bridges = 0;
+    std::size_t junctions = 0;
+};
+
+// Adds an at-grade polyline to the network: it shares a node with every compatible road it crosses (or ends on, within
+// snap_m), and the stretches over water become bridge edges spanning from bank to bank.
+void connect_drawn_road(CurveNetwork& net,
+                        const DrawnRoad& road,
+                        const std::vector<Vec3f>& line,
+                        const Heightfield& hf,
+                        const std::vector<float>& heights,
+                        const std::vector<float>* water_mask,
+                        const std::vector<float>* water_depth,
+                        bool connect,
+                        float snap_m,
+                        DrawnRoadStats& stats) {
+    const std::size_t n = line.size();
+    std::vector<float> along(n, 0.0f);
+    for (std::size_t i = 1; i < n; ++i) along[i] = along[i - 1] + std::hypot(line[i].x - line[i - 1].x, line[i].z - line[i - 1].z);
+    const float total = along.back();
+
+    // Water under the line: the mask, plus river curves that have not been carved into the terrain.
+    std::vector<uint8_t> wet(n, 0u);
+    if (water_mask) {
+        for (std::size_t i = 1; i < n; ++i) {
+            if (max_along_segment(hf, *water_mask, line[i - 1], line[i]) > 0.05f) wet[i - 1] = wet[i] = 1u;
+        }
+    }
+    for (const CurveEdge& e : net.edges) {
+        if (e.road_class != RoadClass::River) continue;
+        const float reach = 0.5f * e.width + 3.0f;
+        for (std::size_t k = 1; k < e.samples.size(); ++k) {
+            const Vec3f& a = e.samples[k - 1];
+            const Vec3f& b = e.samples[k];
+            for (std::size_t i = 0; i < n; ++i) {
+                if (line[i].x < std::min(a.x, b.x) - reach || line[i].x > std::max(a.x, b.x) + reach ||
+                    line[i].z < std::min(a.z, b.z) - reach || line[i].z > std::max(a.z, b.z) + reach) continue;
+                float t = 0.0f;
+                if (dist_point_to_segment_2d(line[i].x, line[i].z, a.x, a.z, b.x, b.z, t) < reach) wet[i] = 1u;
+            }
+        }
+    }
+    // Abutments stand on dry ground, a few metres behind the bank.
+    constexpr float kAbutment = 7.0f;
+    std::vector<uint8_t> deck = wet;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (wet[i] == 0u) continue;
+        for (std::size_t k = i; k-- > 0u && along[i] - along[k] <= kAbutment;) deck[k] = 1u;
+        for (std::size_t k = i + 1; k < n && along[k] - along[i] <= kAbutment; ++k) deck[k] = 1u;
+    }
+
+    struct Join {
+        float at;
+        uint32_t node;
+    };
+    std::vector<Join> joins;
+    if (connect) {
+        struct Hit {
+            uint32_t edge;
+            std::size_t seg;
+            float t;
+            float at;
+        };
+        std::vector<Hit> hits;
+        auto joinable = [&](const CurveEdge& e) {
+            if (e.samples.size() < 2 || e.is_tunnel || e.is_elevated || e.road_class == RoadClass::River) return false;
+            return (e.road_class == RoadClass::Rail) == (road.road_class == RoadClass::Rail);
+        };
+        Bounds3f line_box;
+        for (const Vec3f& p : line) line_box.expand(p);
+        struct Nearest {
+            float d = std::numeric_limits<float>::infinity();
+            Hit hit{};
+        } nearest[2];
+        const uint32_t edge_count = static_cast<uint32_t>(net.edges.size());
+        for (uint32_t eid = 0; eid < edge_count; ++eid) {
+            const CurveEdge& e = net.edges[eid];
+            if (!joinable(e)) continue;
+            const float reach = snap_m + 0.5f * e.total_width();
+            for (std::size_t k = 0; k + 1 < e.samples.size(); ++k) {
+                const Vec3f& a = e.samples[k];
+                const Vec3f& b = e.samples[k + 1];
+                if (std::max(a.x, b.x) + reach < line_box.min_pt.x || std::min(a.x, b.x) - reach > line_box.max_pt.x ||
+                    std::max(a.z, b.z) + reach < line_box.min_pt.z || std::min(a.z, b.z) - reach > line_box.max_pt.z) continue;
+                for (const int end : {0, 1}) {
+                    const Vec3f& p = end == 0 ? line.front() : line.back();
+                    float t = 0.0f;
+                    const float d = dist_point_to_segment_2d(p.x, p.z, a.x, a.z, b.x, b.z, t);
+                    if (snap_m > 0.0f && d <= reach && d < nearest[end].d) nearest[end] = {d, {eid, k, t, end == 0 ? 0.0f : total}};
+                }
+                const float ex = b.x - a.x, ez = b.z - a.z;
+                for (std::size_t i = 0; i + 1 < n; ++i) {
+                    const float dx = line[i + 1].x - line[i].x, dz = line[i + 1].z - line[i].z;
+                    const float det = dx * ez - dz * ex;
+                    if (std::abs(det) < 1.0e-6f) continue;
+                    const float ox = a.x - line[i].x, oz = a.z - line[i].z;
+                    const float u = (ox * ez - oz * ex) / det;
+                    const float t = (ox * dz - oz * dx) / det;
+                    if (u < 0.0f || u >= 1.0f || t < 0.0f || t > 1.0f) continue;
+                    hits.push_back({eid, k, t, along[i] + u * (along[i + 1] - along[i])});
+                }
+            }
+        }
+        // An end that overshoots or stops short of a road is moved onto it.
+        for (const int end : {0, 1}) {
+            if (!(nearest[end].d < std::numeric_limits<float>::infinity())) continue;
+            const bool crossed = std::any_of(hits.begin(), hits.end(), [&](const Hit& h) {
+                return std::abs(h.at - (end == 0 ? 0.0f : total)) <= snap_m + 0.5f * net.edges[h.edge].total_width();
+            });
+            if (!crossed) hits.push_back(nearest[end].hit);
+        }
+        // Cutting an edge from its far end keeps the positions of the remaining hits valid.
+        std::stable_sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
+            if (a.edge != b.edge) return a.edge < b.edge;
+            if (a.seg != b.seg) return a.seg > b.seg;
+            return a.t > b.t;
+        });
+        for (const Hit& h : hits) {
+            const float merge = std::max(6.0f, 0.5f * std::max(road.width, net.edges[h.edge].width));
+            joins.push_back({h.at, split_edge(net, h.edge, h.seg, h.t, merge)});
+        }
+        std::stable_sort(joins.begin(), joins.end(), [](const Join& a, const Join& b) {
+            return a.at != b.at ? a.at < b.at : a.node < b.node;
+        });
+        std::vector<Join> kept;
+        for (const Join& j : joins) {
+            const bool repeated = !kept.empty() && (kept.back().node == j.node || j.at - kept.back().at < 1.0f);
+            if (!repeated) kept.push_back(j);
+        }
+        joins = std::move(kept);
+    }
+
+    struct Point {
+        Vec3f p;
+        float at;
+        bool deck;
+        bool wet;
+        uint32_t node;
+    };
+    std::vector<Point> pts;
+    float first_at = 0.0f, last_at = total;
+    if (!joins.empty() && total > 2.0f * (snap_m + road.width)) {
+        // The stub beyond a road that the end merely overshoots is dropped.
+        const float overshoot = snap_m + 0.5f * road.width;
+        if (joins.front().at <= overshoot) first_at = joins.front().at;
+        if (total - joins.back().at <= overshoot && joins.back().at > first_at) last_at = joins.back().at;
+    }
+    std::size_t next_join = 0;
+    auto push_join = [&](std::size_t i) {
+        const Join& j = joins[next_join++];
+        while (!pts.empty() && pts.back().node == UINT32_MAX && j.at - pts.back().at < 2.0f && pts.back().at > first_at) pts.pop_back();
+        const std::size_t prev = i > 0 ? i - 1 : 0;
+        pts.push_back({net.nodes[j.node].position, j.at, deck[prev] != 0u && deck[i] != 0u, wet[prev] != 0u && wet[i] != 0u, j.node});
+    };
+    for (std::size_t i = 0; i < n; ++i) {
+        while (next_join < joins.size() && joins[next_join].at <= along[i]) push_join(i);
+        if (along[i] < first_at || along[i] > last_at) continue;
+        if (!pts.empty() && pts.back().node != UINT32_MAX && along[i] - pts.back().at < 2.0f && i + 1 < n) continue;
+        if (!pts.empty() && along[i] - pts.back().at < 1.0e-3f) continue;
+        pts.push_back({line[i], along[i], deck[i] != 0u, wet[i] != 0u, UINT32_MAX});
+    }
+    while (next_join < joins.size()) push_join(n - 1);
+    if (pts.size() < 2) return;
+
+    // Cuts: both ends, every shared node, both abutments of every bridge.
+    const std::size_t m = pts.size();
+    auto bridged = [&](std::size_t i) { return pts[i].deck && pts[i + 1].deck; };
+    std::vector<std::size_t> cuts{0};
+    for (std::size_t i = 1; i + 1 < m; ++i) {
+        if (pts[i].node != UINT32_MAX || bridged(i - 1) != bridged(i)) cuts.push_back(i);
+    }
+    cuts.push_back(m - 1);
+
+    // The road eases into the height of the nodes it shares.
+    std::vector<float> ground(m);
+    for (std::size_t i = 0; i < m; ++i) ground[i] = sample_hf_bilinear(hf, heights, pts[i].p.x, pts[i].p.z);
+    std::vector<float> level = ground;
+    for (std::size_t c = 0; c < m; ++c) {
+        if (pts[c].node == UINT32_MAX) continue;
+        const float delta = net.nodes[pts[c].node].position.y - ground[c];
+        for (std::size_t i = 0; i < m; ++i) {
+            const float t = 1.0f - std::abs(pts[i].at - pts[c].at) / 25.0f;
+            if (t > 0.0f && (i == c || pts[i].node == UINT32_MAX)) level[i] += delta * t * t * (3.0f - 2.0f * t);
+        }
+    }
+    for (std::size_t i = 0; i < m; ++i) {
+        pts[i].p.y = pts[i].node != UINT32_MAX ? net.nodes[pts[i].node].position.y : level[i];
+    }
+
+    for (std::size_t c = 0; c + 1 < cuts.size(); ++c) {
+        for (const std::size_t i : {cuts[c], cuts[c + 1]}) {
+            if (pts[i].node != UINT32_MAX) continue;
+            pts[i].node = static_cast<uint32_t>(net.nodes.size());
+            net.nodes.push_back({pts[i].node, pts[i].p, {}});
+        }
+    }
+    for (std::size_t c = 0; c + 1 < cuts.size(); ++c) {
+        const std::size_t i0 = cuts[c], i1 = cuts[c + 1];
+        if (pts[i0].node == pts[i1].node && pts[i1].at - pts[i0].at < 20.0f) continue;
+        CurveEdge e;
+        e.id = static_cast<uint32_t>(net.edges.size());
+        e.start_node = pts[i0].node;
+        e.end_node = pts[i1].node;
+        e.road_class = road.road_class;
+        e.width = road.width;
+        e.sidewalk_width = road.sidewalk;
+        e.lanes = road.lanes;
+        e.speed_limit_kmh = road.speed_limit_kmh;
+        e.is_bridge = bridged(i0);
+        for (std::size_t i = i0; i <= i1; ++i) e.samples.push_back(pts[i].p);
+        if (e.is_bridge) {
+            const float len = std::max(0.1f, pts[i1].at - pts[i0].at);
+            const float y0 = pts[i0].p.y, y1 = pts[i1].p.y;
+            const float arch = std::min(2.2f, 0.04f * len);
+            float lift = 0.0f;
+            std::vector<float> rise(i1 - i0 + 1);
+            for (std::size_t i = i0; i <= i1; ++i) {
+                const float t = (pts[i].at - pts[i0].at) / len;
+                const float plateau = std::min(1.0f, 5.0f * std::min(t, 1.0f - t));
+                rise[i - i0] = plateau * plateau * (3.0f - 2.0f * plateau);
+                e.samples[i - i0].y = y0 + (y1 - y0) * t + arch * std::sin(t * kPi);
+                if (!pts[i].wet || plateau < 0.5f) continue;
+                const float depth = water_depth ? std::max(0.0f, sample_hf_bilinear(hf, *water_depth, pts[i].p.x, pts[i].p.z)) : 0.0f;
+                lift = std::max(lift, (ground[i] + depth + 1.5f - e.samples[i - i0].y) / rise[i - i0]);
+            }
+            float clearance = 0.0f;
+            for (std::size_t i = i0; i <= i1; ++i) {
+                e.samples[i - i0].y += lift * rise[i - i0];
+                clearance = std::max(clearance, e.samples[i - i0].y - ground[i]);
+            }
+            e.deck_clearance_m = clearance;
+            ++stats.bridges;
+        }
+        net.nodes[e.start_node].incident_edges.push_back(e.id);
+        net.nodes[e.end_node].incident_edges.push_back(e.id);
+        net.edges.push_back(std::move(e));
+        ++stats.edges;
+    }
+    stats.junctions += joins.size();
+}
+
 } // namespace
 
 void register_road_operators(graph::OperatorRegistry& reg) {
@@ -359,7 +681,7 @@ void register_road_operators(graph::OperatorRegistry& reg) {
         1,
         1,
         {
-            {"pattern", "Pattern", "Layout style: organic_city, grid, or radial", std::string("organic_city")},
+            {"pattern", "Pattern", "Layout style: organic_city, tensor_city (same as organic_city), grid, or radial", std::string("organic_city")},
             {"seed", "Seed", "Deterministic RNG seed", int64_t{2026}},
             {"block_size", "Block Size (m)", "Nominal spacing between intersections", 95.0},
             {"max_slope_deg", "Max Road Slope (deg)", "Maximum buildable slope angle", 24.0},
@@ -385,6 +707,10 @@ void register_road_operators(graph::OperatorRegistry& reg) {
             FloatColumnPtr water_col = optional_layer(hf, "water_mask", ctx, &res.pcie_download_bytes);
 
             const std::string pattern = param_str(node, "pattern", "organic_city");
+            if (pattern != "organic_city" && pattern != "tensor_city" && pattern != "grid" && pattern != "radial") {
+                res.error = "roads.generate_network: unknown pattern '" + pattern + "' (expected organic_city, tensor_city, grid or radial)";
+                return res;
+            }
             const uint32_t seed = param_seed(node, "seed", 2026);
             const float requested_block = param_f32(node, "block_size", 95.0, 30.0, 300.0);
             const float max_slope = param_f32(node, "max_slope_deg", 24.0, 5.0, 60.0);
@@ -464,7 +790,7 @@ void register_road_operators(graph::OperatorRegistry& reg) {
 
                 if (pts.size() < 2) return start_id;
                 const uint32_t end_id = rb.find_or_add_node(pts.back().x, pts.back().z);
-                rb.add_edge(start_id, end_id, rclass, pts, flow_col.get(), bridge_flow);
+                rb.add_edge(start_id, end_id, rclass, pts, flow_col.get(), bridge_flow, water_col.get());
                 return end_id;
             };
 
@@ -508,7 +834,7 @@ void register_road_operators(graph::OperatorRegistry& reg) {
                             const float z = pa.z + (pb.z - pa.z) * t;
                             seg.push_back({x, sample_hf_bilinear(hf, *hcol, x, z), z});
                         }
-                        rb.add_edge(a, b, r == 0 ? RoadClass::Avenue : RoadClass::Street, seg, flow_col.get(), bridge_flow);
+                        rb.add_edge(a, b, r == 0 ? RoadClass::Avenue : RoadClass::Street, seg, flow_col.get(), bridge_flow, water_col.get());
                     }
                 }
             } else {
@@ -727,7 +1053,7 @@ void register_road_operators(graph::OperatorRegistry& reg) {
     reg.register_op({
         "roads.grade_terrain",
         "Roads",
-        "Automatically cuts/fills the terrain along non-bridge roads and generates 'road_mask' and 'road_dist' layers.",
+        "Automatically cuts/fills the terrain along non-bridge roads (never filling cells of 'water_mask') and generates 'road_mask' and 'road_dist' layers.",
         1,
         1,
         {
@@ -746,6 +1072,7 @@ void register_road_operators(graph::OperatorRegistry& reg) {
             const auto& net = *inputs[0].curves;
             auto hcol = required_height(in_hf, ctx, res);
             if (!hcol) return res;
+            const FloatColumnPtr water_col = optional_layer(in_hf, "water_mask", ctx, &res.pcie_download_bytes);
 
             // Bounded blend width: an unbounded value turns every segment's bounding box into the whole grid.
             const float emb = param_f32(node, "embankment_width", 14.0, 1.0, 250.0);
@@ -765,36 +1092,53 @@ void register_road_operators(graph::OperatorRegistry& reg) {
             const float extent_x = static_cast<float>(last_x) * cell_x;
             const float extent_z = static_cast<float>(last_z) * cell_z;
 
+            struct GradeSegment {
+                const CurveEdge* edge;
+                Vec3f a, b;
+                float half_road, max_r;
+                int32_t gx0, gx1, gz0, gz1;
+            };
+            std::vector<GradeSegment> segments;
             for (const auto& edge : net.edges) {
                 if (edge.samples.size() < 2 || edge.road_class == RoadClass::River || edge.is_tunnel) continue;
                 const float total_w = edge.total_width();
                 const float half_road = std::isfinite(total_w) ? std::clamp(total_w * 0.5f, 0.0f, 250.0f) : 0.0f;
                 const float max_r = half_road + emb;
-
                 for (std::size_t s = 1; s < edge.samples.size(); ++s) {
                     const Vec3f& a = edge.samples[s - 1];
                     const Vec3f& b = edge.samples[s];
                     // Non-finite samples would poison road_dist (max(0, NaN) == 0) and break the index maths.
                     if (!is_finite_point(a) || !is_finite_point(b)) continue;
-
                     const float min_x = std::min(a.x, b.x) - max_r;
                     const float max_x = std::max(a.x, b.x) + max_r;
                     const float min_z = std::min(a.z, b.z) - max_r;
                     const float max_z = std::max(a.z, b.z) + max_r;
                     if (max_x < 0.0f || max_z < 0.0f || min_x > extent_x || min_z > extent_z) continue;
+                    segments.push_back({&edge, a, b, half_road, max_r,
+                                        clamp_index(std::floor(static_cast<double>(min_x) / cell_x), 0, last_x),
+                                        clamp_index(std::ceil(static_cast<double>(max_x) / cell_x), 0, last_x),
+                                        clamp_index(std::floor(static_cast<double>(min_z) / cell_z), 0, last_z),
+                                        clamp_index(std::ceil(static_cast<double>(max_z) / cell_z), 0, last_z)});
+                }
+            }
 
-                    const int32_t gx0 = clamp_index(std::floor(static_cast<double>(min_x) / cell_x), 0, last_x);
-                    const int32_t gx1 = clamp_index(std::ceil(static_cast<double>(max_x) / cell_x), 0, last_x);
-                    const int32_t gz0 = clamp_index(std::floor(static_cast<double>(min_z) / cell_z), 0, last_z);
-                    const int32_t gz1 = clamp_index(std::ceil(static_cast<double>(max_z) / cell_z), 0, last_z);
-
+            // Every band of rows walks the segments in the same order, so ties resolve as in a serial pass.
+            const std::size_t width = in_hf.width;
+            parallel_for(0, in_hf.height, 64, [&](std::size_t row_begin, std::size_t row_end) {
+                for (const GradeSegment& seg : segments) {
+                    const CurveEdge& edge = *seg.edge;
+                    const Vec3f& a = seg.a;
+                    const Vec3f& b = seg.b;
+                    const float half_road = seg.half_road, max_r = seg.max_r;
+                    const int32_t gz0 = std::max(seg.gz0, static_cast<int32_t>(row_begin));
+                    const int32_t gz1 = std::min(seg.gz1, static_cast<int32_t>(row_end) - 1);
                     for (int32_t gz = gz0; gz <= gz1; ++gz) {
                         const float wz = static_cast<float>(gz) * cell_z;
-                        for (int32_t gx = gx0; gx <= gx1; ++gx) {
+                        for (int32_t gx = seg.gx0; gx <= seg.gx1; ++gx) {
                             const float wx = static_cast<float>(gx) * cell_x;
                             float t = 0.0f;
                             const float d = dist_point_to_segment_2d(wx, wz, a.x, a.z, b.x, b.z, t);
-                            const std::size_t idx = static_cast<std::size_t>(gz) * in_hf.width + static_cast<std::size_t>(gx);
+                            const std::size_t idx = static_cast<std::size_t>(gz) * width + static_cast<std::size_t>(gx);
 
                             // Elevated viaducts keep surface street clearance unobstructed, but prevent buildings under deck
                             if (!edge.is_elevated) {
@@ -820,14 +1164,15 @@ void register_road_operators(graph::OperatorRegistry& reg) {
                         }
                     }
                 }
-            }
-
-            for (std::size_t i = 0; i < n; ++i) {
-                const float w = best_weight[i] * strength;
-                if (w > 0.0f) {
-                    graded[i] = graded[i] + (target_h[i] - graded[i]) * w;
+                for (std::size_t i = row_begin * width; i < row_end * width; ++i) {
+                    float w = best_weight[i] * strength;
+                    // Embankments stop at the shore: filling a river bed would dam the river.
+                    if (water_col && target_h[i] > graded[i]) w *= 1.0f - std::clamp((*water_col)[i] * 4.0f, 0.0f, 1.0f);
+                    if (w > 0.0f) {
+                        graded[i] = graded[i] + (target_h[i] - graded[i]) * w;
+                    }
                 }
-            }
+            });
 
             auto hf = std::make_shared<Heightfield>(in_hf);
             hf->set_layer("height", std::move(graded));
@@ -842,15 +1187,69 @@ void register_road_operators(graph::OperatorRegistry& reg) {
         nullptr,
     });
 
-    // 3. roads.to_mesh
+    // 3. roads.generate_intersections
+    reg.register_op({
+        "roads.generate_intersections",
+        "Roads",
+        "Computes the surface, right of way, crosswalks and stop lines of every crossing of at least three at-grade roads, "
+        "and places traffic lights (major crossings) and stop / yield signs as instances with their own meshes. "
+        "roads.to_mesh then builds these surfaces and markings.",
+        1,
+        1,
+        {
+            {"traffic_lights", "Traffic Lights", "Lights on crossings of two arterial roads (Highway / Avenue); otherwise signs decide", true},
+            {"signs", "Stop / Yield Signs", "Signs on the minor roads of the other crossings and at roundabout entries", true},
+            {"crosswalks", "Crosswalks", "Crosswalks on roads that have sidewalks", true},
+            {"drive_side", "Drive Side", "right or left: side of the road the signs and lights stand on", std::string("right")},
+        },
+        [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext&) -> OpResult {
+            OpResult res;
+            if (inputs.empty() || !inputs[0].curves || inputs[0].curves->empty()) {
+                res.error = "roads.generate_intersections requires a CurveNetwork on input 0";
+                return res;
+            }
+            const std::string side = param_str(node, "drive_side", "right");
+            if (side != "right" && side != "left") {
+                res.error = "roads.generate_intersections: unknown drive_side '" + side + "' (expected right or left)";
+                return res;
+            }
+            roads::JunctionOptions options;
+            options.traffic_lights = param_bool(node, "traffic_lights", true);
+            options.signs = param_bool(node, "signs", true);
+            options.crosswalks = param_bool(node, "crosswalks", true);
+
+            auto net = std::make_shared<CurveNetwork>(*inputs[0].curves);
+            net->junctions = roads::compute_junctions(*net, options);
+            auto instances = inputs[0].instances ? std::make_shared<InstanceSet>(*inputs[0].instances)
+                                                 : std::make_shared<InstanceSet>();
+            roads::StreetFurnitureStats placed;
+            roads::append_junction_furniture(*net, side == "left", *instances, placed);
+
+            res.output = inputs[0];
+            res.output.metadata["junctions"] = std::to_string(net->junctions.size());
+            res.output.metadata["junction_traffic_lights"] = std::to_string(placed.traffic_lights);
+            res.output.metadata["junction_stop_signs"] = std::to_string(placed.stop_signs);
+            res.output.metadata["junction_yield_signs"] = std::to_string(placed.yield_signs);
+            res.output.curves = std::move(net);
+            res.output.instances = std::move(instances);
+            res.ok = true;
+            return res;
+        },
+        nullptr,
+    });
+
+    // 4. roads.to_mesh
     reg.register_op({
         "roads.to_mesh",
         "Roads",
-        "Extrudes ribbon road geometry (carriageway + sidewalks + UVs) from CurveNetwork into PolyMesh for MeshShade/Unreal.",
+        "Builds the road surfaces of a CurveNetwork as an upward-facing PolyMesh with UVs. With intersections on: carriageways, "
+        "raised sidewalks, junction surfaces, crosswalks, stop lines and lane markings with vertex colours; off: one flat ribbon per road.",
         1,
         1,
         {
             {"deck_offset_m", "Deck Offset (m)", "Vertical offset above terrain to avoid z-fighting", 0.15},
+            {"intersections", "Intersections & Markings", "Real junction surfaces, sidewalks and markings instead of overlapping flat ribbons", true},
+            {"drive_side", "Drive Side", "right or left: half of the road that carries the stop lines", std::string("right")},
         },
         [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext&) -> OpResult {
             OpResult res;
@@ -858,78 +1257,31 @@ void register_road_operators(graph::OperatorRegistry& reg) {
                 res.error = "roads.to_mesh requires a CurveNetwork on input 0";
                 return res;
             }
-
-            const float y_off = param_f32(node, "deck_offset_m", 0.15, -1000.0, 1000.0);
-            auto positions = std::make_shared<std::vector<Vec3f>>();
-            auto normals = std::make_shared<std::vector<Vec3f>>();
-            auto uvs = std::make_shared<std::vector<Vec2f>>();
-            auto indices = std::make_shared<std::vector<uint32_t>>();
-            std::size_t meshed_edges = 0;
-
-            for (const auto& edge : inputs[0].curves->edges) {
-                // Rivers share the CurveNetwork container but are water, not pavement: never extrude them as road.
-                if (edge.samples.size() < 2 || edge.road_class == RoadClass::River) continue;
-                ++meshed_edges;
-                const float half_w = edge.total_width() * 0.5f;
-                const uint32_t base_v = static_cast<uint32_t>(positions->size());
-                float accum_v = 0.0f;
-
-                for (std::size_t i = 0; i < edge.samples.size(); ++i) {
-                    const Vec3f& cur = edge.samples[i];
-                    Vec3f tangent{};
-                    if (i == 0) tangent = edge.samples[1] - cur;
-                    else if (i + 1 == edge.samples.size()) tangent = cur - edge.samples[i - 1];
-                    else tangent = edge.samples[i + 1] - edge.samples[i - 1];
-
-                    if (i > 0) {
-                        const Vec3f d = cur - edge.samples[i - 1];
-                        accum_v += std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
-                    }
-
-                    const float len2d = std::sqrt(tangent.x * tangent.x + tangent.z * tangent.z);
-                    const float rx = (len2d > 1e-5f) ? (-tangent.z / len2d) : 1.0f;
-                    const float rz = (len2d > 1e-5f) ? (tangent.x / len2d) : 0.0f;
-
-                    const Vec3f pL{cur.x - rx * half_w, cur.y + y_off, cur.z - rz * half_w};
-                    const Vec3f pR{cur.x + rx * half_w, cur.y + y_off, cur.z + rz * half_w};
-                    positions->push_back(pL);
-                    positions->push_back(pR);
-                    normals->push_back({0.0f, 1.0f, 0.0f});
-                    normals->push_back({0.0f, 1.0f, 0.0f});
-                    uvs->push_back({0.0f, accum_v / std::max(1.0f, edge.total_width())});
-                    uvs->push_back({1.0f, accum_v / std::max(1.0f, edge.total_width())});
-
-                    if (i > 0) {
-                        const uint32_t r0 = base_v + static_cast<uint32_t>((i - 1) * 2);
-                        const uint32_t r1 = base_v + static_cast<uint32_t>(i * 2);
-                        indices->push_back(r0);
-                        indices->push_back(r1);
-                        indices->push_back(r0 + 1);
-                        indices->push_back(r0 + 1);
-                        indices->push_back(r1);
-                        indices->push_back(r1 + 1);
-                    }
-                }
+            const std::string side = param_str(node, "drive_side", "right");
+            if (side != "right" && side != "left") {
+                res.error = "roads.to_mesh: unknown drive_side '" + side + "' (expected right or left)";
+                return res;
             }
-
-            auto mesh = std::make_shared<PolyMesh>();
-            mesh->positions = positions;
-            mesh->normals = normals;
-            mesh->uvs = uvs;
-            mesh->indices = indices;
-            mesh->material_name = "SeedxelRoads";
-            mesh->residency = BufferResidency::CpuOnly;
+            roads::RoadMeshOptions options;
+            options.deck_offset_m = param_f32(node, "deck_offset_m", 0.15, -1000.0, 1000.0);
+            options.intersections = param_bool(node, "intersections", true);
+            options.drive_on_left = side == "left";
+            roads::RoadMeshStats stats;
+            auto mesh = roads::build_road_mesh(*inputs[0].curves, options, stats);
 
             res.output = inputs[0];
             res.output.mesh = std::move(mesh);
-            res.output.metadata["road_mesh_edges"] = std::to_string(meshed_edges);
+            res.output.metadata["road_mesh_edges"] = std::to_string(stats.edges);
+            res.output.metadata["road_mesh_junctions"] = std::to_string(stats.junctions);
+            res.output.metadata["road_mesh_crosswalks"] = std::to_string(stats.crosswalks);
+            res.output.metadata["road_mesh_stop_lines"] = std::to_string(stats.stop_lines);
             res.ok = true;
             return res;
         },
         nullptr,
     });
 
-    // 4. roads.generate_highway_and_tunnels (Multi-Level Elevated Viaducts + Interchange Ramps + Rock-Cut Tunnels!)
+    // 5. roads.generate_highway_and_tunnels (Multi-Level Elevated Viaducts + Interchange Ramps + Rock-Cut Tunnels!)
     reg.register_op({
         "roads.generate_highway_and_tunnels",
         "Roads",
@@ -958,6 +1310,7 @@ void register_road_operators(graph::OperatorRegistry& reg) {
             }
 
             CurveNetwork net = inputs[0].curves ? *inputs[0].curves : CurveNetwork{};
+            net.junctions.clear();
             const float clearance = param_f32(node, "clearance_m", 11.0, 4.0, 35.0);
             const float tunnel_cover = param_f32(node, "tunnel_cover_m", 6.5, 2.5, 40.0);
             const float z_ratio = param_f32(node, "corridor_z_ratio", 0.30, 0.12, 0.88);
@@ -1253,7 +1606,7 @@ void register_road_operators(graph::OperatorRegistry& reg) {
         nullptr,
     });
 
-    // 5. roads.generate_rail_and_quays (High-Radius R>=120m Railway/Tramway + Station Hub + Waterfront Stone Quays!)
+    // 6. roads.generate_rail_and_quays (High-Radius R>=120m Railway/Tramway + Station Hub + Waterfront Stone Quays!)
     reg.register_op({
         "roads.generate_rail_and_quays",
         "Roads",
@@ -1403,23 +1756,34 @@ void register_road_operators(graph::OperatorRegistry& reg) {
         nullptr,
     });
 
-    // 6. edit.draw_road_spline (Interactive Studio / MCP Catmull-Rom Road, Rail or River Spline Tool!)
+    // 7. edit.draw_road_spline
     reg.register_op({
         "edit.draw_road_spline",
         "Edit",
-        "Appends a smooth Catmull-Rom road, highway, rail, or river spline from interactive world-space JSON control points into the CurveNetwork.",
+        "Adds a smooth Catmull-Rom road, trail or rail track through interactive world-space control points. An at-grade road shares "
+        "a node with every road it crosses or ends on, and becomes a bridge over water. An elevated road passes over everything. "
+        "A River is stored as a free curve and does not carve the terrain.",
         1,
         1,
         {
             {"points_json", "Control Points JSON", "JSON array of {x, z} world control points", std::string("[]")},
-            {"road_class", "Road Class", "Avenue, Highway, Street, Rail, or River", std::string("Avenue")},
+            {"road_class", "Road Class", "Avenue, Highway, Street, Alley, Path, Rail or River", std::string("Avenue")},
             {"elevated", "Elevated Viaduct", "Lift spline above terrain on concrete piers", false},
             {"clearance_m", "Clearance (m)", "Deck height above terrain when elevated", 10.0},
+            {"connect", "Connect To Network", "Create junctions with the existing roads (rails only join rails)", true},
+            {"snap_m", "End Snap (m)", "An end this close to a road is attached to it (0 = only real crossings)", 12.0},
         },
         [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
             OpResult res;
             if (inputs.empty() || !inputs[0].heightfield || inputs[0].heightfield->empty()) {
                 res.error = "edit.draw_road_spline requires a Heightfield on input 0";
+                return res;
+            }
+            const std::string rc_str = param_str(node, "road_class", "Avenue");
+            DrawnRoad road;
+            if (!parse_drawn_road(rc_str, road)) {
+                res.error = "edit.draw_road_spline: unknown road_class '" + rc_str +
+                            "' (expected Avenue, Highway, Street, Alley, Path, Rail or River)";
                 return res;
             }
             const auto& hf = *inputs[0].heightfield;
@@ -1456,25 +1820,21 @@ void register_road_operators(graph::OperatorRegistry& reg) {
             }
 
             CurveNetwork net = inputs[0].curves ? *inputs[0].curves : CurveNetwork{};
+            DrawnRoadStats stats;
             if (ctrl.size() >= 2) {
-                const std::string rc_str = param_str(node, "road_class", "Avenue");
                 const bool is_elev = param_bool(node, "elevated", false);
                 const float clr = param_f32(node, "clearance_m", 10.0, 0.0, 40.0);
 
-                RoadClass rc = RoadClass::Avenue;
-                if (rc_str == "Highway") rc = RoadClass::Highway;
-                else if (rc_str == "Street") rc = RoadClass::Street;
-                else if (rc_str == "Rail") rc = RoadClass::Rail;
-                else if (rc_str == "River") rc = RoadClass::River;
-
-                // Subdivide with smooth Catmull-Rom interpolation
+                // Catmull-Rom interpolation, one sample at least every 5 m
                 std::vector<Vec3f> samples;
-                const int sub = 6;
                 for (std::size_t i = 0; i + 1 < ctrl.size(); ++i) {
                     const Vec3f& p0 = ctrl[i > 0 ? i - 1 : i];
                     const Vec3f& p1 = ctrl[i];
                     const Vec3f& p2 = ctrl[i + 1];
                     const Vec3f& p3 = ctrl[i + 2 < ctrl.size() ? i + 2 : i + 1];
+                    const float chord = std::hypot(p2.x - p1.x, p2.z - p1.z);
+                    if (chord < 0.01f) continue;
+                    const int sub = static_cast<int>(std::clamp(std::ceil(chord / 5.0f), 6.0f, 1024.0f));
                     for (int s = 0; s < sub; ++s) {
                         const float t = static_cast<float>(s) / static_cast<float>(sub);
                         const float t2 = t * t, t3 = t2 * t;
@@ -1484,38 +1844,52 @@ void register_road_operators(graph::OperatorRegistry& reg) {
                         };
                         const float sx = std::clamp(cr(p0.x, p1.x, p2.x, p3.x), lo_x, hi_x);
                         const float sz = std::clamp(cr(p0.z, p1.z, p2.z, p3.z), lo_z, hi_z);
-                        const float sy = sample_hf_bilinear(hf, *hcol, sx, sz) + (is_elev ? clr : 0.0f);
-                        samples.push_back({sx, sy, sz});
+                        samples.push_back({sx, sample_hf_bilinear(hf, *hcol, sx, sz), sz});
                     }
                 }
-                Vec3f last = ctrl.back();
-                if (is_elev) last.y += clr;
-                samples.push_back(last);
+                samples.push_back(ctrl.back());
 
-                const uint32_t n0 = static_cast<uint32_t>(net.nodes.size());
-                net.nodes.push_back({n0, samples.front(), {}});
-                const uint32_t n1 = static_cast<uint32_t>(net.nodes.size());
-                net.nodes.push_back({n1, samples.back(), {}});
-
-                CurveEdge e;
-                e.id = static_cast<uint32_t>(net.edges.size());
-                e.start_node = n0;
-                e.end_node = n1;
-                e.road_class = rc;
-                e.width = (rc == RoadClass::Highway) ? 14.0f : ((rc == RoadClass::Rail) ? 5.4f : 10.5f);
-                e.sidewalk_width = (rc == RoadClass::Rail || rc == RoadClass::River) ? 0.0f : 2.2f;
-                e.lanes = (rc == RoadClass::Highway) ? 4u : 2u;
-                e.is_elevated = is_elev;
-                e.deck_clearance_m = is_elev ? clr : 0.0f;
-                e.samples = std::move(samples);
-                net.nodes[n0].incident_edges.push_back(e.id);
-                net.nodes[n1].incident_edges.push_back(e.id);
-                net.edges.push_back(std::move(e));
+                if (samples.size() < 2) {
+                    // Every control point is at the same place: nothing to draw yet.
+                } else if (road.road_class == RoadClass::River || is_elev) {
+                    CurveEdge e;
+                    e.id = static_cast<uint32_t>(net.edges.size());
+                    e.road_class = road.road_class;
+                    e.width = road.width;
+                    e.sidewalk_width = road.sidewalk;
+                    e.lanes = road.lanes;
+                    e.speed_limit_kmh = road.speed_limit_kmh;
+                    if (road.road_class == RoadClass::River) {
+                        // Rivers are not part of the street graph.
+                        e.start_node = UINT32_MAX;
+                        e.end_node = UINT32_MAX;
+                    } else {
+                        for (Vec3f& p : samples) p.y += clr;
+                        e.is_elevated = true;
+                        e.deck_clearance_m = clr;
+                        e.start_node = static_cast<uint32_t>(net.nodes.size());
+                        e.end_node = e.start_node + 1u;
+                        net.nodes.push_back({e.start_node, samples.front(), {e.id}});
+                        net.nodes.push_back({e.end_node, samples.back(), {e.id}});
+                    }
+                    e.samples = std::move(samples);
+                    net.edges.push_back(std::move(e));
+                    ++stats.edges;
+                } else {
+                    const auto water = optional_layer(hf, "water_mask", ctx, &res.pcie_download_bytes);
+                    const auto depth = optional_layer(hf, "water_depth", ctx, &res.pcie_download_bytes);
+                    connect_drawn_road(net, road, samples, hf, *hcol, water.get(), depth.get(),
+                                       param_bool(node, "connect", true), param_f32(node, "snap_m", 12.0, 0.0, 100.0), stats);
+                }
+                net.junctions.clear();
             }
 
             res.output = inputs[0];
             res.output.curves = std::make_shared<CurveNetwork>(std::move(net));
             res.output.metadata["drawn_spline_points"] = std::to_string(ctrl.size());
+            res.output.metadata["drawn_spline_edges"] = std::to_string(stats.edges);
+            res.output.metadata["drawn_spline_bridges"] = std::to_string(stats.bridges);
+            res.output.metadata["drawn_spline_junctions"] = std::to_string(stats.junctions);
             res.ok = true;
             return res;
         },

@@ -35,8 +35,8 @@ The same terrain tools can produce a winter landscape. The hydrology demo routes
 [![Channels and lakes in the winter terrain demo](Documentation/DocData/assets/winter.png)](Documentation/DocData/assets/winter.png)
 
 - **Terrain and volumes** — Simulate erosion in soil and bedrock, expose rock strata and talus, and generate waterfalls. Paint masks in the viewport, stream terrain tiles or sculpt caves with signed distance fields.
-- **Cities and landscapes** — Draw roads or generate networks with roundabouts, viaducts, tunnels, railways and quays. Apply CGA rules to city blocks and modular façades with door and window openings. Place farms, pylons and trees with several levels of detail.
-- **Rendering and simulation** — Inspect a scene with native Vulkan or optional Cyveyl, adjust the light and rain, and simulate traffic, crowds, fluids, cloth or fracture. Export animated USD and vertex animation textures.
+- **Cities and landscapes** — Draw roads or generate networks with roundabouts, viaducts, tunnels, railways and quays. Apply CGA rules to city blocks and modular façades with door and window openings. Furnish the interiors, and place farms, pylons and forests that age over the years.
+- **Rendering and simulation** — Inspect a scene with native Vulkan or optional Cyveyl, adjust the light and rain, and simulate traffic, crowds, fluids or cloth. Destroy buildings with blasts, earthquakes, fires or floods. Export animated USD and vertex animation textures.
 - **Interchange** — Read FBX and Blender files, exchange GLB, OBJ and USDA meshes, and export EXR maps or a GLB scene with PBR textures. Send scene updates to the Unreal Engine 5.5+ plugin over Live Link on `127.0.0.1:47821`.
 - **Automation** — Launch `seedxel-cli mcp` over stdio or call `session.invoke("graph.list_operators")` in the Python SDK. The [agent guide](Documentation/Documentation.html#/en/automation) covers editing, rendering and Live Link. The [Python guide](Documentation/Documentation.html#/en/python) covers the optional model workers.
 

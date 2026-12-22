@@ -1,11 +1,11 @@
 #include "sx/ops/sdf_ops.hpp"
+#include "sx/core/parallel.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace sx::ops {
@@ -115,58 +115,67 @@ bool sdf_volume_is_valid(const SdfVolume& vol, std::string& why) {
 // The mesh is indexed and welded: every crossed lattice edge yields exactly one vertex, shared by all the
 // triangles around it, so the surface is closed wherever the solid does not touch the border of the volume.
 // Triangles are counter-clockwise seen from the air side (positive values); normals are the field gradient.
-std::shared_ptr<PolyMesh> extract_sdf_mesh(const SdfVolume& vol) {
-    auto pos = std::make_shared<std::vector<Vec3f>>();
-    auto nrm = std::make_shared<std::vector<Vec3f>>();
-    auto uvs = std::make_shared<std::vector<Vec2f>>();
-    auto idx = std::make_shared<std::vector<uint32_t>>();
+//
+// The lattice is cut into chunks of slabs that are polygonised independently, then stitched in order. Vertex
+// and triangle order is the one of a plain x, y, z traversal, whatever the number of threads.
+struct SdfCorner {
+    uint32_t x = 0, y = 0, z = 0;
+    float v = 0.0f;
+    Vec3f p{0.0f, 0.0f, 0.0f};
+};
 
-    struct Corner {
-        uint32_t x = 0, y = 0, z = 0;
-        float v = 0.0f;
-        Vec3f p{0.0f, 0.0f, 0.0f};
-    };
+struct SdfMeshChunk {
+    static constexpr uint32_t kNone = UINT32_MAX;
+    static constexpr std::size_t kCodes = 28; // 0 = the lattice point itself, else 1 + the direction of the edge
+
+    std::vector<Vec3f> pos, nrm;
+    std::vector<uint32_t> idx;
+    // Vertices that lie in the first lattice plane of the chunk: (plane slot, local id). The previous chunk
+    // creates the same ones when a surface touches the plane from below.
+    std::vector<std::pair<std::size_t, uint32_t>> bottom;
+    // Slot -> local id, for the vertices on edges that start in the current and in the next lattice plane.
+    std::vector<uint32_t> plane[2];
+};
+
+void extract_sdf_chunk(const SdfVolume& vol, uint32_t z_begin, uint32_t z_end, SdfMeshChunk& out) {
+    const std::size_t plane_slots = static_cast<std::size_t>(vol.dim_x) * vol.dim_y * SdfMeshChunk::kCodes;
+    out.plane[0].assign(plane_slots, SdfMeshChunk::kNone);
+    out.plane[1].assign(plane_slots, SdfMeshChunk::kNone);
+    uint32_t z_now = z_begin;
 
     // One vertex per crossed lattice edge, keyed by the edge (its lower end and its direction), or by the
-    // lattice point itself when the surface passes exactly through it. Ids follow the traversal order, so
-    // the output does not depend on the hash map.
-    std::unordered_map<uint64_t, uint32_t> vertex_of;
-    auto edge_vertex = [&](const Corner& a, const Corner& b) -> uint32_t {
-        const uint64_t ia = static_cast<uint64_t>(vol.index(a.x, a.y, a.z));
-        const uint64_t ib = static_cast<uint64_t>(vol.index(b.x, b.y, b.z));
-        const bool a_first = ia <= ib;
-        const Corner& lo = a_first ? a : b;
-        const Corner& hi = a_first ? b : a;
-        const uint64_t ilo = a_first ? ia : ib;
-        const uint64_t ihi = a_first ? ib : ia;
+    // lattice point itself when the surface passes exactly through it.
+    auto edge_vertex = [&](const SdfCorner& a, const SdfCorner& b) -> uint32_t {
+        const bool a_first = vol.index(a.x, a.y, a.z) <= vol.index(b.x, b.y, b.z);
+        const SdfCorner& lo = a_first ? a : b;
+        const SdfCorner& hi = a_first ? b : a;
         // Interpolated from the same ordered pair whichever tetrahedron asks: bit-identical position.
         const float denom = hi.v - lo.v;
         const float t = (std::abs(denom) > 1e-6f) ? std::clamp(-lo.v / denom, 0.0f, 1.0f) : 0.5f;
-        uint64_t key = 0;
-        if (t <= 0.0f) {
-            key = ilo * 32u;
-        } else if (t >= 1.0f) {
-            key = ihi * 32u;
-        } else {
+        const SdfCorner& owner = t >= 1.0f ? hi : lo;
+        std::size_t code = 0;
+        bool in_plane = true; // The whole edge lies in the lattice plane owner.z
+        if (t > 0.0f && t < 1.0f) {
             const int dx = static_cast<int>(hi.x) - static_cast<int>(lo.x);
             const int dy = static_cast<int>(hi.y) - static_cast<int>(lo.y);
             const int dz = static_cast<int>(hi.z) - static_cast<int>(lo.z);
-            key = ilo * 32u + static_cast<uint64_t>((dx + 1) + 3 * (dy + 1) + 9 * (dz + 1) + 1);
+            code = static_cast<std::size_t>((dx + 1) + 3 * (dy + 1) + 9 * (dz + 1) + 1);
+            in_plane = dz == 0;
         }
-        const auto found = vertex_of.find(key);
-        if (found != vertex_of.end()) return found->second;
+        const std::size_t slot = (static_cast<std::size_t>(owner.y) * vol.dim_x + owner.x) * SdfMeshChunk::kCodes + code;
+        uint32_t& id = out.plane[owner.z - z_now][slot];
+        if (id != SdfMeshChunk::kNone) return id;
 
-        const uint32_t id = static_cast<uint32_t>(pos->size());
+        id = static_cast<uint32_t>(out.pos.size());
         const Vec3f g_lo = lattice_gradient(vol, lo.x, lo.y, lo.z);
         const Vec3f g_hi = lattice_gradient(vol, hi.x, hi.y, hi.z);
         Vec3f wp = lo.p + (hi.p - lo.p) * t;
         Vec3f grad = g_lo + (g_hi - g_lo) * t;
         if (t <= 0.0f) { wp = lo.p; grad = g_lo; }
         else if (t >= 1.0f) { wp = hi.p; grad = g_hi; }
-        pos->push_back(wp);
-        nrm->push_back(normalize(grad));
-        uvs->push_back({wp.x * 0.05f, wp.z * 0.05f});
-        vertex_of.emplace(key, id);
+        out.pos.push_back(wp);
+        out.nrm.push_back(normalize(grad));
+        if (in_plane && owner.z == z_begin) out.bottom.emplace_back(slot, id);
         return id;
     };
 
@@ -174,16 +183,16 @@ std::shared_ptr<PolyMesh> extract_sdf_mesh(const SdfVolume& vol) {
     // tetrahedron is a plane that separates them, so it gives the outward side without sampling the field.
     auto emit_tri = [&](uint32_t i0, uint32_t i1, uint32_t i2, const Vec3f& to_air) {
         if (i0 == i1 || i1 == i2 || i0 == i2) return; // Collapsed on a lattice point
-        const Vec3f e1 = (*pos)[i1] - (*pos)[i0];
-        const Vec3f e2 = (*pos)[i2] - (*pos)[i0];
+        const Vec3f e1 = out.pos[i1] - out.pos[i0];
+        const Vec3f e2 = out.pos[i2] - out.pos[i0];
         const Vec3f fn{e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
         const bool flip = (fn.x * to_air.x + fn.y * to_air.y + fn.z * to_air.z) < 0.0f;
-        idx->push_back(i0);
-        idx->push_back(flip ? i2 : i1);
-        idx->push_back(flip ? i1 : i2);
+        out.idx.push_back(i0);
+        out.idx.push_back(flip ? i2 : i1);
+        out.idx.push_back(flip ? i1 : i2);
     };
 
-    auto polygonize_tet = [&](const Corner* const tc[4]) {
+    auto polygonize_tet = [&](const SdfCorner* const tc[4]) {
         int inside[4] = {0, 0, 0, 0}, outside[4] = {0, 0, 0, 0};
         int ni = 0, no = 0;
         Vec3f sum_in{0.0f, 0.0f, 0.0f}, sum_out{0.0f, 0.0f, 0.0f};
@@ -196,13 +205,13 @@ std::shared_ptr<PolyMesh> extract_sdf_mesh(const SdfVolume& vol) {
         // Vertices are created one statement at a time: their ids must not depend on the order in which a
         // compiler evaluates function arguments.
         if (ni == 1) {
-            const Corner& c = *tc[inside[0]];
+            const SdfCorner& c = *tc[inside[0]];
             const uint32_t v0 = edge_vertex(c, *tc[outside[0]]);
             const uint32_t v1 = edge_vertex(c, *tc[outside[1]]);
             const uint32_t v2 = edge_vertex(c, *tc[outside[2]]);
             emit_tri(v0, v1, v2, to_air);
         } else if (ni == 3) {
-            const Corner& c = *tc[outside[0]];
+            const SdfCorner& c = *tc[outside[0]];
             const uint32_t v0 = edge_vertex(c, *tc[inside[0]]);
             const uint32_t v1 = edge_vertex(c, *tc[inside[1]]);
             const uint32_t v2 = edge_vertex(c, *tc[inside[2]]);
@@ -227,10 +236,11 @@ std::shared_ptr<PolyMesh> extract_sdf_mesh(const SdfVolume& vol) {
         {0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1},
     };
 
-    for (uint32_t z = 0; z + 1u < vol.dim_z; ++z) {
+    for (uint32_t z = z_begin; z < z_end; ++z) {
+        z_now = z;
         for (uint32_t y = 0; y + 1u < vol.dim_y; ++y) {
             for (uint32_t x = 0; x + 1u < vol.dim_x; ++x) {
-                Corner cc[8];
+                SdfCorner cc[8];
                 bool has_neg = false, has_pos = false;
                 for (int c = 0; c < 8; ++c) {
                     cc[c].x = x + static_cast<uint32_t>(kCorners[c][0]);
@@ -244,13 +254,52 @@ std::shared_ptr<PolyMesh> extract_sdf_mesh(const SdfVolume& vol) {
                 for (int c = 0; c < 8; ++c) {
                     cc[c].p = vol.voxel_to_world(static_cast<float>(cc[c].x), static_cast<float>(cc[c].y), static_cast<float>(cc[c].z));
                 }
-
                 for (int t = 0; t < 6; ++t) {
-                    const Corner* const tc[4] = {&cc[kTets[t][0]], &cc[kTets[t][1]], &cc[kTets[t][2]], &cc[kTets[t][3]]};
+                    const SdfCorner* const tc[4] = {&cc[kTets[t][0]], &cc[kTets[t][1]], &cc[kTets[t][2]], &cc[kTets[t][3]]};
                     polygonize_tet(tc);
                 }
             }
         }
+        std::swap(out.plane[0], out.plane[1]);
+        if (z + 1u < z_end) std::fill(out.plane[1].begin(), out.plane[1].end(), SdfMeshChunk::kNone);
+    }
+}
+
+std::shared_ptr<PolyMesh> extract_sdf_mesh(const SdfVolume& vol) {
+    auto pos = std::make_shared<std::vector<Vec3f>>();
+    auto nrm = std::make_shared<std::vector<Vec3f>>();
+    auto uvs = std::make_shared<std::vector<Vec2f>>();
+    auto idx = std::make_shared<std::vector<uint32_t>>();
+
+    constexpr std::size_t kSlabs = 8;
+    const std::size_t cells_z = vol.dim_z > 1u ? vol.dim_z - 1u : 0u;
+    std::vector<SdfMeshChunk> chunks((cells_z + kSlabs - 1u) / kSlabs);
+    parallel_for(0, chunks.size(), 1, [&](std::size_t b, std::size_t e) {
+        for (std::size_t c = b; c < e; ++c) {
+            extract_sdf_chunk(vol, static_cast<uint32_t>(c * kSlabs), static_cast<uint32_t>(std::min(cells_z, (c + 1u) * kSlabs)), chunks[c]);
+        }
+    });
+
+    std::vector<uint32_t> below; // Slot -> final id, for the plane shared with the previous chunk
+    for (SdfMeshChunk& chunk : chunks) {
+        std::vector<uint32_t> remap(chunk.pos.size(), SdfMeshChunk::kNone);
+        if (!below.empty()) {
+            for (const auto& [slot, local] : chunk.bottom) remap[local] = below[slot];
+        }
+        for (std::size_t i = 0; i < chunk.pos.size(); ++i) {
+            if (remap[i] != SdfMeshChunk::kNone) continue;
+            remap[i] = static_cast<uint32_t>(pos->size());
+            pos->push_back(chunk.pos[i]);
+            nrm->push_back(chunk.nrm[i]);
+            uvs->push_back({chunk.pos[i].x * 0.05f, chunk.pos[i].z * 0.05f});
+        }
+        for (const uint32_t i : chunk.idx) idx->push_back(remap[i]);
+        // After the last swap, plane[0] holds what starts in the top plane of the chunk.
+        below = std::move(chunk.plane[0]);
+        for (uint32_t& id : below) {
+            if (id != SdfMeshChunk::kNone) id = remap[id];
+        }
+        chunk = {};
     }
 
     auto mesh = std::make_shared<PolyMesh>();
@@ -268,7 +317,7 @@ std::shared_ptr<PolyMesh> extract_sdf_mesh(const SdfVolume& vol) {
 void register_sdf_operators(graph::OperatorRegistry& registry) {
     using namespace graph;
 
-    // 1. sdf.create_cliff_arch (Overhanging cliffs + stone arch + cave opening — impossible in 2.5D heightfields!)
+    // 1. sdf.create_cliff_arch (Overhanging cliffs + stone arch + cave opening - impossible in 2.5D heightfields!)
     registry.register_op({
         "sdf.create_cliff_arch",
         "VolumeSDF",
@@ -300,7 +349,8 @@ void register_sdf_operators(graph::OperatorRegistry& registry) {
             vol->origin = {-span * 0.5f, 0.0f, -span * 0.5f};
             vol->values.resize(static_cast<std::size_t>(N) * N * N);
 
-            for (uint32_t z = 0; z < N; ++z) {
+            parallel_for(0, N, 2, [&](std::size_t z_begin, std::size_t z_end) {
+            for (uint32_t z = static_cast<uint32_t>(z_begin); z < z_end; ++z) {
                 for (uint32_t y = 0; y < N; ++y) {
                     for (uint32_t x = 0; x < N; ++x) {
                         const Vec3f p = vol->voxel_to_world(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)) * inv_scale;
@@ -334,6 +384,7 @@ void register_sdf_operators(graph::OperatorRegistry& registry) {
                     }
                 }
             }
+            });
 
             res.output.sdf = std::move(vol);
             res.output.metadata["sdf_size_m"] = std::to_string(span);
@@ -384,7 +435,8 @@ void register_sdf_operators(graph::OperatorRegistry& registry) {
             const Vec3f chamber_c{ctr_x, cy + 2.0f * scale, ctr_z};
             const float blend_k = 2.5f * scale;
 
-            for (uint32_t z = 0; z < vol->dim_z; ++z) {
+            parallel_for(0, vol->dim_z, 2, [&](std::size_t z_begin, std::size_t z_end) {
+            for (uint32_t z = static_cast<uint32_t>(z_begin); z < z_end; ++z) {
                 for (uint32_t y = 0; y < vol->dim_y; ++y) {
                     for (uint32_t x = 0; x < vol->dim_x; ++x) {
                         const Vec3f p = vol->voxel_to_world(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
@@ -396,6 +448,7 @@ void register_sdf_operators(graph::OperatorRegistry& registry) {
                     }
                 }
             }
+            });
 
             res.output = inputs[0];
             res.output.sdf = std::move(vol);

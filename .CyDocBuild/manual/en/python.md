@@ -5,7 +5,7 @@ description: Write a terrain preview and train a small erosion model.
 section: User guide
 parent: automation
 order: 6
-revision: 2
+revision: 3
 ---
 
 ## Create a preview {#preview}
@@ -63,7 +63,7 @@ Check for `samples/training_patches.bin` before training. Read `training_metrics
 
 ## Use a local worker {#workers}
 
-Run from the project or package root, or supply absolute paths for `worker_script`, `trainer_script` and `python_exe`. Only run trusted scripts and models. Connect `ai.generate_dataset` to `ai.train_external` and set `model_out` to a writable `.sxnn.json` path. Use the resulting path as `model_path` on `ai.neural_infer` connected to a terrain. Training uses PyTorch when available and linear regression otherwise. Optional `onnx_out` needs the PyTorch ONNX exporter.
+Leave `worker_script`, `trainer_script` and `python_exe` at their defaults to use the shipped scripts and the Python found on the machine. A graph can only choose a Python found in PATH or registered on the machine, and a script shipped with Seedxel. To allow others, set `SEEDXEL_PYTHON` to an interpreter and `SEEDXEL_SCRIPT_DIRS` to a list of folders separated like PATH. `timeout_s` stops a worker that takes too long. Only run trusted scripts and models. Connect `ai.generate_dataset` to `ai.train_external` and set `model_out` to a writable `.sxnn.json` path. Use the resulting path as `model_path` on `ai.neural_infer` connected to a terrain. Training uses PyTorch when available and linear regression otherwise. Optional `onnx_out` needs the PyTorch ONNX exporter.
 
 The `ai.generative_bridge` node reports the actual backend in `metadata.genai_backend` and details in `genai_notes`. For `heightfield_superres`, use `onnx_external` with a connected heightfield, NumPy, ONNX Runtime and OpenEXR 3.3+. The model must accept a single float32 tensor of shape `[1, 1, H, W]` and return a height map scaled by `scale_factor`. The terrain trainer exports a feature predictor with a different input shape.
 

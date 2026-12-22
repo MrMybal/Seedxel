@@ -11,11 +11,8 @@
 
 namespace sx::ops {
 
-// Registers all Phase 2 macro-world operators:
-//   - roads.generate_network
-//   - roads.grade_terrain
-//   - roads.to_mesh
-//   - foliage.ecosystem
+// Registers the macro-world operators: roads.*, foliage.ecosystem / forest / generate_tree / ivy_climb, water.*, biome.*,
+// terrain.geology_strata / bedrock_erosion_and_waterfalls / splatmaps, world.generate_countryside and edit.*.
 void register_world_operators(graph::OperatorRegistry& registry);
 
 // Header-only validation / sampling helpers shared by the world operator translation units.

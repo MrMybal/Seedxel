@@ -53,6 +53,37 @@ void register_micro_detail_operators(graph::OperatorRegistry& reg) {
             for (FloatColumnPtr* col : {&slope_col, &curv_col, &road_mask, &road_dist, &bldg_mask, &water_mask}) {
                 if (*col && (*col)->size() < n_cells) col->reset();
             }
+            // The ground of a destroyed building is open to the weather again; neighbours that stand keep their footprint.
+            if (bldg_mask && inputs[0].city &&
+                std::any_of(inputs[0].city->buildings.begin(), inputs[0].city->buildings.end(), [](const BuildingSpec& b) { return b.is_destroyed; })) {
+                auto standing = std::make_shared<std::vector<float>>(*bldg_mask);
+                auto for_footprint = [&](const BuildingSpec& b, float margin, auto&& fn) {
+                    float lx0 = 0.0f, lx1 = 0.0f, lz0 = 0.0f, lz1 = 0.0f;
+                    b.local_footprint_bounds(lx0, lx1, lz0, lz1);
+                    const float cx = std::max(1e-4f, hf.cell_size_x()), cz = std::max(1e-4f, hf.cell_size_z());
+                    const float reach = std::sqrt(std::max(lx0 * lx0, lx1 * lx1) + std::max(lz0 * lz0, lz1 * lz1)) + margin;
+                    const float c = std::cos(b.yaw_rad), s = std::sin(b.yaw_rad);
+                    const int32_t x0 = std::max(0, static_cast<int32_t>((b.center.x - reach) / cx));
+                    const int32_t z0 = std::max(0, static_cast<int32_t>((b.center.z - reach) / cz));
+                    const int32_t x1 = std::min(static_cast<int32_t>(hf.width) - 1, static_cast<int32_t>((b.center.x + reach) / cx) + 1);
+                    const int32_t z1 = std::min(static_cast<int32_t>(hf.height) - 1, static_cast<int32_t>((b.center.z + reach) / cz) + 1);
+                    for (int32_t gz = z0; gz <= z1; ++gz) {
+                        for (int32_t gx = x0; gx <= x1; ++gx) {
+                            const float dx = static_cast<float>(gx) * cx - b.center.x, dz = static_cast<float>(gz) * cz - b.center.z;
+                            const float lx = dx * c + dz * s, lz = -dx * s + dz * c;
+                            if (lx < lx0 - margin || lx > lx1 + margin || lz < lz0 - margin || lz > lz1 + margin) continue;
+                            fn(static_cast<std::size_t>(gz) * hf.width + static_cast<std::size_t>(gx));
+                        }
+                    }
+                };
+                for (const auto& b : inputs[0].city->buildings) {
+                    if (b.is_destroyed) for_footprint(b, 0.75f, [&](std::size_t i) { (*standing)[i] = 0.0f; });
+                }
+                for (const auto& b : inputs[0].city->buildings) {
+                    if (!b.is_destroyed) for_footprint(b, 0.75f, [&](std::size_t i) { (*standing)[i] = (*bldg_mask)[i]; });
+                }
+                bldg_mask = std::move(standing);
+            }
 
             const uint32_t seed = static_cast<uint32_t>(param_i64(node, "seed", 9090));
             double wind_deg = param_f64(node, "wind_dir_deg", 35.0);

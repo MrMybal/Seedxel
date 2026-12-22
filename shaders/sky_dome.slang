@@ -11,6 +11,7 @@ struct SceneUniforms
     float4   envParams;     // x = time_of_day (0=Day, 1=Sunset, 2=Night), y = rain_wetness (0..1), z = exposure
     float4x4 lightViewProj0;
     float4x4 lightViewProj1;
+    float4   wind; // xy = direction in (x, z) times strength, z = time in seconds
 };
 
 [[vk::binding(2, 0)]] ConstantBuffer<SceneUniforms> gScene;

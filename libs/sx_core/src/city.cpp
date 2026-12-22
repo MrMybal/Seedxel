@@ -21,29 +21,27 @@ void BuildingSpec::local_footprint_bounds(float& min_x, float& max_x, float& min
     max_x = width_m * 0.5f;
     min_z = -depth_m * 0.5f;
     max_z = depth_m * 0.5f;
-    if (shape == BuildingFootprintShape::Polygonal && footprint_polygon.size() >= 3) {
+    std::vector<Vec3f> local;
+    if (!tiers.empty() && tiers.front().outline.size() >= 3) {
+        local = tiers.front().outline;
+    } else if (shape == BuildingFootprintShape::Polygonal && footprint_polygon.size() >= 3) {
         // Inverse of local_to_world
         const float c = std::cos(yaw_rad);
         const float s = std::sin(yaw_rad);
-        min_x = min_z = std::numeric_limits<float>::max();
-        max_x = max_z = std::numeric_limits<float>::lowest();
         for (const auto& p : footprint_polygon) {
             const float dx = p.x - center.x;
             const float dz = p.z - center.z;
-            const float lx = dx * c + dz * s;
-            const float lz = -dx * s + dz * c;
-            min_x = std::min(min_x, lx);
-            max_x = std::max(max_x, lx);
-            min_z = std::min(min_z, lz);
-            max_z = std::max(max_z, lz);
+            local.push_back({dx * c + dz * s, 0.0f, -dx * s + dz * c});
         }
-    } else if (shape == BuildingFootprintShape::LShape) {
-        // Wing box of city.to_mesh: center (0.35 w, -0.22 d), size (0.52 w, 0.65 d)
-        max_x = std::max(max_x, width_m * 0.61f);
-        min_z = std::min(min_z, -depth_m * 0.545f);
-    } else if (shape == BuildingFootprintShape::UShapeCourtyard) {
-        // Wing boxes of city.to_mesh: center (+-0.34 w, -0.42 d), size (0.32 w, 0.45 d)
-        min_z = std::min(min_z, -depth_m * 0.645f);
+    }
+    if (local.empty()) return;
+    min_x = min_z = std::numeric_limits<float>::max();
+    max_x = max_z = std::numeric_limits<float>::lowest();
+    for (const auto& p : local) {
+        min_x = std::min(min_x, p.x);
+        max_x = std::max(max_x, p.x);
+        min_z = std::min(min_z, p.z);
+        max_z = std::max(max_z, p.z);
     }
 }
 

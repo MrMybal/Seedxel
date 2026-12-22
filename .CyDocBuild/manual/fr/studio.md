@@ -4,7 +4,7 @@ title: Travailler dans Studio
 description: Modifiez un graphe, choisissez sa sortie et déplacez la caméra.
 section: Guide d’utilisation
 order: 1
-sourceRevision: 2
+sourceRevision: 3
 ---
 
 ## Ouvrir un graphe {#graph}
@@ -17,9 +17,21 @@ Lancez `seedxel-studio`. Choisissez **File → Open Graph (.sxg)…** et sélect
 
 **Ctrl+Z** et **Ctrl+Y** parcourent l’historique du graphe. Choisissez **File → Save Graph (.sxg)…** et un nouveau nom pour garder les deux variantes. **F1** ouvre cette page en anglais. Le menu **Help** propose aussi la version française.
 
+Studio vous prévient avant de fermer un graphe non enregistré. Vous pouvez aussi ouvrir un graphe en indiquant son chemin : `seedxel-studio valley.sxg`.
+
 ## Examiner la scène {#camera}
 
-Activez **3D Perspective** dans **Viewport Preview**. Faites glisser la souris en maintenant le bouton droit pour tourner autour de la scène et utilisez la molette pour zoomer. **Reset Cam** recadre la sortie. Comparez **3D Lit**, **3D Normals** et **3D Depth** pour distinguer l’éclairage, l’orientation des surfaces et la distance. Désactivez **3D Perspective** pour [examiner les couches du terrain](doc:terrain#layers).
+Activez **3D Perspective** dans **Viewport Preview**. Faites glisser la souris en maintenant le bouton droit pour tourner autour de la scène ou le bouton central pour vous déplacer, et utilisez la molette pour zoomer. **Reset Cam** recadre la sortie. Comparez **3D Lit**, **3D Normals** et **3D Depth** pour distinguer l’éclairage, l’orientation des surfaces et la distance. Désactivez **3D Perspective** pour [examiner les couches du terrain](doc:terrain#layers).
+
+Augmentez **Section (m)** pour masquer tout ce qui dépasse cette hauteur et voir l’intérieur des pièces. La hauteur se compte depuis le rez-de-chaussée du bâtiment le plus proche du centre de la vue. Revenez à `off` pour refermer les bâtiments. **Wind** fait plier les arbres et les plantes, et **Animate** les garde en mouvement. Ces deux réglages demandent le moteur de rendu natif ou Cyveyl en mode raster.
+
+## Peindre des zones et tracer des routes {#paint}
+
+Ouvrez **Paint** et activez **3D Perspective**. Choisissez un quartier, **Forest**, **Water**, **Raise** ou **Lower**, réglez le rayon et faites glisser le bouton gauche sur le terrain. Seedxel ajoute le nœud d’édition à votre graphe. **Draw Road** place un point par clic. **Remove last** retire le dernier trait ou point, et **Orbit** range l’outil.
+
+## Rejouer une destruction {#timeline}
+
+Choisissez un [nœud de destruction](doc:destruction) comme sortie et ouvrez **Destruction Timeline**. Appuyez sur **Play**, avancez image par image ou déplacez le curseur. La vue 3D montre les morceaux à cet instant. L’animation exportée ne change pas.
 
 ## Utiliser la console {#console}
 

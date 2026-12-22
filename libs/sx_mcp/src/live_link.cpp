@@ -62,22 +62,12 @@ bool is_would_block() {
 void ensure_wsa() {}
 #endif
 
-bool send_all(intptr_t sock, const std::string& data) {
-#ifdef MSG_NOSIGNAL
-    constexpr int flags = MSG_NOSIGNAL;
-#else
-    constexpr int flags = 0;
-#endif
-    const char* ptr = data.data();
-    std::size_t rem = data.size();
-    while (rem > 0) {
-        const auto sent = send(static_cast<NativeSock>(sock), ptr, static_cast<int>(rem), flags);
-        if (sent <= 0) return false;
-        ptr += sent;
-        rem -= static_cast<std::size_t>(sent);
-    }
-    return true;
+// Messages quote paths, errors and requests that are not always valid UTF-8: nothing here may throw on them.
+std::string to_line(const nlohmann::json& message) {
+    return message.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
 }
+
+constexpr std::size_t kMaxPendingBytes = 4u * 1024u * 1024u;
 
 } // namespace
 
@@ -97,8 +87,14 @@ bool LiveLinkServer::start(uint16_t port, std::string* error_out) {
         return false;
     }
 
-    int opt = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+    const int opt = 1;
+#ifdef _WIN32
+    // On Windows SO_REUSEADDR would let a second program take over a port that is in use.
+    constexpr int kBindOption = SO_EXCLUSIVEADDRUSE;
+#else
+    constexpr int kBindOption = SO_REUSEADDR;
+#endif
+    setsockopt(s, SOL_SOCKET, kBindOption, reinterpret_cast<const char*>(&opt), sizeof(opt));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -107,7 +103,7 @@ bool LiveLinkServer::start(uint16_t port, std::string* error_out) {
 
     if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
         close_native_sock(static_cast<intptr_t>(s));
-        if (error_out) *error_out = "Failed to bind Live-Link port " + std::to_string(port);
+        if (error_out) *error_out = "Cannot use Live-Link port " + std::to_string(port) + ": another program is probably using it";
         return false;
     }
 
@@ -151,6 +147,26 @@ void LiveLinkServer::stop() {
     port_ = 0;
 }
 
+bool LiveLinkServer::ClientConn::send(const std::string& data) {
+    tx_buffer += data;
+    if (tx_buffer.size() > kMaxPendingBytes) return false; // The client stopped reading
+    return flush();
+}
+
+bool LiveLinkServer::ClientConn::flush() {
+#ifdef MSG_NOSIGNAL
+    constexpr int flags = MSG_NOSIGNAL;
+#else
+    constexpr int flags = 0;
+#endif
+    while (!tx_buffer.empty()) {
+        const auto sent = ::send(static_cast<NativeSock>(sock), tx_buffer.data(), static_cast<int>(tx_buffer.size()), flags);
+        if (sent <= 0) return sent < 0 && is_would_block(); // The rest leaves at the next poll
+        tx_buffer.erase(0, static_cast<std::size_t>(sent));
+    }
+    return true;
+}
+
 void LiveLinkServer::poll(Session* session) {
     if (!running_ || listen_sock_ == -1) return;
 
@@ -161,20 +177,20 @@ void LiveLinkServer::poll(Session* session) {
         if (!set_nonblocking(cs)) { close_native_sock(static_cast<intptr_t>(cs)); continue; }
         ClientConn conn;
         conn.sock = static_cast<intptr_t>(cs);
-        const std::string hello = nlohmann::json{
+        const bool alive = conn.send(to_line({
             {"event", "hello"},
             {"protocol", "seedxel.livelink.v1"},
             {"port", port_},
-        }.dump() + "\n";
-        send_all(conn.sock, hello);
-        clients_.push_back(std::move(conn));
+        }));
+        if (alive) clients_.push_back(std::move(conn));
+        else close_native_sock(conn.sock);
     }
 
     // 2. Read & handle incoming newline-delimited JSON commands
     char buf[2048];
     for (std::size_t i = 0; i < clients_.size();) {
-        bool drop = false;
-        for (;;) {
+        bool drop = !clients_[i].flush();
+        while (!drop) {
             const auto n = recv(static_cast<NativeSock>(clients_[i].sock), buf, sizeof(buf), 0);
             if (n > 0) {
                 clients_[i].rx_buffer.append(buf, static_cast<std::size_t>(n));
@@ -193,8 +209,9 @@ void LiveLinkServer::poll(Session* session) {
 
         std::size_t nl_pos = std::string::npos;
         while (!drop && (nl_pos = clients_[i].rx_buffer.find('\n')) != std::string::npos) {
-            const std::string line = clients_[i].rx_buffer.substr(0, nl_pos);
+            std::string line = clients_[i].rx_buffer.substr(0, nl_pos);
             clients_[i].rx_buffer.erase(0, nl_pos + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
 
             nlohmann::json reply{{"ok", false}};
@@ -216,7 +233,7 @@ void LiveLinkServer::poll(Session* session) {
                         {"ok", rep.ok},
                         {"event", "cooked"},
                         {"total_ms", rep.total_ms},
-                        {"buildings", (rep.output.city ? rep.output.city->buildings.size() : 0u)},
+                        {"buildings", (rep.output.city ? standing_building_count(*rep.output.city) : 0u)},
                         {"error", rep.error},
                     };
                 } else {
@@ -226,7 +243,7 @@ void LiveLinkServer::poll(Session* session) {
                 reply = {{"ok", false}, {"error", std::string("Malformed JSON: ") + e.what()}};
             }
 
-            if (!send_all(clients_[i].sock, reply.dump() + "\n")) {
+            if (!clients_[i].send(to_line(reply))) {
                 drop = true;
             }
         }
@@ -242,7 +259,7 @@ void LiveLinkServer::poll(Session* session) {
 
 std::size_t LiveLinkServer::broadcast_scene_update(const LiveLinkSceneUpdate& upd) {
     if (!running_ || clients_.empty()) return 0;
-    const std::string msg = nlohmann::json{
+    const std::string msg = to_line({
         {"event", "scene_update"},
         {"protocol", "seedxel.livelink.v1"},
         {"revision", upd.revision},
@@ -252,11 +269,11 @@ std::size_t LiveLinkServer::broadcast_scene_update(const LiveLinkSceneUpdate& up
         {"buildings", upd.buildings},
         {"triangles", upd.triangles},
         {"instances", upd.instances},
-    }.dump() + "\n";
+    });
 
     std::size_t delivered = 0;
     for (std::size_t i = 0; i < clients_.size();) {
-        if (send_all(clients_[i].sock, msg)) {
+        if (clients_[i].send(msg)) {
             ++delivered;
             ++i;
         } else {

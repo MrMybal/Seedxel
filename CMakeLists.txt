@@ -41,6 +41,13 @@ set(SEEDXEL_CYSKALYR_DIR "" CACHE PATH "Optional local path to CySkalyr (read-on
 set(SEEDXEL_CYNNL_DIR "" CACHE PATH "Optional local path to CyNNL (read-only)")
 set(SEEDXEL_SLANG_DIR "" CACHE PATH "Optional local Slang directory containing bin/slangc")
 
+# CMake's RelWithDebInfo flags for MSVC (/O2 /Ob1) only inline functions marked inline.
+if(MSVC)
+    foreach(_lang IN ITEMS C CXX)
+        string(REPLACE "/Ob1" "/Ob2" CMAKE_${_lang}_FLAGS_RELWITHDEBINFO "${CMAKE_${_lang}_FLAGS_RELWITHDEBINFO}")
+    endforeach()
+endif()
+
 function(seedxel_apply_warnings target)
     target_compile_features(${target} PUBLIC cxx_std_20)
     set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)

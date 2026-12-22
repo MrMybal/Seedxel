@@ -1,17 +1,9 @@
 #pragma once
 
 #include "sx/core/geometry.hpp"
+#include "sx/gpu/gpu_device.hpp"
 
-#include <volk.h>
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable : 4100 4127 4189 4324 4505)
-#endif
-#include <vk_mem_alloc.h>
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
-
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -33,6 +25,8 @@ struct GpuDeviceInfo {
     uint32_t graphics_queue_family = 0;
     uint32_t compute_queue_family = 0;
     float timestamp_period_ns = 0.0f;
+    bool shader_draw_parameters = false;       // instanced vertex shaders that use SV_InstanceID
+    bool draw_indirect_first_instance = false; // indirect draws that start at a non-zero instance
     std::string init_error;
 };
 
@@ -101,10 +95,10 @@ struct PreviewGpuParams {
     uint32_t viz_mode = 0; // 0=shaded, 1=height, 2=slope, 3=flow, 4=curvature
 };
 
-// Device-local VRAM storage buffer with RAII lifetime.
+// Device-local VRAM storage buffer with RAII lifetime. It keeps its device alive.
 class GpuBuffer final : public sx::IGpuBuffer {
 public:
-    GpuBuffer(VmaAllocator allocator, VkBuffer buffer, VmaAllocation allocation, std::size_t bytes, uint64_t id);
+    GpuBuffer(std::shared_ptr<GpuDevice> device, VkBuffer buffer, VmaAllocation allocation, std::size_t bytes, uint64_t id);
     ~GpuBuffer() override;
 
     GpuBuffer(const GpuBuffer&) = delete;
@@ -113,9 +107,10 @@ public:
     std::size_t byte_size() const override { return bytes_; }
     uint64_t handle_id() const override { return id_; }
     VkBuffer vk_buffer() const { return buffer_; }
+    const std::shared_ptr<GpuDevice>& device() const { return device_; }
 
 private:
-    VmaAllocator allocator_ = nullptr;
+    std::shared_ptr<GpuDevice> device_;
     VkBuffer buffer_ = VK_NULL_HANDLE;
     VmaAllocation allocation_ = nullptr;
     std::size_t bytes_ = 0;
@@ -132,20 +127,30 @@ public:
     VulkanContext(const VulkanContext&) = delete;
     VulkanContext& operator=(const VulkanContext&) = delete;
 
+    // Does nothing when the running device already has what is asked for. Otherwise (more extensions, lost
+    // device) a new device is created; layers that live on the previous one are copied over when next used.
     bool init(const std::vector<const char*>& extra_instance_extensions = {},
               bool enable_swapchain_extension = false,
               std::string* error_out = nullptr);
     void shutdown();
 
-    bool is_ready() const { return ready_; }
+    // False once the device is lost: operators then use their CPU path until init() is called again.
+    bool is_ready() const { return device_ && !device_->lost(); }
+    bool device_lost() const { return device_ && device_->lost(); }
     const GpuDeviceInfo& info() const { return info_; }
 
-    VkInstance instance() const { return instance_; }
-    VkPhysicalDevice physical_device() const { return physical_device_; }
-    VkDevice device() const { return device_; }
-    VkQueue graphics_queue() const { return graphics_queue_; }
-    uint32_t graphics_queue_family() const { return graphics_queue_family_; }
-    VmaAllocator allocator() const { return allocator_; }
+    // Shared owner of the Vulkan objects; null before init().
+    const std::shared_ptr<GpuDevice>& shared_device() const { return device_; }
+    VkInstance instance() const { return device_ ? device_->instance : VK_NULL_HANDLE; }
+    VkPhysicalDevice physical_device() const { return device_ ? device_->physical_device : VK_NULL_HANDLE; }
+    VkDevice device() const { return device_ ? device_->device : VK_NULL_HANDLE; }
+    VkQueue graphics_queue() const { return device_ ? device_->queue : VK_NULL_HANDLE; }
+    uint32_t graphics_queue_family() const { return device_ ? device_->queue_family : 0u; }
+    VmaAllocator allocator() const { return device_ ? device_->allocator : nullptr; }
+
+    // Precompiled shader of the shader directory, read from disk once.
+    std::shared_ptr<const std::vector<uint32_t>> load_shader(const std::string& file_name,
+                                                             std::string* error_out = nullptr) const;
 
     // Device-local VRAM buffer lifecycle + explicit PCIe staging transfers.
     std::shared_ptr<GpuBuffer> create_device_buffer(std::size_t bytes, std::string* error_out = nullptr) const;
@@ -189,7 +194,9 @@ public:
                                   double* gpu_ms_out = nullptr,
                                   std::string* error_out = nullptr) const;
 
-    // Multi-iteration ping-pong dispatch inside a single command buffer (for iterative erosion / PDE solvers).
+    // Multi-iteration ping-pong dispatch for iterative erosion / PDE solvers. Iterations are submitted in groups
+    // of kPingPongBatch at most, so that a long solve cannot exceed the driver's watchdog on a slow GPU.
+    static constexpr uint32_t kPingPongBatch = 32;
     bool dispatch_ping_pong_2d(const std::vector<uint32_t>& spirv,
                                const std::string& entry_point,
                                uint32_t width,
@@ -260,26 +267,25 @@ private:
         VkPipeline pipeline = VK_NULL_HANDLE;
     };
 
+    class Recorder;
+
     const CachedPipeline* get_or_create_pipeline(const std::vector<uint32_t>& spirv,
                                                  const std::string& entry_point,
                                                  uint32_t binding_count,
                                                  uint32_t push_constant_size,
                                                  std::string* error_out) const;
+    void destroy_pipelines();
+    bool on_this_device(const std::shared_ptr<GpuBuffer>& buffer, const char* what, std::string* error_out) const;
 
-    bool ready_ = false;
     GpuDeviceInfo info_;
-    VkInstance instance_ = VK_NULL_HANDLE;
-    VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
-    VkDevice device_ = VK_NULL_HANDLE;
-    VkQueue graphics_queue_ = VK_NULL_HANDLE;
-    uint32_t graphics_queue_family_ = 0;
-    VkCommandPool command_pool_ = VK_NULL_HANDLE;
-    VkQueryPool timestamp_pool_ = VK_NULL_HANDLE;
-    VmaAllocator allocator_ = nullptr;
+    std::shared_ptr<GpuDevice> device_;
+    std::vector<std::string> instance_extensions_;
+    bool swapchain_enabled_ = false;
 
-    mutable std::mutex mutex_;
-    mutable uint64_t next_buffer_id_ = 1;
+    mutable std::mutex mutex_; // pipeline_cache_ and shader_cache_
+    mutable std::atomic<uint64_t> next_buffer_id_{1};
     mutable std::unordered_map<std::string, CachedPipeline> pipeline_cache_;
+    mutable std::unordered_map<std::string, std::shared_ptr<const std::vector<uint32_t>>> shader_cache_;
 };
 
 } // namespace sx::gpu

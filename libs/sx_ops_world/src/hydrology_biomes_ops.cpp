@@ -1,5 +1,7 @@
 #include "sx/ops/world_ops.hpp"
+#include "sx/core/city.hpp"
 #include "sx/core/image_io.hpp"
+#include "sx/core/parallel.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -29,6 +31,7 @@ using world_detail::required_height;
 using world_detail::safe_cell;
 
 constexpr float kTwoPi = 6.28318530718f;
+constexpr std::size_t kRowGrain = 64; // Heightfield rows per parallel chunk
 
 // Distance (metres, XZ plane) from a point to segment AB; out_t is the clamped parameter of the closest point.
 float river_segment_distance(float px, float pz, float ax, float az, float bx, float bz, float& out_t) {
@@ -49,6 +52,47 @@ float river_segment_distance(float px, float pz, float ax, float az, float bx, f
 // i0 <= i1 are the clamped neighbour indices, 'cell' the grid spacing in metres.
 float span_gradient(float v0, float v1, uint32_t i0, uint32_t i1, float cell) {
     return (i1 > i0) ? (v1 - v0) / (static_cast<float>(i1 - i0) * cell) : 0.0f;
+}
+
+enum class ZoneBrushKind : uint8_t { Green, Urban, Water, Raise, Lower, Density, Erase };
+
+struct ZoneBrush {
+    const char* name;
+    ZoneBrushKind kind;
+    int zone_value;   // 'zone_paint' value (BuildingZone + 1), 0 = leaves it alone
+    float urban_peak; // Highest 'urban_mask' the brush paints, the same as the city generator stamps
+};
+
+constexpr int zone_paint_value(BuildingZone z) { return static_cast<int>(z) + 1; }
+
+constexpr ZoneBrush kZoneBrushes[] = {
+    {"Downtown", ZoneBrushKind::Urban, zone_paint_value(BuildingZone::Downtown), 1.0f},
+    {"Commercial", ZoneBrushKind::Urban, zone_paint_value(BuildingZone::Commercial), 0.72f},
+    {"Residential", ZoneBrushKind::Urban, zone_paint_value(BuildingZone::Residential), 0.72f},
+    {"Industrial", ZoneBrushKind::Urban, zone_paint_value(BuildingZone::Industrial), 0.72f},
+    {"Park", ZoneBrushKind::Green, zone_paint_value(BuildingZone::Park), 0.0f},
+    {"Historic", ZoneBrushKind::Urban, zone_paint_value(BuildingZone::Historic), 1.0f},
+    {"Forest", ZoneBrushKind::Green, zone_paint_value(BuildingZone::Park), 0.0f},
+    {"Water", ZoneBrushKind::Water, 0, 0.0f},
+    {"Raise", ZoneBrushKind::Raise, 0, 0.0f},
+    {"Lower", ZoneBrushKind::Lower, 0, 0.0f},
+    {"Density", ZoneBrushKind::Density, 0, 0.0f},
+    {"Erase", ZoneBrushKind::Erase, 0, 0.0f},
+};
+
+const ZoneBrush* find_zone_brush(const std::string& name) {
+    const auto lower = [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
+    for (const ZoneBrush& b : kZoneBrushes) {
+        const std::string known = b.name;
+        if (std::equal(known.begin(), known.end(), name.begin(), name.end(), [&](char x, char y) { return lower(x) == lower(y); })) return &b;
+    }
+    return nullptr;
+}
+
+std::string zone_brush_names() {
+    std::string out;
+    for (const ZoneBrush& b : kZoneBrushes) out += (out.empty() ? "" : ", ") + std::string(b.name);
+    return out;
 }
 
 Vec3f cross3(const Vec3f& a, const Vec3f& b) {
@@ -220,7 +264,8 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
             const uint32_t sub_x = static_cast<uint32_t>(std::clamp(std::ceil(pitch_x / cell_x), 1.0f, 16.0f));
             const uint32_t sub_z = static_cast<uint32_t>(std::clamp(std::ceil(pitch_z / cell_z), 1.0f, 16.0f));
             std::vector<float> route_h(RN, max_h);
-            for (uint32_t ry = 0; ry < RH; ++ry) {
+            parallel_for(0, RH, 16, [&](std::size_t row_begin, std::size_t row_end) {
+            for (uint32_t ry = static_cast<uint32_t>(row_begin); ry < row_end; ++ry) {
                 for (uint32_t rx = 0; rx < RW; ++rx) {
                     double sum = 0.0;
                     uint32_t count = 0;
@@ -240,6 +285,7 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                     }
                 }
             }
+            });
 
             // Priority-flood (lowest first, FIFO among equal heights so flats are crossed along near-shortest paths).
             // The (height, insertion order) key is a strict total order, so the result is fully deterministic.
@@ -659,9 +705,11 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
             std::vector<float> temperature(static_cast<std::size_t>(W) * H, base_t);
             std::vector<float> snow_mask(static_cast<std::size_t>(W) * H, 0.0f);
             std::vector<float> moss_mask(static_cast<std::size_t>(W) * H, 0.0f);
-            double snow_sum = 0.0;
+            std::vector<double> row_snow(H, 0.0);
 
-            for (uint32_t y = 0; y < H; ++y) {
+            parallel_for(0, H, kRowGrain, [&](std::size_t row_begin, std::size_t row_end) {
+            for (uint32_t y = static_cast<uint32_t>(row_begin); y < row_end; ++y) {
+                double snow_sum = 0.0;
                 for (uint32_t x = 0; x < W; ++x) {
                     const std::size_t idx = static_cast<std::size_t>(y) * W + x;
                     const uint32_t xm = (x > 0) ? x - 1 : 0, xp = (x + 1 < W) ? x + 1 : W - 1;
@@ -692,7 +740,11 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                     const float north_shade = std::clamp(-n.z * 0.5f + 0.5f, 0.0f, 1.0f) * (1.0f - sun_n * 0.5f);
                     moss_mask[idx] = std::clamp(north_shade * (0.4f + 0.6f * moist) * (1.0f - sn), 0.0f, 1.0f);
                 }
+                row_snow[y] = snow_sum;
             }
+            });
+            double snow_sum = 0.0;
+            for (const double v : row_snow) snow_sum += v;
 
             auto out_hf = std::make_shared<Heightfield>(in_hf);
             out_hf->set_layer("insolation", std::move(insolation));
@@ -742,7 +794,8 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
             // Non-finite layer values fall back to the neutral default instead of reaching the uint8 casts.
             auto finite_value = [](float v, float fallback) { return std::isfinite(v) ? v : fallback; };
             std::vector<uint8_t> rgba(static_cast<std::size_t>(W) * H * 4u, 0);
-            for (std::size_t i = 0; i < static_cast<std::size_t>(W) * H; ++i) {
+            parallel_for(0, static_cast<std::size_t>(W) * H, kRowGrain * W, [&](std::size_t cell_begin, std::size_t cell_end) {
+            for (std::size_t i = cell_begin; i < cell_end; ++i) {
                 const float sl = slope_col ? finite_value((*slope_col)[i], 0.1f) : 0.1f;
                 const float wt = water_col ? finite_value((*water_col)[i], 0.0f) : 0.0f;
                 const float sn = snow_col ? finite_value((*snow_col)[i], 0.0f) : 0.0f;
@@ -762,11 +815,13 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                 rgba[i * 4 + 2] = b;
                 rgba[i * 4 + 3] = a;
             }
+            });
 
             const std::string out_path = param_str(node, "path", "seedxel_splatmap.png");
             if (!write_png_rgba8(out_path, W, H, rgba.data(), &res.error)) return res;
             res.output = inputs[0];
             res.output.metadata["splatmap_png"] = out_path;
+            res.written_files = {out_path};
             res.ok = true;
             return res;
         },
@@ -959,11 +1014,12 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
             const float cx_mid = in_hf.world_size_x * 0.5f, cz_mid = in_hf.world_size_z * 0.5f;
 
             // 1. Tectonic fault uplift + sedimentary strata benching
-            for (uint32_t y = 0; y < H; ++y) {
+            parallel_for(0, H, kRowGrain, [&](std::size_t row_begin, std::size_t row_end) {
+            for (std::size_t y = row_begin; y < row_end; ++y) {
                 const float wz = static_cast<float>(y) * cell_z;
                 for (uint32_t x = 0; x < W; ++x) {
                     const float wx = static_cast<float>(x) * cell_x;
-                    const std::size_t idx = static_cast<std::size_t>(y) * W + x;
+                    const std::size_t idx = y * W + x;
                     float h = heights[idx];
 
                     // Smooth S-curve tectonic fault displacement
@@ -979,37 +1035,48 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                     heights[idx] = h;
                 }
             }
+            });
 
             // 2. Physical Talus / Scree Apron Deposition at steep cliff bases (angle of repose ~33 deg)
             const float max_diff = std::tan(33.0f * kPi / 180.0f) * std::min(cell_x, cell_z);
-            std::vector<float> delta(heights.size(), 0.0f);
+            // Two passes per step: every cell first decides what it sheds, then collects its own loss and what its four
+            // neighbours shed towards it. Each pass only writes the cell it visits.
+            std::vector<float> shed_rate(talus_iters > 0 ? heights.size() : 0u, 0.0f); // Moved height per metre of excess slope
+            std::vector<float> next(shed_rate.size(), 0.0f);
             for (int it = 0; it < talus_iters; ++it) {
-                std::fill(delta.begin(), delta.end(), 0.0f);
-                for (uint32_t y = 1; y + 1 < H; ++y) {
-                    for (uint32_t x = 1; x + 1 < W; ++x) {
-                        const std::size_t idx = static_cast<std::size_t>(y) * W + x;
-                        const float hc = heights[idx];
-                        const std::size_t nb[4] = {idx - 1, idx + 1, idx - W, idx + W};
-                        float excess_sum = 0.0f;
-                        float ex[4] = {0, 0, 0, 0};
-                        for (int k = 0; k < 4; ++k) {
-                            const float d = hc - heights[nb[k]] - max_diff;
-                            if (d > 0.0f) { ex[k] = d; excess_sum += d; }
-                        }
-                        if (excess_sum > 1e-4f) {
-                            const float move = std::min(excess_sum * 0.22f, max_diff * 0.5f);
-                            delta[idx] -= move;
-                            for (int k = 0; k < 4; ++k) {
-                                if (ex[k] > 0.0f) {
-                                    const float dep = move * (ex[k] / excess_sum);
-                                    delta[nb[k]] += dep;
-                                    talus_mask[nb[k]] = std::min(1.0f, talus_mask[nb[k]] + dep * 0.35f);
-                                }
-                            }
+                parallel_for(0, H, kRowGrain, [&](std::size_t row_begin, std::size_t row_end) {
+                    for (std::size_t y = std::max<std::size_t>(1, row_begin); y < row_end && y + 1 < H; ++y) {
+                        const float* h = heights.data() + y * W;
+                        float* rate = shed_rate.data() + y * W;
+                        for (std::ptrdiff_t x = 1; x + 1 < static_cast<std::ptrdiff_t>(W); ++x) {
+                            const float limit = h[x] - max_diff;
+                            const float excess = std::max(0.0f, limit - h[x - 1]) + std::max(0.0f, limit - h[x + 1]) +
+                                                 std::max(0.0f, limit - h[x - static_cast<std::ptrdiff_t>(W)]) +
+                                                 std::max(0.0f, limit - h[x + static_cast<std::ptrdiff_t>(W)]);
+                            rate[x] = excess > 1e-4f ? std::min(0.22f, max_diff * 0.5f / excess) : 0.0f;
                         }
                     }
-                }
-                for (std::size_t i = 0; i < heights.size(); ++i) heights[i] += delta[i];
+                });
+                parallel_for(0, H, kRowGrain, [&](std::size_t row_begin, std::size_t row_end) {
+                    for (std::size_t y = row_begin; y < row_end; ++y) {
+                        for (std::size_t x = 0; x < W; ++x) {
+                            const std::size_t idx = y * W + x;
+                            const float hc = heights[idx];
+                            float gain = 0.0f, loss = 0.0f;
+                            const auto exchange = [&](std::size_t nb) {
+                                gain += std::max(0.0f, heights[nb] - hc - max_diff) * shed_rate[nb];
+                                loss += std::max(0.0f, hc - heights[nb] - max_diff) * shed_rate[idx];
+                            };
+                            if (y > 0) exchange(idx - W);
+                            if (x > 0) exchange(idx - 1);
+                            if (x + 1 < W) exchange(idx + 1);
+                            if (y + 1 < H) exchange(idx + W);
+                            next[idx] = hc + (gain - loss);
+                            talus_mask[idx] = std::min(1.0f, talus_mask[idx] + gain * 0.35f);
+                        }
+                    }
+                });
+                heights.swap(next);
             }
 
             std::size_t talus_cells = 0;
@@ -1058,7 +1125,8 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
             const float canyon_k = param_f32(node, "canyon_strength", 0.55, 0.0, 1.5);
 
             std::vector<float> bedrock(N), soil(N, init_soil);
-            for (uint32_t y = 0; y < H; ++y) {
+            parallel_for(0, H, kRowGrain, [&](std::size_t row_begin, std::size_t row_end) {
+            for (uint32_t y = static_cast<uint32_t>(row_begin); y < row_end; ++y) {
                 for (uint32_t x = 0; x < W; ++x) {
                     const std::size_t idx = static_cast<std::size_t>(y) * W + x;
                     const float h = (*hcol)[idx];
@@ -1077,66 +1145,81 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                     bedrock[idx] = h - s_d;
                 }
             }
+            });
 
             // Coupled differential erosion: soft soil scours 6x faster than hard bedrock strata -> exposes crisp rock benches & canyon walls!
-            // Both layers are updated from the state at the start of the pass (delta buffers): updating bedrock in
-            // place made later cells of the same sweep see already-eroded neighbours, i.e. a scan-order bias.
-            std::vector<float> d_soil(N, 0.0f);
-            std::vector<float> d_bedrock(N, 0.0f);
+            // Both layers are updated from the state at the start of the pass: cells first choose what they scour and where it
+            // goes, then collect their own loss and what neighbours sent them. Each pass only writes the cell it visits.
+            std::vector<float> surface(N), scour(N, 0.0f), bedrock_loss(N, 0.0f);
+            std::vector<uint8_t> target(N, 0u); // 0 = nothing leaves, else 1 left, 2 right, 3 up (y - 1), 4 down (y + 1)
             for (int it = 0; it < steps; ++it) {
-                std::fill(d_soil.begin(), d_soil.end(), 0.0f);
-                std::fill(d_bedrock.begin(), d_bedrock.end(), 0.0f);
-                for (uint32_t y = 1; y + 1 < H; ++y) {
-                    for (uint32_t x = 1; x + 1 < W; ++x) {
-                        const std::size_t idx = static_cast<std::size_t>(y) * W + x;
-                        const float hc = bedrock[idx] + soil[idx];
-                        const std::size_t nb[4] = {idx - 1, idx + 1, idx - W, idx + W};
-                        std::size_t best_nb = idx;
-                        float max_drop = 0.0f;
-                        for (int k = 0; k < 4; ++k) {
-                            const float dh = hc - (bedrock[nb[k]] + soil[nb[k]]);
-                            if (dh > max_drop) { max_drop = dh; best_nb = nb[k]; }
-                        }
-                        if (max_drop > 0.25f) {
+                parallel_for(0, N, kRowGrain * W, [&](std::size_t b, std::size_t e) {
+                    for (std::size_t i = b; i < e; ++i) surface[i] = bedrock[i] + soil[i];
+                });
+                parallel_for(0, H, kRowGrain, [&](std::size_t row_begin, std::size_t row_end) {
+                    for (std::size_t y = std::max<std::size_t>(1, row_begin); y < row_end && y + 1 < H; ++y) {
+                        for (std::size_t x = 1; x + 1 < W; ++x) {
+                            const std::size_t idx = y * W + x;
+                            const float hc = surface[idx];
+                            const float lowest = std::min(std::min(surface[idx - 1], surface[idx + 1]), std::min(surface[idx - W], surface[idx + W]));
+                            const float max_drop = hc - lowest;
+                            target[idx] = 0u;
+                            if (!(max_drop > 0.25f)) continue;
                             const float flow_v = flow_col ? (*flow_col)[idx] : 0.0f;
                             const float fl = (flow_col && std::isfinite(flow_v)) ? std::clamp(flow_v * 0.5f, 0.1f, 3.0f) : 0.4f;
-                            const float scour = std::min(soil[idx], max_drop * 0.14f * canyon_k * fl);
-                            d_soil[idx] -= scour;
-                            d_soil[best_nb] += scour * 0.65f; // 35% carried downstream, 65% deposited as valley alluvium
-                            if (soil[idx] < 0.25f) {
-                                // Hard bedrock erodes slowly, preserving crisp stratigraphic canyon steps
-                                d_bedrock[idx] -= max_drop * 0.022f * canyon_k * fl;
-                            }
+                            target[idx] = surface[idx - 1] == lowest ? 1u : (surface[idx + 1] == lowest ? 2u : (surface[idx - W] == lowest ? 3u : 4u));
+                            scour[idx] = std::min(soil[idx], max_drop * 0.14f * canyon_k * fl);
+                            // Hard bedrock erodes slowly, preserving crisp stratigraphic canyon steps
+                            bedrock_loss[idx] = soil[idx] < 0.25f ? max_drop * 0.022f * canyon_k * fl : 0.0f;
                         }
                     }
-                }
-                for (std::size_t i = 0; i < N; ++i) {
-                    soil[i] = std::max(0.0f, soil[i] + d_soil[i]);
-                    bedrock[i] += d_bedrock[i];
-                }
+                });
+                parallel_for(0, H, kRowGrain, [&](std::size_t row_begin, std::size_t row_end) {
+                    for (std::size_t y = row_begin; y < row_end; ++y) {
+                        for (std::size_t x = 0; x < W; ++x) {
+                            const std::size_t idx = y * W + x;
+                            float received = 0.0f;
+                            if (y > 0 && target[idx - W] == 4u) received += scour[idx - W];
+                            if (x > 0 && target[idx - 1] == 2u) received += scour[idx - 1];
+                            if (x + 1 < W && target[idx + 1] == 1u) received += scour[idx + 1];
+                            if (y + 1 < H && target[idx + W] == 3u) received += scour[idx + W];
+                            float change = received * 0.65f; // 35% carried downstream, 65% deposited as valley alluvium
+                            if (target[idx] != 0u) {
+                                change -= scour[idx];
+                                bedrock[idx] -= bedrock_loss[idx];
+                            }
+                            soil[idx] = std::max(0.0f, soil[idx] + change);
+                        }
+                    }
+                });
             }
 
             std::vector<float> heights(N), bedrock_mask(N, 0.0f), waterfall_mask(N, 0.0f);
             std::size_t exposed_bedrock_cells = 0;
             std::size_t waterfall_cells = 0;
-            for (std::size_t i = 0; i < N; ++i) {
-                heights[i] = bedrock[i] + soil[i];
-                const float bm = std::clamp(1.0f - soil[i] / std::max(0.5f, init_soil * 0.55f), 0.0f, 1.0f);
-                bedrock_mask[i] = bm;
-                if (bm > 0.5f) ++exposed_bedrock_cells;
-            }
-            for (uint32_t y = 2; y + 2 < H; ++y) {
-                for (uint32_t x = 2; x + 2 < W; ++x) {
-                    const std::size_t idx = static_cast<std::size_t>(y) * W + x;
-                    const float fl = flow_col ? (*flow_col)[idx] : 0.0f;
-                    const float gx = (heights[idx + 1] - heights[idx - 1]) / (2.0f * cell_x);
-                    const float gz = (heights[idx + W] - heights[idx - W]) / (2.0f * cell_z);
-                    const float sl = std::sqrt(gx * gx + gz * gz);
-                    if (sl > 0.42f && (fl > 1.15f || bedrock_mask[idx] > 0.72f)) {
-                        waterfall_mask[idx] = std::clamp(sl * (fl > 0.5f ? 1.0f : 0.5f), 0.0f, 1.0f);
-                        if (waterfall_mask[idx] > 0.55f) ++waterfall_cells;
+            parallel_for(0, N, kRowGrain * W, [&](std::size_t b, std::size_t e) {
+                for (std::size_t i = b; i < e; ++i) {
+                    heights[i] = bedrock[i] + soil[i];
+                    bedrock_mask[i] = std::clamp(1.0f - soil[i] / std::max(0.5f, init_soil * 0.55f), 0.0f, 1.0f);
+                }
+            });
+            parallel_for(0, H, kRowGrain, [&](std::size_t row_begin, std::size_t row_end) {
+                for (std::size_t y = std::max<std::size_t>(2, row_begin); y < row_end && y + 2 < H; ++y) {
+                    for (std::size_t x = 2; x + 2 < W; ++x) {
+                        const std::size_t idx = y * W + x;
+                        const float fl = flow_col ? (*flow_col)[idx] : 0.0f;
+                        const float gx = (heights[idx + 1] - heights[idx - 1]) / (2.0f * cell_x);
+                        const float gz = (heights[idx + W] - heights[idx - W]) / (2.0f * cell_z);
+                        const float sl = std::sqrt(gx * gx + gz * gz);
+                        if (sl > 0.42f && (fl > 1.15f || bedrock_mask[idx] > 0.72f)) {
+                            waterfall_mask[idx] = std::clamp(sl * (fl > 0.5f ? 1.0f : 0.5f), 0.0f, 1.0f);
+                        }
                     }
                 }
+            });
+            for (std::size_t i = 0; i < N; ++i) {
+                if (bedrock_mask[i] > 0.5f) ++exposed_bedrock_cells;
+                if (waterfall_mask[i] > 0.55f) ++waterfall_cells;
             }
 
             auto out_hf = std::make_shared<Heightfield>(in_hf);
@@ -1403,11 +1486,14 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
     reg.register_op({
         "edit.paint_zone_mask",
         "Edit",
-        "Applies interactive JSON brush strokes (Park, Downtown, Forest, Water, Raise, Lower) onto heightfield layers with smooth falloff for live Studio/MCP editing.",
+        "Applies JSON brush strokes in order, on top of what is already painted. Building zones (Downtown, Commercial, Residential, "
+        "Industrial, Park, Historic) and Forest fill the brush disc in 'zone_paint' and feed 'park_mask' / 'urban_mask' with a smooth falloff; "
+        "a 'density' value (-1..1) paints 'density_paint', repeated strokes adding up; Water digs a basin; Raise and Lower sculpt; "
+        "Erase clears zone and density.",
         1,
         1,
         {
-            {"strokes_json", "Brush Strokes JSON", "JSON array of {x, z, radius, zone, strength} strokes", std::string("[]")},
+            {"strokes_json", "Brush Strokes JSON", "JSON array of {x, z, radius, zone, strength, density} strokes; zone \"Density\" paints the density alone", std::string("[]")},
         },
         [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
             OpResult res;
@@ -1448,6 +1534,12 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
             std::vector<float> urban_m = mask_copy("urban_mask");
             std::vector<float> water_m = mask_copy("water_mask");
 
+            std::vector<float> zone_p = mask_copy("zone_paint");
+            std::vector<float> density_p = mask_copy("density_paint");
+            const bool has_depth = in_hf.hybrid_layer("water_depth") != nullptr;
+            const bool has_moisture = in_hf.hybrid_layer("moisture") != nullptr;
+            std::vector<float> depth_m, moisture_m;
+
             std::size_t applied = 0;
             for (const auto& js : strokes) {
                 if (!js.is_object()) continue;
@@ -1457,8 +1549,25 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                 const float sz = json_f32(js, "z", in_hf.world_size_z * 0.5f);
                 const float rad = std::clamp(json_f32(js, "radius", 36.0f), 4.0f, 300.0f);
                 const float str = std::clamp(json_f32(js, "strength", 1.0f), 0.05f, 5.0f);
-                const std::string zone = json_str(js, "zone", "Park");
+                const bool has_density = js.contains("density");
+                const std::string zone_name = js.contains("zone") ? json_str(js, "zone", "") : (has_density ? "Density" : "Park");
+                const ZoneBrush* brush = find_zone_brush(zone_name);
+                if (!brush) {
+                    res.error = "edit.paint_zone_mask: unknown zone '" + (zone_name.empty() ? js["zone"].dump() : zone_name) +
+                                "' in stroke " + std::to_string(applied) + " (expected " + zone_brush_names() + ")";
+                    return res;
+                }
                 if (!(std::isfinite(sx) && std::isfinite(sz))) continue;
+                const float density = has_density ? std::clamp(json_f32(js, "density", 0.0f), -1.0f, 1.0f)
+                                                  : (brush->kind == ZoneBrushKind::Density ? 0.5f : 0.0f);
+                if (brush->kind == ZoneBrushKind::Water && depth_m.empty()) {
+                    depth_m = mask_copy("water_depth");
+                    if (!has_depth) {
+                        // Same depth that renderers assume for a mask without a depth layer.
+                        for (std::size_t k = 0; k < N; ++k) depth_m[k] = water_m[k] * 2.5f;
+                    }
+                    if (has_moisture) moisture_m = mask_copy("moisture");
+                }
 
                 const int32_t x0 = clamp_index(std::floor(static_cast<double>(sx - rad) / cx), 0, last_x);
                 const int32_t x1 = clamp_index(std::ceil(static_cast<double>(sx + rad) / cx), 0, last_x);
@@ -1473,19 +1582,41 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
                         const float t = 1.0f - (d / rad);
                         const float fall = t * t * (3.0f - 2.0f * t);
                         const std::size_t idx = static_cast<std::size_t>(gz) * W + static_cast<std::size_t>(gx);
-                        if (zone == "Park" || zone == "Forest") {
-                            park_m[idx] = std::max(park_m[idx], std::min(1.0f, fall * str));
-                            urban_m[idx] *= (1.0f - fall * 0.85f);
-                        } else if (zone == "Downtown" || zone == "Historic") {
-                            urban_m[idx] = std::max(urban_m[idx], std::min(1.0f, fall * str));
-                            park_m[idx] *= (1.0f - fall * 0.85f);
-                        } else if (zone == "Water") {
-                            water_m[idx] = std::max(water_m[idx], std::min(1.0f, fall * str));
-                            heights[idx] -= fall * 2.5f * str;
-                        } else if (zone == "Raise") {
-                            heights[idx] += fall * 8.0f * str;
-                        } else if (zone == "Lower") {
-                            heights[idx] -= fall * 8.0f * str;
+                        const float paint = fall * str;
+                        switch (brush->kind) {
+                            case ZoneBrushKind::Green:
+                                park_m[idx] = std::min(1.0f, park_m[idx] + paint);
+                                urban_m[idx] *= (1.0f - fall * 0.85f);
+                                break;
+                            case ZoneBrushKind::Urban:
+                                urban_m[idx] = std::max(urban_m[idx], std::min(brush->urban_peak, urban_m[idx] + paint));
+                                park_m[idx] *= (1.0f - fall * 0.85f);
+                                break;
+                            case ZoneBrushKind::Water:
+                                water_m[idx] = std::min(1.0f, water_m[idx] + paint);
+                                heights[idx] -= paint * 2.5f;
+                                depth_m[idx] += paint * 2.5f;
+                                if (has_moisture) moisture_m[idx] = std::max(moisture_m[idx], std::min(1.0f, paint));
+                                break;
+                            case ZoneBrushKind::Raise:
+                                heights[idx] += paint * 8.0f;
+                                break;
+                            case ZoneBrushKind::Lower:
+                                heights[idx] -= paint * 8.0f;
+                                break;
+                            case ZoneBrushKind::Erase:
+                                zone_p[idx] = 0.0f;
+                                density_p[idx] = 0.0f;
+                                break;
+                            case ZoneBrushKind::Density:
+                                break;
+                        }
+                        if (brush->zone_value > 0) zone_p[idx] = static_cast<float>(brush->zone_value);
+                        if (density > 0.0f) {
+                            density_p[idx] = density_p[idx] > 0.0f ? std::min(1.0f, density_p[idx] + density * paint)
+                                                                   : std::clamp(density * std::min(1.0f, str), 0.01f, 1.0f);
+                        } else if (density < 0.0f) {
+                            density_p[idx] = std::max(0.01f, (density_p[idx] > 0.0f ? density_p[idx] : 0.5f) + density * paint);
                         }
                     }
                 }
@@ -1497,6 +1628,10 @@ void register_hydrology_and_biome_operators(graph::OperatorRegistry& reg) {
             out_hf->set_layer("park_mask", std::move(park_m));
             out_hf->set_layer("urban_mask", std::move(urban_m));
             out_hf->set_layer("water_mask", std::move(water_m));
+            out_hf->set_layer("zone_paint", std::move(zone_p));
+            out_hf->set_layer("density_paint", std::move(density_p));
+            if (!depth_m.empty()) out_hf->set_layer("water_depth", std::move(depth_m));
+            if (!moisture_m.empty()) out_hf->set_layer("moisture", std::move(moisture_m));
             res.output = inputs[0];
             res.output.heightfield = std::move(out_hf);
             res.output.metadata["paint_strokes_applied"] = std::to_string(applied);

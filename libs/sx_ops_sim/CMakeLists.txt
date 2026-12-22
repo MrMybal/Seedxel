@@ -1,5 +1,8 @@
 add_library(sx_ops_sim STATIC
     src/sim_ops.cpp
+    src/humanoid.cpp
+    src/smoke_volume.cpp
+    src/surface_nets.cpp
 )
 add_library(Seedxel::OpsSim ALIAS sx_ops_sim)
 

@@ -4,7 +4,7 @@ title: Automatiser une session
 description: Découvrez les paramètres des opérateurs et conservez un graphe en mémoire avec MCP.
 section: Guide d’utilisation
 order: 5
-sourceRevision: 2
+sourceRevision: 3
 ---
 
 ## Explorer les opérations {#discover}
@@ -40,6 +40,8 @@ Conservez l’objet renvoyé par `graph.get` avant de remplacer un graphe. Pour 
 5. Appelez `graph.set_output` avec `{"node_id":18}` pour revenir à la branche précédente. Passez `target_node` au calcul ou au rendu pour évaluer une autre branche ponctuellement.
 
 Consultez `graph.list_operators` pour retrouver les paramètres de `city.assemble_modular_kit`, `foliage.generate_tree_mesh`, `mat.generate_pbr_textures`, `sim.fluid_3d_eulerian`, `sim.crowd_and_traffic` et `physics.material_fracture`. Reliez `physics.export_destruction_anim` à une scène de destruction simulée pour produire un fichier USD et des textures d’animation de sommets. Les métadonnées du calcul indiquent les chemins des fichiers.
+
+Pour examiner une grande ville sans tout lire, appelez `city.summary`, puis `city.list_buildings` page par page et `city.get_building` pour un bâtiment. Après une destruction, utilisez de la même façon `destruction.summary`, `destruction.list_pieces` et `destruction.get_frames`. Annulez une modification avec `graph.undo` et rétablissez-la avec `graph.redo`.
 
 ## Publier une scène en local {#live}
 

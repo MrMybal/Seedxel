@@ -1,3 +1,4 @@
+#include "sx/core/file.hpp"
 #include "sx/core/image_io.hpp"
 #include "sx/io/exchange.hpp"
 #include "sx/mcp/session.hpp"
@@ -6,7 +7,6 @@
 #include <cymcp/mcp.hpp>
 
 #include <cstdlib>
-#include <fstream>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -31,12 +31,21 @@ void print_usage() {
         << "  seedxel-cli mcp                         (MCP server over stdio)\n";
 }
 
+nlohmann::json read_json(const std::string& path) {
+    std::string text, err;
+    if (!sx::read_file(path, text, &err)) throw std::runtime_error(err);
+    try {
+        return nlohmann::json::parse(text);
+    } catch (const nlohmann::json::exception& e) {
+        throw std::runtime_error(path + ": " + e.what());
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     sx::mcp::Session session;
-    std::string gpu_err;
-    session.init_gpu({}, false, &gpu_err);
+    session.enable_lazy_gpu(); // Most commands never touch the GPU
 
     auto& operations = session.operations();
 
@@ -50,6 +59,7 @@ int main(int argc, char** argv) {
                               nlohmann::json& result) -> bool {
         std::string err;
         if (!out_png.empty()) {
+            session.ensure_gpu();
             uint32_t w = 0, h = 0;
             std::vector<uint8_t> rgba;
             bool used_gpu = false;
@@ -77,6 +87,7 @@ int main(int argc, char** argv) {
                 auto hcol = sx::graph::resolve_heightfield_cpu(*report.output.heightfield, "height", session.eval_context(), nullptr, &err);
                 if (hcol) mesh = sx::io::heightfield_to_polymesh(*report.output.heightfield, *hcol, 2);
             }
+            if (!mesh && err.empty()) err = "the output has no mesh or heightfield";
             if (!mesh || !sx::io::write_mesh_glb(out_glb, *mesh, &err)) {
                 std::cerr << "GLB export failed: " << err << '\n';
                 return false;
@@ -84,6 +95,25 @@ int main(int argc, char** argv) {
             result["glb"] = {{"path", out_glb}, {"vertices", mesh->vertex_count()}, {"triangles", mesh->triangle_count()}};
         }
         return true;
+    };
+
+    auto save_graph = [&](const std::string& path, nlohmann::json& result) {
+        std::string err;
+        if (!sx::write_file(path, session.graph().to_json().dump(2) + "\n", &err)) throw std::runtime_error(err);
+        result["graph_file"] = path;
+    };
+
+    // Cooks an extra node fed by `source` and writes its mesh. The node stays out of the saved graph.
+    auto export_mesh_of = [&](sx::graph::NodeId source, const char* type, const std::string& path) {
+        const auto node = session.add_node(type);
+        session.connect(source, 0, node, 0);
+        auto report = session.cook(node);
+        if (!report.ok) throw std::runtime_error(report.error);
+        std::string err = "no mesh was produced";
+        if (!report.output.mesh || !sx::io::write_mesh_glb(path, *report.output.mesh, &err))
+            throw std::runtime_error("GLB export of " + std::string(type) + " failed: " + err);
+        const nlohmann::json info{{"path", path}, {"vertices", report.output.mesh->vertex_count()}, {"triangles", report.output.mesh->triangle_count()}};
+        return std::pair{std::move(report), info};
     };
 
     try {
@@ -115,13 +145,7 @@ int main(int argc, char** argv) {
                 std::cerr << "Usage: seedxel-cli invoke <operation> <args.json>\n";
                 return 2;
             }
-            std::ifstream in(argv[3]);
-            if (!in) {
-                std::cerr << "Cannot open args file: " << argv[3] << '\n';
-                return 1;
-            }
-            cymcp::Json args;
-            in >> args;
+            const cymcp::Json args = read_json(argv[3]);
             session.create_demo_graph();
             std::cout << operations.invoke(argv[2], args).dump(2) << '\n';
             return 0;
@@ -148,9 +172,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (!out_graph.empty()) {
-                std::ofstream gout(out_graph);
-                gout << session.graph().to_json().dump(2) << '\n';
-                result["graph_file"] = out_graph;
+                save_graph(out_graph, result);
             }
             if (!export_outputs(report, out_png, viz_mode, out_exr, out_glb, result)) {
                 return 1;
@@ -175,24 +197,10 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (!out_graph.empty()) {
-                std::ofstream gout(out_graph);
-                gout << session.graph().to_json().dump(2) << '\n';
-                result["graph_file"] = out_graph;
+                save_graph(out_graph, result);
             }
             if (!out_roads_glb.empty()) {
-                const auto n_rm = session.graph().add_node("roads.to_mesh", session.registry(), "RoadMesh");
-                session.graph().connect(session.graph().output_node() - 1, 0, n_rm, 0); // connect graded roads
-                // Reconnect directly from current output node which carries CurveNetwork!
-                session.graph().connect(report.target_node, 0, n_rm, 0);
-                const auto rm_rep = session.cook(n_rm);
-                std::string err;
-                if (rm_rep.ok && rm_rep.output.mesh && sx::io::write_mesh_glb(out_roads_glb, *rm_rep.output.mesh, &err)) {
-                    result["roads_glb"] = {
-                        {"path", out_roads_glb},
-                        {"vertices", rm_rep.output.mesh->vertex_count()},
-                        {"triangles", rm_rep.output.mesh->triangle_count()},
-                    };
-                }
+                result["roads_glb"] = export_mesh_of(report.target_node, "roads.to_mesh", out_roads_glb).second;
             }
             if (!export_outputs(report, out_png, 0, {}, {}, result)) {
                 return 1;
@@ -218,36 +226,15 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (!out_graph.empty()) {
-                std::ofstream gout(out_graph);
-                gout << session.graph().to_json().dump(2) << '\n';
-                result["graph_file"] = out_graph;
+                save_graph(out_graph, result);
             }
             if (!out_city_glb.empty()) {
-                const auto n_cm = session.graph().add_node("city.to_mesh", session.registry(), "CityMesh");
-                session.graph().connect(report.target_node, 0, n_cm, 0);
-                const auto cm_rep = session.cook(n_cm);
-                std::string err;
-                if (cm_rep.ok && cm_rep.output.mesh && sx::io::write_mesh_glb(out_city_glb, *cm_rep.output.mesh, &err)) {
-                    result["city_glb"] = {
-                        {"path", out_city_glb},
-                        {"vertices", cm_rep.output.mesh->vertex_count()},
-                        {"triangles", cm_rep.output.mesh->triangle_count()},
-                    };
-                }
+                result["city_glb"] = export_mesh_of(report.target_node, "city.to_mesh", out_city_glb).second;
             }
             if (!out_ruins_glb.empty()) {
-                const auto n_destr = session.graph().add_node("physics.fracture_and_destroy", session.registry(), "RuinedBuilding");
-                session.graph().connect(report.target_node, 0, n_destr, 0);
-                const auto d_rep = session.cook(n_destr);
-                std::string err;
-                if (d_rep.ok && d_rep.output.mesh && sx::io::write_mesh_glb(out_ruins_glb, *d_rep.output.mesh, &err)) {
-                    result["ruins_glb"] = {
-                        {"path", out_ruins_glb},
-                        {"vertices", d_rep.output.mesh->vertex_count()},
-                        {"triangles", d_rep.output.mesh->triangle_count()},
-                        {"destruction", sx::mcp::cook_report_to_json(d_rep)["destruction"]},
-                    };
-                }
+                const auto [ruins, info] = export_mesh_of(report.target_node, "physics.fracture_and_destroy", out_ruins_glb);
+                result["ruins_glb"] = info;
+                result["ruins_glb"]["destruction"] = sx::mcp::cook_report_to_json(ruins)["destruction"];
             }
             if (!export_outputs(report, out_png, 0, {}, {}, result)) {
                 return 1;
@@ -268,14 +255,14 @@ int main(int argc, char** argv) {
             const auto city_out = session.graph().output_node();
             const auto n_seg = session.graph().add_node("game.segment_world", session.registry(), "SegmentL0L4");
             const auto n_exp = session.graph().add_node("game.export_ue5_package", session.registry(), "ExportUE5");
-            session.graph().set_param(n_exp, "output_dir", out_dir);
+            session.set_param(n_exp, "output_dir", out_dir);
             session.graph().connect(city_out, 0, n_seg, 0);
             session.graph().connect(n_seg, 0, n_exp, 0);
 
             auto final_node = n_exp;
             if (!pcg_dir.empty()) {
                 const auto n_pcg = session.graph().add_node("unreal.export_pcg", session.registry(), "ExportPCG");
-                session.graph().set_param(n_pcg, "output_dir", pcg_dir);
+                session.set_param(n_pcg, "output_dir", pcg_dir);
                 session.graph().connect(n_exp, 0, n_pcg, 0);
                 final_node = n_pcg;
             }
@@ -297,9 +284,9 @@ int main(int argc, char** argv) {
                 else if (arg == "--res" && i + 1 < argc) res_n = std::strtoll(argv[++i], nullptr, 10);
             }
             const auto n_ds = session.graph().add_node("ai.generate_dataset", session.registry(), "DataFactory");
-            session.graph().set_param(n_ds, "output_dir", out_dir);
-            session.graph().set_param(n_ds, "sample_count", count);
-            session.graph().set_param(n_ds, "resolution", res_n);
+            session.set_param(n_ds, "output_dir", out_dir);
+            session.set_param(n_ds, "sample_count", count);
+            session.set_param(n_ds, "resolution", res_n);
             session.graph().set_output_node(n_ds);
             const auto report = session.cook();
             std::cout << sx::mcp::cook_report_to_json(report).dump(2) << '\n';
@@ -320,11 +307,11 @@ int main(int argc, char** argv) {
                 else if (arg == "--seed" && i + 1 < argc) seed = std::strtoll(argv[++i], nullptr, 10);
             }
             const auto n_gen = session.graph().add_node("terrain.generate_gpu", session.registry(), "InputTerrain");
-            session.graph().set_param(n_gen, "width", int64_t{256});
-            session.graph().set_param(n_gen, "height", int64_t{256});
-            session.graph().set_param(n_gen, "seed", seed);
+            session.set_param(n_gen, "width", int64_t{256});
+            session.set_param(n_gen, "height", int64_t{256});
+            session.set_param(n_gen, "seed", seed);
             const auto n_inf = session.graph().add_node("ai.neural_infer", session.registry(), "NeuralSurrogate");
-            session.graph().set_param(n_inf, "model_path", model_path);
+            session.set_param(n_inf, "model_path", model_path);
             session.graph().connect(n_gen, 0, n_inf, 0);
             session.graph().set_output_node(n_inf);
 
@@ -379,23 +366,14 @@ int main(int argc, char** argv) {
                 session.create_sdf_demo_graph();
             } else if (target == "ruins") {
                 const auto n_d = session.graph().add_node("physics.fracture_and_destroy", session.registry(), "Ruins");
-                session.graph().set_param(n_d, "building_index", int64_t{-1});
-                session.graph().set_param(n_d, "blast_force", 220000.0);
+                session.set_param(n_d, "building_index", int64_t{-1});
+                session.set_param(n_d, "blast_force", 220000.0);
                 session.graph().set_output_node(n_d);
             } else {
-                std::ifstream in(target);
-                if (!in) { std::cerr << "Cannot open graph: " << target << '\n'; return 1; }
-                nlohmann::json j;
-                in >> j;
-                sx::graph::Graph loaded;
-                std::string err;
-                if (!sx::graph::Graph::from_json(j, session.registry(), loaded, &err)) {
-                    std::cerr << "Graph load failed: " << err << '\n';
-                    return 1;
-                }
-                session.graph() = std::move(loaded);
+                session.load_graph(read_json(target));
             }
 
+            session.ensure_gpu();
             const auto report = session.cook();
             if (!report.ok) {
                 std::cerr << sx::mcp::cook_report_to_json(report).dump(2) << '\n';
@@ -457,21 +435,7 @@ int main(int argc, char** argv) {
                 else if (arg == "--viz" && i + 1 < argc) viz_mode = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
             }
 
-            std::ifstream in(graph_path);
-            if (!in) {
-                std::cerr << "Cannot open graph file: " << graph_path << '\n';
-                return 1;
-            }
-            nlohmann::json j;
-            in >> j;
-
-            sx::graph::Graph loaded;
-            std::string err;
-            if (!sx::graph::Graph::from_json(j, session.registry(), loaded, &err)) {
-                std::cerr << "Failed to load graph: " << err << '\n';
-                return 1;
-            }
-            session.graph() = std::move(loaded);
+            session.load_graph(read_json(graph_path));
             const auto report = session.cook();
             nlohmann::json result = sx::mcp::cook_report_to_json(report);
             if (!report.ok) {
@@ -489,7 +453,7 @@ int main(int argc, char** argv) {
         print_usage();
         return 2;
     } catch (const std::exception& e) {
-        std::cerr << nlohmann::json{{"error", e.what()}}.dump(2) << '\n';
+        std::cerr << nlohmann::json{{"error", e.what()}}.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
         return 1;
     }
 }

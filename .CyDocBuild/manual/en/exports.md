@@ -5,7 +5,7 @@ description: Choose a terrain format or prepare a folder for Unreal Engine.
 section: User guide
 parent: cli
 order: 4
-revision: 1
+revision: 2
 ---
 
 ## Choose the data to keep {#formats}
@@ -33,5 +33,7 @@ This command builds the city demo internally. Keep `district/seedxel_world.sxwor
 1. Copy the separate **SeedxelUE** plugin to your Unreal 5.5 project’s `Plugins` folder. Regenerate project files and build the editor.
 2. Place an `ASeedxelWorldActor`. Set `WorldPackageDir` to the district folder and assign static meshes by prototype name in `PieceMeshMap`.
 3. Call `USeedxelPackageImporter::ImportPackageToActor`. Check the returned counts for colliders, foliage instances and smart objects. Reimporting clears the actor’s generated components.
+
+To follow a scene while you edit it, start Live Link in Studio and run `Seedxel.LiveLink.Connect` in the Unreal editor console. Each update replaces the previous one on the actor. Its assets go to `/Game/SeedxelLive/<actor>`, and the next update deletes them: move the ones to keep to another folder. Importing a city blocks the editor for a few seconds.
 
 The importer reads selected package data. Building descriptions, landscape files and PCG descriptions may require further setup in your project.

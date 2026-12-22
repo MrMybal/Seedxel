@@ -5,7 +5,7 @@ description: Choisissez un format de terrain ou préparez un dossier pour Unreal
 section: Guide d’utilisation
 parent: cli
 order: 4
-sourceRevision: 1
+sourceRevision: 2
 ---
 
 ## Choisir les données à conserver {#formats}
@@ -33,5 +33,7 @@ Cette commande construit elle-même la ville de démonstration. Conservez `distr
 1. Copiez le plugin indépendant **SeedxelUE** dans le dossier `Plugins` du projet Unreal 5.5. Régénérez les fichiers du projet et compilez l’éditeur.
 2. Placez un `ASeedxelWorldActor`. Indiquez le dossier du quartier dans `WorldPackageDir` et associez les maillages statiques aux noms des prototypes dans `PieceMeshMap`.
 3. Appelez `USeedxelPackageImporter::ImportPackageToActor`. Consultez le décompte des volumes de collision, des instances de végétation et des objets interactifs. Une nouvelle importation efface les composants générés sur cet acteur.
+
+Pour suivre une scène pendant que vous la modifiez, démarrez Live Link dans Studio et lancez `Seedxel.LiveLink.Connect` dans la console de l’éditeur Unreal. Chaque mise à jour remplace la précédente sur l’acteur. Ses assets vont dans `/Game/SeedxelLive/<acteur>` et la mise à jour suivante les supprime : déplacez ceux que vous voulez garder. L’import d’une ville bloque l’éditeur quelques secondes.
 
 L’importeur lit une partie des données du paquet. Les descriptions de bâtiments, les fichiers de paysage et les descriptions PCG peuvent nécessiter une configuration complémentaire dans votre projet.

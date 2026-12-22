@@ -8,8 +8,9 @@ namespace sx::mcp {
 
 class Session;
 
+// Paths are absolute and UTF-8.
 struct LiveLinkSceneUpdate {
-    uint64_t revision = 0;
+    uint64_t revision = 0; // Increases with every update of a session
     std::string scene_name;
     std::string glb_path;
     std::string world_package_path;
@@ -46,6 +47,11 @@ private:
     struct ClientConn {
         intptr_t sock = -1;
         std::string rx_buffer;
+        std::string tx_buffer; // Accepted by send() but not yet by the system, when the client reads slowly
+
+        // Return false when the connection is lost.
+        bool send(const std::string& data);
+        bool flush();
     };
 
     bool running_ = false;

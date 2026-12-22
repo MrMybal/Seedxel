@@ -1,7 +1,11 @@
 #include "sx/ops/geo_ops.hpp"
+#include "sx/core/building_geometry.hpp"
+#include "sx/core/paths.hpp"
+#include "sx/core/tree_mesh.hpp"
 #include "sx/io/exchange.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -22,6 +26,10 @@ constexpr float kTwoPi = 6.28318530717958647692f;
 Vec3f cross3(const Vec3f& a, const Vec3f& b) {
     return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
 }
+
+float dot3(const Vec3f& a, const Vec3f& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+
+float len3(const Vec3f& a) { return std::sqrt(dot3(a, a)); }
 
 // Albedo given to vertices of a mesh without a colors column when it is combined with a coloured mesh
 // (the neutral grey the viewport uses for uncoloured meshes).
@@ -229,8 +237,11 @@ void register_geo_operators(graph::OperatorRegistry& reg) {
                 m->material_name = "SeedxelSphere";
                 m->residency = BufferResidency::CpuOnly;
                 res.output.mesh = std::move(m);
-            } else {
+            } else if (shape == "box") {
                 res.output.mesh = make_box_mesh(sx, sy, sz);
+            } else {
+                res.error = "mesh.primitive: unknown shape '" + shape + "' (box, cylinder, sphere)";
+                return res;
             }
             res.ok = true;
             return res;
@@ -443,7 +454,7 @@ void register_geo_operators(graph::OperatorRegistry& reg) {
     reg.register_op({
         "mesh.uv_box",
         "Geometry",
-        "Generates distortion-free triplanar box-projected UVs in world-space meters.",
+        "Generates box-projected UVs in world-space meters. Every triangle is projected along the dominant axis of its own plane, so no triangle is stretched across two projections; vertices shared by triangles of different axes are split.",
         1,
         1,
         {
@@ -456,18 +467,50 @@ void register_geo_operators(graph::OperatorRegistry& reg) {
                 return res;
             }
             const float inv = 1.0f / static_cast<float>(std::max(0.01, param_f64(node, "tile_size_m", 2.0)));
-            const auto& sp = *inputs[0].mesh->positions;
-            const bool has_n = inputs[0].mesh->normals && inputs[0].mesh->normals->size() == sp.size();
-            auto uvs = std::make_shared<std::vector<Vec2f>>(sp.size());
-            for (std::size_t i = 0; i < sp.size(); ++i) {
-                const Vec3f n = has_n ? (*inputs[0].mesh->normals)[i] : Vec3f{0, 1, 0};
-                const float ax = std::abs(n.x), ay = std::abs(n.y), az = std::abs(n.z);
-                if (ay >= ax && ay >= az) (*uvs)[i] = {sp[i].x * inv, sp[i].z * inv};
-                else if (ax >= az) (*uvs)[i] = {sp[i].z * inv, sp[i].y * inv};
-                else (*uvs)[i] = {sp[i].x * inv, sp[i].y * inv};
+            const PolyMesh& src = *inputs[0].mesh;
+            const auto& sp = *src.positions;
+            const Uint32ColumnPtr src_idx = resolve_triangle_indices(src);
+            const auto& si = *src_idx;
+            const bool has_n = src.normals && src.normals->size() == sp.size();
+            const bool has_col = src.colors && src.colors->size() == sp.size();
+
+            auto p = std::make_shared<std::vector<Vec3f>>();
+            auto n = std::make_shared<std::vector<Vec3f>>();
+            auto uv = std::make_shared<std::vector<Vec2f>>();
+            auto col = std::make_shared<std::vector<Vec3f>>();
+            auto idx = std::make_shared<std::vector<uint32_t>>();
+            p->reserve(sp.size());
+            n->reserve(sp.size());
+            uv->reserve(sp.size());
+            idx->reserve(si.size());
+            // One output vertex per (input vertex, projection axis) in use.
+            std::vector<std::array<uint32_t, 3>> split(sp.size(), {UINT32_MAX, UINT32_MAX, UINT32_MAX});
+            for (std::size_t t = 0; t + 2 < si.size(); t += 3) {
+                if (si[t] >= sp.size() || si[t + 1] >= sp.size() || si[t + 2] >= sp.size()) continue;
+                const Vec3f fn = cross3(sp[si[t + 1]] - sp[si[t]], sp[si[t + 2]] - sp[si[t]]);
+                const float ax = std::abs(fn.x), ay = std::abs(fn.y), az = std::abs(fn.z);
+                const std::size_t axis = (ay >= ax && ay >= az) ? 1u : (ax >= az ? 0u : 2u);
+                for (std::size_t k = 0; k < 3; ++k) {
+                    const uint32_t v = si[t + k];
+                    uint32_t& id = split[v][axis];
+                    if (id == UINT32_MAX) {
+                        id = static_cast<uint32_t>(p->size());
+                        const Vec3f& q = sp[v];
+                        p->push_back(q);
+                        n->push_back(has_n ? (*src.normals)[v] : normalize(fn));
+                        if (has_col) col->push_back((*src.colors)[v]);
+                        if (axis == 1u) uv->push_back({q.x * inv, q.z * inv});
+                        else if (axis == 0u) uv->push_back({q.z * inv, q.y * inv});
+                        else uv->push_back({q.x * inv, q.y * inv});
+                    }
+                    idx->push_back(id);
+                }
             }
-            auto m = std::make_shared<PolyMesh>(*inputs[0].mesh);
-            m->uvs = std::move(uvs);
+            auto m = std::make_shared<PolyMesh>();
+            m->positions = p; m->normals = n; m->uvs = uv; m->indices = idx;
+            if (has_col) m->colors = col;
+            m->material_name = src.material_name;
+            m->residency = BufferResidency::CpuOnly;
             res.output = inputs[0];
             res.output.mesh = std::move(m);
             res.ok = true;
@@ -480,7 +523,7 @@ void register_geo_operators(graph::OperatorRegistry& reg) {
     reg.register_op({
         "mesh.decimate_lod",
         "Geometry",
-        "Decimates a PolyMesh via spatial voxel vertex clustering to generate clean game LODs (LOD1/LOD2/LOD3).",
+        "Decimates a PolyMesh by spatial vertex clustering to generate game LODs (LOD1/LOD2/LOD3). Triangles that become identical are kept once, normals are rebuilt from the simplified surface (hard edges above 60 degrees stay hard), and lod_output_tris is 0 when the whole mesh fits in one cell.",
         1,
         1,
         {
@@ -497,71 +540,137 @@ void register_geo_operators(graph::OperatorRegistry& reg) {
             const auto& sp = *inputs[0].mesh->positions;
             const Uint32ColumnPtr src_idx = resolve_triangle_indices(*inputs[0].mesh);
             const auto& si = *src_idx;
-            const bool has_n = inputs[0].mesh->normals && inputs[0].mesh->normals->size() == sp.size();
             const bool has_uv = inputs[0].mesh->uvs && inputs[0].mesh->uvs->size() == sp.size();
             const bool has_col = inputs[0].mesh->colors && inputs[0].mesh->colors->size() == sp.size();
 
-            struct Cluster {
-                Vec3f pos{0, 0, 0};
-                Vec3f nrm{0, 0, 0};
-                Vec3f col{0, 0, 0};
-                Vec2f uv{0, 0};
-                uint32_t count = 0;
-                uint32_t out_id = 0;
-            };
-            std::unordered_map<uint64_t, Cluster> map;
-            std::vector<uint32_t> remap(sp.size(), 0);
             auto pack = [](int32_t x, int32_t y, int32_t z) -> uint64_t {
                 return (static_cast<uint64_t>(x & 0x1FFFFF) << 42) |
                        (static_cast<uint64_t>(y & 0x1FFFFF) << 21) |
                        static_cast<uint64_t>(z & 0x1FFFFF);
             };
-
             // Cell coordinate of one axis, kept inside the 21 bits of the key (a non-finite position goes to cell 0).
+            // Snapped to 1/1024 of a cell first: copies of a vertex that only differ by rounding share their cell.
             auto cell_of = [inv](float v) -> int32_t {
-                const float f = std::floor(v * inv);
+                const float f = std::floor(std::round(v * inv * 1024.0f) / 1024.0f);
                 if (!std::isfinite(f)) return 0;
                 return static_cast<int32_t>(std::clamp(f, -1048576.0f, 1048575.0f));
             };
 
-            uint32_t next_id = 0;
+            // 1. One position per occupied cell: the mean of its vertices.
+            std::unordered_map<uint64_t, uint32_t> cell_ids;
+            std::vector<uint32_t> remap(sp.size(), 0);
+            std::vector<Vec3f> cell_pos;
+            std::vector<uint32_t> cell_count;
             for (std::size_t i = 0; i < sp.size(); ++i) {
                 const uint64_t k = pack(cell_of(sp[i].x), cell_of(sp[i].y), cell_of(sp[i].z));
-                auto it = map.find(k);
-                if (it == map.end()) {
-                    Cluster c;
-                    c.out_id = next_id++;
-                    it = map.emplace(k, c).first;
+                const auto ins = cell_ids.try_emplace(k, static_cast<uint32_t>(cell_pos.size()));
+                if (ins.second) { cell_pos.push_back({0, 0, 0}); cell_count.push_back(0u); }
+                const uint32_t c = ins.first->second;
+                cell_pos[c] = cell_pos[c] + sp[i];
+                ++cell_count[c];
+                remap[i] = c;
+            }
+            for (std::size_t c = 0; c < cell_pos.size(); ++c) cell_pos[c] = cell_pos[c] * (1.0f / static_cast<float>(cell_count[c]));
+
+            // 2. Surviving triangles: one per set of three cells and per side. Opposite sides that are equally present
+            //    are the two faces of a collapsed wall and both stay; otherwise the rarer side is a fold of the
+            //    surface over itself, and keeping it would leave open edges around it.
+            struct TriKey {
+                uint32_t a, b, c;
+                bool operator==(const TriKey& o) const { return a == o.a && b == o.b && c == o.c; }
+            };
+            struct TriKeyHash {
+                std::size_t operator()(const TriKey& k) const {
+                    return static_cast<std::size_t>((static_cast<uint64_t>(hash_u32(k.a) ^ k.b) << 32) | hash_u32(k.c ^ (k.b * 2654435761u)));
                 }
-                auto& c = it->second;
-                c.pos = c.pos + sp[i];
-                if (has_n) c.nrm = c.nrm + (*inputs[0].mesh->normals)[i];
-                if (has_uv) { c.uv.x += (*inputs[0].mesh->uvs)[i].x; c.uv.y += (*inputs[0].mesh->uvs)[i].y; }
-                if (has_col) c.col = c.col + (*inputs[0].mesh->colors)[i];
-                ++c.count;
-                remap[i] = c.out_id;
+            };
+            struct Side {
+                int balance = 0; // Triangles on the front side minus those on the back side
+                bool emitted[2] = {false, false};
+            };
+            std::unordered_map<TriKey, Side, TriKeyHash> sides;
+            const auto sorted_key = [](uint32_t a, uint32_t b, uint32_t c, bool& back) {
+                back = false;
+                if (a > b) { std::swap(a, b); back = !back; }
+                if (b > c) { std::swap(b, c); back = !back; }
+                if (a > b) { std::swap(a, b); back = !back; }
+                return TriKey{a, b, c};
+            };
+            for (std::size_t t = 0; t + 2 < si.size(); t += 3) {
+                if (si[t] >= sp.size() || si[t + 1] >= sp.size() || si[t + 2] >= sp.size()) continue;
+                const uint32_t a = remap[si[t]], b = remap[si[t + 1]], c = remap[si[t + 2]];
+                if (a == b || b == c || a == c) continue;
+                bool back = false;
+                Side& side = sides[sorted_key(a, b, c, back)];
+                side.balance += back ? -1 : 1;
             }
-
-            auto op = std::make_shared<std::vector<Vec3f>>(next_id);
-            auto on = std::make_shared<std::vector<Vec3f>>(next_id, Vec3f{0, 1, 0});
-            auto ouv = std::make_shared<std::vector<Vec2f>>(next_id);
-            auto ocol = std::make_shared<std::vector<Vec3f>>(has_col ? next_id : 0u);
-            for (const auto& [_, c] : map) {
-                const float ic = 1.0f / static_cast<float>(std::max(1u, c.count));
-                (*op)[c.out_id] = c.pos * ic;
-                (*on)[c.out_id] = has_n ? normalize(c.nrm) : Vec3f{0, 1, 0};
-                (*ouv)[c.out_id] = {c.uv.x * ic, c.uv.y * ic};
-                if (has_col) (*ocol)[c.out_id] = c.col * ic;
-            }
-
+            // 3. Output vertices: a cell is split where the faces around it diverge by more than 60 degrees, so a
+            //    normal never averages the two sides of a wall. Attributes are averaged inside each group.
+            struct Group {
+                uint32_t cell = 0;
+                uint32_t next = UINT32_MAX; // Next group of the same cell
+                Vec3f ref{0, 1, 0};
+                Vec3f nrm{0, 0, 0};
+                Vec3f col{0, 0, 0};
+                Vec2f uv{0, 0};
+                float count = 0.0f;
+            };
+            std::vector<Group> groups;
+            std::vector<uint32_t> first_group(cell_pos.size(), UINT32_MAX);
             auto oi = std::make_shared<std::vector<uint32_t>>();
             oi->reserve(si.size());
             for (std::size_t t = 0; t + 2 < si.size(); t += 3) {
                 if (si[t] >= sp.size() || si[t + 1] >= sp.size() || si[t + 2] >= sp.size()) continue;
                 const uint32_t a = remap[si[t]], b = remap[si[t + 1]], c = remap[si[t + 2]];
-                if (a != b && b != c && a != c) {
-                    oi->push_back(a); oi->push_back(b); oi->push_back(c);
+                if (a == b || b == c || a == c) continue;
+                const Vec3f fn = cross3(cell_pos[b] - cell_pos[a], cell_pos[c] - cell_pos[a]);
+                const float twice_area = len3(fn);
+                if (!(twice_area > cell * cell * 1e-6f)) continue; // The three cells ended up on one line
+                bool back = false;
+                Side& side = sides[sorted_key(a, b, c, back)];
+                if (side.emitted[back ? 1 : 0] || (back ? side.balance > 0 : side.balance < 0)) continue;
+                side.emitted[back ? 1 : 0] = true;
+                const Vec3f dir = fn * (1.0f / twice_area);
+                const uint32_t corner_cell[3] = {a, b, c};
+                for (std::size_t k = 0; k < 3; ++k) {
+                    uint32_t* link = &first_group[corner_cell[k]];
+                    while (*link != UINT32_MAX && dot3(groups[*link].ref, dir) < 0.5f) link = &groups[*link].next;
+                    uint32_t id = *link;
+                    if (id == UINT32_MAX) {
+                        id = static_cast<uint32_t>(groups.size());
+                        *link = id; // Before the push_back: `link` may point into `groups`
+                        Group g;
+                        g.cell = corner_cell[k];
+                        g.ref = dir;
+                        groups.push_back(g);
+                    }
+                    Group& g = groups[id];
+                    const uint32_t v = si[t + k];
+                    g.nrm = g.nrm + fn;
+                    if (has_uv) { g.uv.x += (*inputs[0].mesh->uvs)[v].x; g.uv.y += (*inputs[0].mesh->uvs)[v].y; }
+                    if (has_col) g.col = g.col + (*inputs[0].mesh->colors)[v];
+                    g.count += 1.0f;
+                    oi->push_back(id);
                 }
+            }
+            if (oi->empty() && !si.empty()) {
+                // Every vertex fell into the same few cells: a mesh smaller than a cell stays as it is.
+                res.output = inputs[0];
+                res.output.metadata["decimate_kept_input"] = "cell_size_m is larger than the mesh";
+                res.ok = true;
+                return res;
+            }
+            auto op = std::make_shared<std::vector<Vec3f>>(groups.size());
+            auto on = std::make_shared<std::vector<Vec3f>>(groups.size());
+            auto ouv = std::make_shared<std::vector<Vec2f>>(groups.size());
+            auto ocol = std::make_shared<std::vector<Vec3f>>(has_col ? groups.size() : 0u);
+            for (std::size_t i = 0; i < groups.size(); ++i) {
+                const Group& g = groups[i];
+                const float ic = 1.0f / g.count;
+                (*op)[i] = cell_pos[g.cell];
+                (*on)[i] = normalize(g.nrm);
+                (*ouv)[i] = {g.uv.x * ic, g.uv.y * ic};
+                if (has_col) (*ocol)[i] = g.col * ic;
             }
 
             auto m = std::make_shared<PolyMesh>();
@@ -641,15 +750,35 @@ void register_geo_operators(graph::OperatorRegistry& reg) {
                 wires->nodes.push_back({node_id0 + static_cast<uint32_t>(i), anchors[i], {}});
             }
 
+            // Poles bucketed by max_span cells: a partner is always in one of the 3 x 3 cells around a pole.
+            const auto bucket_of = [max_span](float v) {
+                return static_cast<int64_t>(std::floor(std::clamp(static_cast<double>(v) / max_span, -1.0e9, 1.0e9)));
+            };
+            const auto bucket_key = [](int64_t bx, int64_t bz) {
+                return (static_cast<uint64_t>(static_cast<uint32_t>(bx)) << 32) | static_cast<uint32_t>(bz);
+            };
+            std::unordered_map<uint64_t, std::vector<uint32_t>> buckets;
             for (std::size_t i = 0; i < anchors.size(); ++i) {
+                if (!std::isfinite(anchors[i].x) || !std::isfinite(anchors[i].z)) continue;
+                buckets[bucket_key(bucket_of(anchors[i].x), bucket_of(anchors[i].z))].push_back(static_cast<uint32_t>(i));
+            }
+            for (std::size_t i = 0; i < anchors.size(); ++i) {
+                if (!std::isfinite(anchors[i].x) || !std::isfinite(anchors[i].z)) continue;
                 std::size_t best_j = SIZE_MAX;
                 float best_d2 = max_span * max_span;
-                for (std::size_t j = i + 1; j < anchors.size(); ++j) {
-                    const Vec3f d = anchors[j] - anchors[i];
-                    const float d2 = d.x * d.x + d.y * d.y + d.z * d.z;
-                    if (d2 > 4.0f && d2 < best_d2) {
-                        best_d2 = d2;
-                        best_j = j;
+                for (int64_t oz = -1; oz <= 1; ++oz) {
+                    for (int64_t ox = -1; ox <= 1; ++ox) {
+                        const auto bucket = buckets.find(bucket_key(bucket_of(anchors[i].x) + ox, bucket_of(anchors[i].z) + oz));
+                        if (bucket == buckets.end()) continue;
+                        for (const uint32_t j : bucket->second) {
+                            if (j <= i) continue;
+                            const Vec3f d = anchors[j] - anchors[i];
+                            const float d2 = d.x * d.x + d.y * d.y + d.z * d.z;
+                            if (d2 > 4.0f && (d2 < best_d2 || (d2 == best_d2 && j < best_j && best_j != SIZE_MAX))) {
+                                best_d2 = d2;
+                                best_j = j;
+                            }
+                        }
                     }
                 }
                 if (best_j == SIZE_MAX) continue;
@@ -693,12 +822,13 @@ void register_geo_operators(graph::OperatorRegistry& reg) {
     reg.register_op({
         "curve.sweep",
         "Curves",
-        "Sweeps a circular tube profile along a CurveNetwork to generate cables, pipes, guardrails, walls, or bridges.",
+        "Sweeps a circular tube profile along a CurveNetwork to generate cables, pipes, guardrails, walls, or bridges. The section is carried without twist and mitred at the bends; U goes once around the tube and V follows its length in the same proportions; open ends are closed by flat caps.",
         1,
         1,
         {
             {"radius_m", "Tube Radius (m)", "Cross-section radius in meters", 0.12},
             {"sides", "Cross-Section Sides", "Polygon sides around profile (4=square beam, 8=tube)", int64_t{6}},
+            {"cap_ends", "Cap Ends", "Close both ends of every open tube with a flat cap", true},
         },
         [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext&) -> OpResult {
             OpResult res;
@@ -714,33 +844,92 @@ void register_geo_operators(graph::OperatorRegistry& reg) {
             auto uv = std::make_shared<std::vector<Vec2f>>();
             auto idx = std::make_shared<std::vector<uint32_t>>();
 
-            for (const auto& edge : inputs[0].curves->edges) {
-                if (edge.samples.size() < 2) continue;
-                const uint32_t base_v = static_cast<uint32_t>(p->size());
-                const std::size_t ns = edge.samples.size();
-                for (std::size_t s = 0; s < ns; ++s) {
-                    const Vec3f& cur = edge.samples[s];
-                    Vec3f tan = (s + 1 < ns) ? (edge.samples[s + 1] - cur) : (cur - edge.samples[s - 1]);
-                    tan = normalize(tan);
-                    Vec3f up = (std::abs(tan.y) < 0.92f) ? Vec3f{0, 1, 0} : Vec3f{1, 0, 0};
-                    Vec3f right = normalize(cross3(tan, up));
-                    up = normalize(cross3(right, tan));
+            const bool caps = param_bool(node, "cap_ends", true);
+            const uint32_t row = sides + 1u; // The first corner is repeated with U = 1: no triangle spans the whole texture
 
-                    for (uint32_t k = 0; k < sides; ++k) {
-                        const float a = static_cast<float>(k) * kTwoPi / static_cast<float>(sides);
-                        const Vec3f radial = right * std::cos(a) + up * std::sin(a);
-                        p->push_back(cur + radial * r);
+            std::vector<Vec3f> path;
+            for (const auto& edge : inputs[0].curves->edges) {
+                path.clear();
+                for (const Vec3f& q : edge.samples) {
+                    if (!std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z)) continue;
+                    if (path.empty() || len3(q - path.back()) > 1e-4f) path.push_back(q);
+                }
+                const bool closed = path.size() > 3u && len3(path.front() - path.back()) <= 1e-3f;
+                if (path.size() < 2u) continue;
+                const std::size_t ns = path.size();
+                const auto base_v = static_cast<uint32_t>(p->size());
+
+                const Vec3f first_dir = normalize(path[1] - path[0]);
+                const Vec3f last_dir = normalize(path[ns - 1u] - path[ns - 2u]);
+                Vec3f right = normalize(cross3(first_dir, std::abs(first_dir.y) < 0.92f ? Vec3f{0, 1, 0} : Vec3f{1, 0, 0}));
+                float along = 0.0f;
+                Vec3f prev_dir = closed ? last_dir : first_dir;
+                Vec3f first_right{}, first_up{}, end_right{}, end_up{};
+                float closing_twist = 0.0f;
+                std::vector<Vec3f> dirs(ns), rights(ns);
+                for (std::size_t s = 0; s < ns; ++s) {
+                    const Vec3f next_dir = s + 1u < ns ? normalize(path[s + 1u] - path[s]) : (closed ? first_dir : prev_dir);
+                    const Vec3f sum = prev_dir + next_dir;
+                    const Vec3f tan = len3(sum) > 1e-3f ? normalize(sum) : next_dir; // A full U-turn has no bisector
+                    const Vec3f carried = right - tan * dot3(right, tan);
+                    right = len3(carried) > 1e-3f ? normalize(carried)
+                                                  : normalize(cross3(tan, std::abs(tan.y) < 0.92f ? Vec3f{0, 1, 0} : Vec3f{1, 0, 0}));
+                    dirs[s] = tan;
+                    rights[s] = right;
+                    prev_dir = next_dir;
+                }
+                if (closed) {
+                    // The section comes back turned by some angle: spread it along the loop so both ends meet.
+                    const Vec3f up0 = cross3(rights[0], dirs[0]);
+                    closing_twist = std::atan2(-dot3(rights[ns - 1u], up0), dot3(rights[ns - 1u], rights[0]));
+                }
+                for (std::size_t s = 0; s < ns; ++s) {
+                    const Vec3f& tan = dirs[s];
+                    const Vec3f up = cross3(rights[s], tan);
+                    if (s == 0) { first_right = rights[s]; first_up = up; }
+                    if (s + 1u == ns) { end_right = rights[s]; end_up = up; }
+                    if (s > 0) along += len3(path[s] - path[s - 1u]);
+                    // Mitre: the section lies in the bisector plane, stretched across the bend to keep the tube thickness.
+                    const Vec3f seg = s + 1u < ns ? normalize(path[s + 1u] - path[s]) : last_dir;
+                    const float cos_half = std::clamp(dot3(seg, tan), 0.4f, 1.0f);
+                    Vec3f bend = seg - tan * dot3(seg, tan);
+                    const float bend_len = len3(bend);
+                    bend = bend_len > 1e-4f ? bend * (1.0f / bend_len) : Vec3f{0, 0, 0};
+                    const float turn = closing_twist * static_cast<float>(s) / static_cast<float>(ns - 1u);
+                    for (uint32_t k = 0; k <= sides; ++k) {
+                        const float a = static_cast<float>(k % sides) * kTwoPi / static_cast<float>(sides) + turn;
+                        const Vec3f radial = rights[s] * std::cos(a) + up * std::sin(a);
+                        const Vec3f stretched = radial + bend * (dot3(radial, bend) * (1.0f / cos_half - 1.0f));
+                        p->push_back(path[s] + stretched * r);
                         n->push_back(radial);
-                        uv->push_back({static_cast<float>(k) / static_cast<float>(sides), static_cast<float>(s)});
+                        uv->push_back({static_cast<float>(k) / static_cast<float>(sides), along / (kTwoPi * r)});
                     }
                 }
-                for (std::size_t s = 0; s + 1 < ns; ++s) {
+                for (std::size_t s = 0; s + 1u < ns; ++s) {
                     for (uint32_t k = 0; k < sides; ++k) {
-                        const uint32_t kn = (k + 1) % sides;
-                        const uint32_t r0 = base_v + static_cast<uint32_t>(s) * sides;
-                        const uint32_t r1 = r0 + sides;
-                        idx->push_back(r0 + k); idx->push_back(r1 + k); idx->push_back(r1 + kn);
-                        idx->push_back(r0 + k); idx->push_back(r1 + kn); idx->push_back(r0 + kn);
+                        const uint32_t r0 = base_v + static_cast<uint32_t>(s) * row + k;
+                        const uint32_t r1 = r0 + row;
+                        idx->push_back(r0); idx->push_back(r1); idx->push_back(r1 + 1u);
+                        idx->push_back(r0); idx->push_back(r1 + 1u); idx->push_back(r0 + 1u);
+                    }
+                }
+                if (!caps || closed) continue;
+                for (int end = 0; end < 2; ++end) {
+                    const std::size_t s = end == 0 ? 0u : ns - 1u;
+                    const Vec3f out = end == 0 ? first_dir * -1.0f : last_dir;
+                    const Vec3f& cr = end == 0 ? first_right : end_right;
+                    const Vec3f& cu = end == 0 ? first_up : end_up;
+                    const auto cb = static_cast<uint32_t>(p->size());
+                    for (uint32_t k = 0; k < sides; ++k) {
+                        const float a = static_cast<float>(k) * kTwoPi / static_cast<float>(sides);
+                        p->push_back(path[s] + (cr * std::cos(a) + cu * std::sin(a)) * r);
+                        n->push_back(out);
+                        uv->push_back({0.5f + 0.5f * std::cos(a), 0.5f + 0.5f * std::sin(a)});
+                    }
+                    for (uint32_t k = 1; k + 1u < sides; ++k) {
+                        idx->push_back(cb);
+                        idx->push_back(end == 0 ? cb + k : cb + k + 1u);
+                        idx->push_back(end == 0 ? cb + k + 1u : cb + k);
                     }
                 }
             }
@@ -841,7 +1030,7 @@ void register_geo_operators(graph::OperatorRegistry& reg) {
     reg.register_op({
         "geo.for_each_building",
         "City",
-        "For-Each procedural architectural grammar pass over every building: generates pitched/gabled roofs, chimneys, and street-facing balconies. Works on the bounding rectangle of each building: every non-Downtown building gets a gable roof, whatever its footprint shape, footprint polygon or roof style.",
+        "For-Each procedural architectural grammar pass over every building: generates pitched/gabled roofs, chimneys, and street-facing balconies. Follows the real outline: one gable per wing, a hipped roof on convex polygons, nothing on other polygons. Downtown buildings keep flat roofs.",
         1,
         1,
         {
@@ -878,36 +1067,83 @@ void register_geo_operators(graph::OperatorRegistry& reg) {
             auto chim_box = make_box_mesh(0.9f, 2.2f, 0.9f);
 
             for (const auto& b : inputs[0].city->buildings) {
-                const float h = static_cast<float>(b.floors) * b.floor_height_m;
-                const float hw = b.width_m * 0.5f + 0.35f;
-                const float hd = b.depth_m * 0.5f + 0.35f;
+                if (b.is_destroyed) continue;
+                const auto tiers = building_tiers(b);
+                if (tiers.empty()) continue;
+                const BuildingTier& top = tiers.back();
+                const float h = static_cast<float>(top.first_floor + top.floor_count) * b.floor_height_m;
+                const bool gabled = b.zone != BuildingZone::Downtown;
+                constexpr float kEaves = 0.35f;
+                Vec3f anchor{0.0f, 0.0f, 0.0f}; // Under the roof ridge, where the chimney stands
+                float roof_at_anchor = 0.0f;
 
-                // Residential & Commercial get pitched gable roofs; Downtown gets rooftop HVAC/penthouse!
-                if (b.zone != BuildingZone::Downtown) {
-                    const Vec3f fl = b.local_to_world({-hw, h,  hd});
-                    const Vec3f fr = b.local_to_world({ hw, h,  hd});
-                    const Vec3f bl = b.local_to_world({-hw, h, -hd});
-                    const Vec3f br = b.local_to_world({ hw, h, -hd});
-                    const Vec3f rl = b.local_to_world({-hw, h + peak_h, 0.0f});
-                    const Vec3f rr = b.local_to_world({ hw, h + peak_h, 0.0f});
-                    // Front & back sloped roof planes
-                    add_tri(fl, fr, rr); add_tri(fl, rr, rl);
-                    add_tri(br, bl, rl); add_tri(br, rl, rr);
-                    // Left & right gable end triangles
-                    add_tri(bl, fl, rl);
-                    add_tri(fr, br, rr);
-                    ++pitched_roofs;
+                if (!top.parts.empty()) {
+                    // One gable per wing, its ridge along the longer side.
+                    for (std::size_t i = 0; i < top.parts.size(); ++i) {
+                        const LocalRect& r = top.parts[i];
+                        const float x0 = r.min_x - kEaves, x1 = r.max_x + kEaves, z0 = r.min_z - kEaves, z1 = r.max_z + kEaves;
+                        const float cx = (x0 + x1) * 0.5f, cz = (z0 + z1) * 0.5f;
+                        const bool along_x = x1 - x0 >= z1 - z0;
+                        if (i == 0) {
+                            anchor = along_x ? Vec3f{cx + (x1 - x0) * 0.22f, 0.0f, cz - (z1 - z0) * 0.12f} : Vec3f{cx - (x1 - x0) * 0.12f, 0.0f, cz + (z1 - z0) * 0.22f};
+                            roof_at_anchor = gabled ? peak_h * 0.76f : 0.0f;
+                        }
+                        if (!gabled) continue;
+                        const auto at = [&](float x, float y, float z) { return b.local_to_world({x, h + y, z}); };
+                        const Vec3f fl = at(x0, 0, z1), fr = at(x1, 0, z1), bl = at(x0, 0, z0), br = at(x1, 0, z0);
+                        if (along_x) {
+                            const Vec3f rl = at(x0, peak_h, cz), rr = at(x1, peak_h, cz);
+                            add_tri(fl, fr, rr); add_tri(fl, rr, rl);
+                            add_tri(br, bl, rl); add_tri(br, rl, rr);
+                            add_tri(bl, fl, rl); add_tri(fr, br, rr);
+                        } else {
+                            const Vec3f rf = at(cx, peak_h, z1), rb = at(cx, peak_h, z0);
+                            add_tri(fr, br, rb); add_tri(fr, rb, rf);
+                            add_tri(bl, fl, rf); add_tri(bl, rf, rb);
+                            add_tri(fl, fr, rf); add_tri(br, bl, rb);
+                        }
+                    }
+                    if (gabled) ++pitched_roofs;
+                } else {
+                    for (const Vec3f& c : top.outline) anchor = anchor + c * (1.0f / static_cast<float>(top.outline.size()));
+                    const auto eaves = offset_polygon_xz(top.outline, -kEaves);
+                    if (gabled && is_convex_xz(top.outline) && eaves.size() >= 3u) {
+                        // Hipped roof up to one point. A concave outline keeps the roof of the building.
+                        const Vec3f tip = b.local_to_world({anchor.x, h + peak_h, anchor.z});
+                        for (std::size_t i = 0; i < eaves.size(); ++i) {
+                            const Vec3f& c = eaves[i];
+                            const Vec3f& d = eaves[(i + 1u) % eaves.size()];
+                            add_tri(b.local_to_world({d.x, h, d.z}), b.local_to_world({c.x, h, c.z}), tip);
+                        }
+                        roof_at_anchor = peak_h;
+                        ++pitched_roofs;
+                    } else if (!point_in_poly_xz(anchor.x, anchor.z, top.outline)) {
+                        continue;
+                    }
                 }
                 if (do_chim) {
-                    const Vec3f cpos = b.local_to_world({hw * 0.45f, h + (b.zone == BuildingZone::Downtown ? 1.1f : peak_h * 0.7f), -hd * 0.25f});
-                    append_mesh(*p, *n, *uv, *idx, *chim_box, cpos, b.yaw_rad);
+                    append_mesh(*p, *n, *uv, *idx, *chim_box, b.local_to_world({anchor.x, h + roof_at_anchor + (gabled ? 0.0f : 1.1f), anchor.z}), b.yaw_rad);
                     ++chimneys;
                 }
-                if (do_balc && b.floors >= 2) {
-                    for (uint32_t f = 1; f < b.floors; ++f) {
-                        const Vec3f bpos = b.local_to_world({0.0f, static_cast<float>(f) * b.floor_height_m, hd + 0.35f});
-                        append_mesh(*p, *n, *uv, *idx, *balc_box, bpos, b.yaw_rad);
-                        ++balconies;
+                if (do_balc) {
+                    for (const BuildingTier& tier : tiers) {
+                        // The longest wall that faces the street (local +Z)
+                        Vec3f mid{0, 0, 0}, out{0, 0, 0};
+                        float best = 2.8f;
+                        for (std::size_t i = 0; i < tier.outline.size(); ++i) {
+                            const Vec3f& c = tier.outline[i];
+                            const Vec3f& d = tier.outline[(i + 1u) % tier.outline.size()];
+                            const float len = std::hypot(d.x - c.x, d.z - c.z);
+                            if (len < 1e-3f) continue;
+                            const Vec3f normal{(d.z - c.z) / len, 0.0f, -(d.x - c.x) / len};
+                            if (normal.z > 0.7f && len * normal.z > best) { best = len * normal.z; mid = (c + d) * 0.5f; out = normal; }
+                        }
+                        if (out.z <= 0.0f) continue;
+                        for (uint32_t f = std::max(1u, tier.first_floor); f < tier.first_floor + tier.floor_count; ++f) {
+                            const Vec3f at = mid + out * 0.55f;
+                            append_mesh(*p, *n, *uv, *idx, *balc_box, b.local_to_world({at.x, static_cast<float>(f) * b.floor_height_m, at.z}), b.yaw_rad - std::atan2(out.x, out.z));
+                            ++balconies;
+                        }
                     }
                 }
             }
@@ -928,199 +1164,76 @@ void register_geo_operators(graph::OperatorRegistry& reg) {
         nullptr,
     });
 
-    // 10. foliage.generate_tree_mesh (Space Colonization + Da Vinci Pipe-Model Multi-LOD Procedural Tree Generator!)
+    // 10. foliage.generate_tree_mesh (species-aware multi-LOD tree, dead tree or stump)
     reg.register_op({
         "foliage.generate_tree_mesh",
         "Geometry",
-        "Generates a multi-LOD 3D procedural tree PolyMesh using Space Colonization branching, Da Vinci pipe-model trunk/limb tapering, root flare, and angled foliage clusters (ready for .glb / UE5 Nanite).",
+        "Generates a multi-LOD 3D procedural tree PolyMesh with vertex colors: curved tapered trunk with root flare, recursive branches and leaf sprays by species, a dead tree, or a stump one tenth of height_m tall. The tree is exactly height_m tall and its crown exactly crown_radius_m wide at every LOD (ready for .glb / UE5 Nanite).",
         0,
         1,
         {
-            {"species", "Species", "Tree archetype: oak, pine, autumn_maple, or cypress", std::string("oak")},
+            {"species", "Species", "Tree archetype: oak, pine, autumn_maple, cypress, birch, or bush", std::string("oak")},
             {"height_m", "Height (m)", "Total tree height in meters", 11.5},
             {"crown_radius_m", "Crown Radius (m)", "Horizontal foliage crown radius", 4.6},
-            {"lod", "LOD Level", "0=High (Nanite), 1=Medium, 2=Low, 3=Cross-Billboard", int64_t{0}},
+            {"lod", "LOD Level", "0=High (Nanite), 1=Medium, 2=Low, 3=Far (see lod3_shape)", int64_t{0}},
+            {"lod3_shape", "LOD 3 Shape", "billboard = two crossed cards to texture with an impostor, volume = untextured low-poly tree (under 300 triangles)", std::string("billboard")},
             {"seed", "Seed", "Deterministic RNG seed", int64_t{4242}},
+            {"state", "State", "alive, dead (bare broken branches), or stump (cut trunk only)", std::string("alive")},
         },
         [](const NodeInstance& node, const std::vector<GeometryContainer>&, const EvalContext&) -> OpResult {
             OpResult res;
-            const std::string species = param_str(node, "species", "oak");
-            const float total_h = static_cast<float>(std::clamp(param_f64(node, "height_m", 11.5), 3.0, 45.0));
-            const float crown_r = static_cast<float>(std::clamp(param_f64(node, "crown_radius_m", 4.6), 1.0, 20.0));
+            TreeMeshParams tp;
+            tp.species = param_str(node, "species", "oak");
+            static constexpr const char* kSpecies[] = {"oak", "pine", "autumn_maple", "cypress", "birch", "bush"};
+            if (std::none_of(std::begin(kSpecies), std::end(kSpecies), [&](const char* s) { return tp.species == s; })) {
+                res.error = "foliage.generate_tree_mesh: unknown species '" + tp.species + "' (oak, pine, autumn_maple, cypress, birch, bush)";
+                return res;
+            }
+            const std::string state = param_str(node, "state", "alive");
+            if (state != "alive" && state != "dead" && state != "stump") {
+                res.error = "foliage.generate_tree_mesh: unknown state '" + state + "' (alive, dead, stump)";
+                return res;
+            }
+            tp.dead = state == "dead";
+            tp.stump = state == "stump";
+            tp.height_m = static_cast<float>(std::clamp(param_f64(node, "height_m", 11.5), tp.species == "bush" ? 0.3 : 3.0, 45.0));
+            tp.crown_radius_m = static_cast<float>(std::clamp(param_f64(node, "crown_radius_m", 4.6), tp.species == "bush" ? 0.2 : 1.0, 20.0));
+            tp.seed = static_cast<uint32_t>(param_i64(node, "seed", 4242));
             const int lod = static_cast<int>(std::clamp<int64_t>(param_i64(node, "lod", 0), 0, 3));
-            const uint32_t seed = static_cast<uint32_t>(param_i64(node, "seed", 4242));
+            tp.lod = static_cast<uint32_t>(lod);
 
-            auto p = std::make_shared<std::vector<Vec3f>>();
-            auto n = std::make_shared<std::vector<Vec3f>>();
-            auto uv = std::make_shared<std::vector<Vec2f>>();
-            auto idx = std::make_shared<std::vector<uint32_t>>();
-
-            auto emit_card = [&](const Vec3f& c, const Vec3f& ax, const Vec3f& ay, float w, float h) {
-                const uint32_t vb = static_cast<uint32_t>(p->size());
-                Vec3f nn{ax.y * ay.z - ax.z * ay.y, ax.z * ay.x - ax.x * ay.z, ax.x * ay.y - ax.y * ay.x};
-                const float nl = std::max(1e-5f, std::sqrt(nn.x * nn.x + nn.y * nn.y + nn.z * nn.z));
-                nn = {nn.x / nl, nn.y / nl, nn.z / nl};
-                const Vec3f hw = ax * (w * 0.5f), hh = ay * (h * 0.5f);
-                p->push_back(c - hw - hh); p->push_back(c + hw - hh); p->push_back(c + hw + hh); p->push_back(c - hw + hh);
-                for (int k = 0; k < 4; ++k) n->push_back(nn);
-                uv->push_back({0, 0}); uv->push_back({1, 0}); uv->push_back({1, 1}); uv->push_back({0, 1});
-                idx->push_back(vb); idx->push_back(vb + 1); idx->push_back(vb + 2);
-                idx->push_back(vb); idx->push_back(vb + 2); idx->push_back(vb + 3);
-            };
-
-            if (lod >= 3) {
-                // LOD3: Ultra-low-poly 2-plane crossed foliage billboard card!
-                emit_card({0, total_h * 0.5f, 0}, {1, 0, 0}, {0, 1, 0}, crown_r * 2.0f, total_h);
-                emit_card({0, total_h * 0.5f, 0}, {0, 0, 1}, {0, 1, 0}, crown_r * 2.0f, total_h);
-            } else {
-                const bool is_conifer = (species == "pine" || species == "cypress");
-                const float trunk_base_h = total_h * (is_conifer ? 0.22f : 0.36f);
-                const float crown_h = total_h - trunk_base_h;
-
-                // 1. Seed 3D Space-Colonization crown attractors inside species-appropriate volume
-                const int n_attr = (lod == 0) ? 140 : ((lod == 1) ? 72 : 34);
-                struct Attractor { Vec3f pos; bool active = true; };
-                std::vector<Attractor> attrs;
-                attrs.reserve(static_cast<std::size_t>(n_attr));
-                for (int i = 0; i < n_attr; ++i) {
-                    const float u1 = hash_unit_f32(seed, static_cast<uint32_t>(i), 1u);
-                    const float u2 = hash_unit_f32(seed, static_cast<uint32_t>(i), 2u);
-                    const float u3 = hash_unit_f32(seed, static_cast<uint32_t>(i), 3u);
-                    const float ang = u1 * 6.2831853f;
-                    const float fy = u2;
-                    const float env_r = is_conifer
-                        ? crown_r * (1.0f - fy * 0.88f)
-                        : crown_r * std::sin(std::clamp(fy, 0.05f, 0.98f) * 3.14159f);
-                    const float rr = env_r * std::sqrt(u3);
-                    attrs.push_back({{std::cos(ang) * rr, trunk_base_h + fy * crown_h, std::sin(ang) * rr}, true});
-                }
-
-                // 2. Grow main curved trunk + iterative Space-Colonization branches!
-                struct BranchNode {
-                    Vec3f pos;
-                    int parent = -1;
-                    float radius = 0.06f;
-                    int child_count = 0;
-                    Vec3f grow_dir{0, 0, 0};
-                    int pull_count = 0;
-                };
-                std::vector<BranchNode> nodes;
-                const float step_len = std::clamp(total_h * (lod == 0 ? 0.075f : 0.11f), 0.55f, 1.6f);
-                const int trunk_steps = std::max(3, static_cast<int>(trunk_base_h / step_len));
-                Vec3f cur{0, 0, 0};
-                nodes.push_back({cur, -1, 0.1f, 0, {0, 0, 0}, 0});
-                for (int s = 1; s <= trunk_steps; ++s) {
-                    const float sway_x = (hash_unit_f32(seed, static_cast<uint32_t>(s), 9u) - 0.5f) * 0.16f;
-                    const float sway_z = (hash_unit_f32(seed, static_cast<uint32_t>(s), 10u) - 0.5f) * 0.16f;
-                    cur = {cur.x + sway_x, cur.y + step_len, cur.z + sway_z};
-                    nodes.back().child_count++;
-                    nodes.push_back({cur, static_cast<int>(nodes.size()) - 1, 0.08f, 0, {0, 0, 0}, 0});
-                }
-
-                const float infl_r = crown_r * 1.45f;
-                const float kill_r = step_len * 1.45f;
-                const int max_iters = (lod == 0) ? 26 : ((lod == 1) ? 16 : 10);
-                for (int it = 0; it < max_iters && nodes.size() < 260u; ++it) {
-                    for (auto& bn : nodes) { bn.grow_dir = {0, 0, 0}; bn.pull_count = 0; }
-                    bool any_active = false;
-                    for (auto& at : attrs) {
-                        if (!at.active) continue;
-                        int best_n = -1;
-                        float best_d2 = infl_r * infl_r;
-                        for (std::size_t ni = 0; ni < nodes.size(); ++ni) {
-                            const Vec3f d = at.pos - nodes[ni].pos;
-                            const float d2 = d.x * d.x + d.y * d.y + d.z * d.z;
-                            if (d2 < kill_r * kill_r) { at.active = false; best_n = -1; break; }
-                            if (d2 < best_d2) { best_d2 = d2; best_n = static_cast<int>(ni); }
-                        }
-                        if (best_n >= 0 && at.active) {
-                            any_active = true;
-                            const Vec3f d = at.pos - nodes[static_cast<std::size_t>(best_n)].pos;
-                            const float dl = std::max(1e-4f, std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z));
-                            nodes[static_cast<std::size_t>(best_n)].grow_dir = nodes[static_cast<std::size_t>(best_n)].grow_dir + (d * (1.0f / dl));
-                            nodes[static_cast<std::size_t>(best_n)].pull_count++;
-                        }
-                    }
-                    if (!any_active) break;
-                    const std::size_t cur_n = nodes.size();
-                    for (std::size_t ni = 0; ni < cur_n; ++ni) {
-                        if (nodes[ni].pull_count == 0) continue;
-                        Vec3f gd = nodes[ni].grow_dir;
-                        gd.y += 0.22f; // Subtle phototropism toward sunlight!
-                        const float gl = std::max(1e-4f, std::sqrt(gd.x * gd.x + gd.y * gd.y + gd.z * gd.z));
-                        gd = gd * (step_len / gl);
-                        nodes[ni].child_count++;
-                        nodes.push_back({nodes[ni].pos + gd, static_cast<int>(ni), 0.055f, 0, {0, 0, 0}, 0});
-                    }
-                }
-
-                // 3. Da Vinci Pipe-Model bottom-up branch radii (natural root flare + realistic limb tapering!)
-                std::vector<float> area(nodes.size(), 0.0045f);
-                for (int ni = static_cast<int>(nodes.size()) - 1; ni > 0; --ni) {
-                    const int par = nodes[static_cast<std::size_t>(ni)].parent;
-                    if (par >= 0) area[static_cast<std::size_t>(par)] += area[static_cast<std::size_t>(ni)] * 1.05f;
-                }
-                for (std::size_t ni = 0; ni < nodes.size(); ++ni) {
-                    nodes[ni].radius = std::clamp(std::sqrt(area[ni]) * 0.62f, 0.045f, total_h * 0.055f);
-                }
-                nodes[0].radius *= 1.45f; // Organic root flare at ground!
-
-                // 4. Skin tapered 3D branch tubes + attach multi-angled foliage clusters at terminal twigs!
-                const int sides = (lod == 0) ? 6 : 4;
-                for (std::size_t ni = 1; ni < nodes.size(); ++ni) {
-                    const auto& child = nodes[ni];
-                    const auto& par = nodes[static_cast<std::size_t>(child.parent)];
-                    Vec3f axis = child.pos - par.pos;
-                    const float al = std::max(1e-4f, std::sqrt(axis.x * axis.x + axis.y * axis.y + axis.z * axis.z));
-                    axis = axis * (1.0f / al);
-                    Vec3f ref = (std::abs(axis.y) < 0.9f) ? Vec3f{0, 1, 0} : Vec3f{1, 0, 0};
-                    Vec3f u{axis.y * ref.z - axis.z * ref.y, axis.z * ref.x - axis.x * ref.z, axis.x * ref.y - axis.y * ref.x};
-                    const float ul = std::max(1e-5f, std::sqrt(u.x * u.x + u.y * u.y + u.z * u.z));
-                    u = u * (1.0f / ul);
-                    Vec3f v{axis.y * u.z - axis.z * u.y, axis.z * u.x - axis.x * u.z, axis.x * u.y - axis.y * u.x};
-
-                    const uint32_t vb = static_cast<uint32_t>(p->size());
-                    for (int k = 0; k <= sides; ++k) {
-                        const float ang = static_cast<float>(k) * 6.2831853f / static_cast<float>(sides);
-                        const Vec3f radial = u * std::cos(ang) + v * std::sin(ang);
-                        p->push_back(par.pos + radial * par.radius);
-                        n->push_back(radial);
-                        uv->push_back({static_cast<float>(k) / static_cast<float>(sides), 0.0f});
-                        p->push_back(child.pos + radial * child.radius);
-                        n->push_back(radial);
-                        uv->push_back({static_cast<float>(k) / static_cast<float>(sides), 1.0f});
-                    }
-                    for (int k = 0; k < sides; ++k) {
-                        const uint32_t r0 = vb + static_cast<uint32_t>(k * 2);
-                        idx->push_back(r0); idx->push_back(r0 + 2); idx->push_back(r0 + 1);
-                        idx->push_back(r0 + 1); idx->push_back(r0 + 2); idx->push_back(r0 + 3);
-                    }
-
-                    // Emit organic multi-angled foliage cluster cards at twig tips & upper crown nodes
-                    if (child.child_count == 0 || child.pos.y > trunk_base_h + crown_h * 0.35f) {
-                        const float leaf_sz = (lod == 0 ? 1.55f : 2.15f) * (crown_r * 0.28f);
-                        const int cards = (child.child_count == 0) ? (lod == 0 ? 3 : 2) : 1;
-                        for (int c_i = 0; c_i < cards; ++c_i) {
-                            const float ya = hash_unit_f32(seed, static_cast<uint32_t>(ni * 13 + c_i), 7u) * 6.2831853f;
-                            const float tilt = 0.35f + hash_unit_f32(seed, static_cast<uint32_t>(ni * 13 + c_i), 8u) * 0.55f;
-                            const Vec3f ax{std::cos(ya), 0.15f, std::sin(ya)};
-                            const Vec3f ay{-std::sin(ya) * tilt, std::cos(tilt), std::cos(ya) * tilt};
-                            emit_card(child.pos, ax, ay, leaf_sz, leaf_sz * 0.85f);
-                        }
-                    }
-                }
+            const std::string far_shape = param_str(node, "lod3_shape", "billboard");
+            if (far_shape != "billboard" && far_shape != "volume") {
+                res.error = "foliage.generate_tree_mesh: unknown lod3_shape '" + far_shape + "' (billboard, volume)";
+                return res;
             }
 
-            auto m = std::make_shared<PolyMesh>();
-            m->positions = p;
-            m->normals = n;
-            m->uvs = uv;
-            m->indices = idx;
-            m->material_name = "SeedxelTree_" + species + "_LOD" + std::to_string(lod);
+            std::shared_ptr<PolyMesh> m;
+            if (lod >= 3 && state == "alive" && far_shape == "billboard") {
+                // Two crossed vertical cards spanning the tree.
+                auto p = std::make_shared<std::vector<Vec3f>>();
+                auto n = std::make_shared<std::vector<Vec3f>>();
+                auto uv = std::make_shared<std::vector<Vec2f>>();
+                auto idx = std::make_shared<std::vector<uint32_t>>();
+                for (const Vec3f& ax : {Vec3f{1, 0, 0}, Vec3f{0, 0, 1}}) {
+                    const auto vb = static_cast<uint32_t>(p->size());
+                    const Vec3f half = ax * tp.crown_radius_m, up{0, tp.height_m, 0};
+                    const Vec3f nn = cross3(ax, {0, 1, 0});
+                    p->push_back(half * -1.0f); p->push_back(half); p->push_back(half + up); p->push_back(up - half);
+                    for (int k = 0; k < 4; ++k) n->push_back(nn);
+                    uv->push_back({0, 0}); uv->push_back({1, 0}); uv->push_back({1, 1}); uv->push_back({0, 1});
+                    for (const uint32_t k : {0u, 1u, 2u, 0u, 2u, 3u}) idx->push_back(vb + k);
+                }
+                m = std::make_shared<PolyMesh>();
+                m->positions = p; m->normals = n; m->uvs = uv; m->indices = idx;
+            } else {
+                m = std::make_shared<PolyMesh>(*build_tree_mesh(tp));
+            }
+            m->material_name = "SeedxelTree_" + tp.species + "_LOD" + std::to_string(lod);
             m->residency = BufferResidency::CpuOnly;
 
             res.output.mesh = std::move(m);
-            res.output.metadata["tree_species"] = species;
+            res.output.metadata["tree_species"] = tp.species;
             res.output.metadata["tree_lod"] = std::to_string(lod);
             res.output.metadata["tree_triangles"] = std::to_string(res.output.mesh->triangle_count());
             res.ok = true;
@@ -1145,7 +1258,13 @@ void register_geo_operators(graph::OperatorRegistry& reg) {
             OpResult res;
             const std::string preset = param_str(node, "preset", "masonry");
             const uint32_t sz = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "resolution", 256), 32, 1024));
-            const std::filesystem::path dir(param_str(node, "output_dir", "seedxel_pbr_textures"));
+            // The preset names the output files: only the known ones are accepted, never a path.
+            static constexpr const char* kPresets[] = {"asphalt", "masonry", "glass", "roof", "concrete"};
+            if (std::none_of(std::begin(kPresets), std::end(kPresets), [&](const char* s) { return preset == s; })) {
+                res.error = "mat.generate_pbr_textures: unknown preset '" + preset + "' (asphalt, masonry, glass, roof, concrete)";
+                return res;
+            }
+            const std::filesystem::path dir = path_from_utf8(param_str(node, "output_dir", "seedxel_pbr_textures"));
 
             std::vector<uint8_t> alb_png, nrm_png;
             if (!io::synthesize_procedural_pbr_pngs(preset, sz, alb_png, nrm_png)) {
@@ -1156,7 +1275,7 @@ void register_geo_operators(graph::OperatorRegistry& reg) {
                 std::error_code ec, ec_check;
                 std::filesystem::create_directories(dir, ec);
                 if (ec && !std::filesystem::is_directory(dir, ec_check)) {
-                    res.error = "mat.generate_pbr_textures: cannot create output directory '" + dir.string() + "': " + ec.message();
+                    res.error = "mat.generate_pbr_textures: cannot create output directory '" + path_to_utf8(dir) + "': " + ec.message();
                     return res;
                 }
             }
@@ -1170,17 +1289,18 @@ void register_geo_operators(graph::OperatorRegistry& reg) {
                 return f.good();
             };
             if (!write_png(alb_p, alb_png)) {
-                res.error = "mat.generate_pbr_textures: cannot write '" + alb_p.string() + "'";
+                res.error = "mat.generate_pbr_textures: cannot write '" + path_to_utf8(alb_p) + "'";
                 return res;
             }
             if (!write_png(nrm_p, nrm_png)) {
-                res.error = "mat.generate_pbr_textures: cannot write '" + nrm_p.string() + "'";
+                res.error = "mat.generate_pbr_textures: cannot write '" + path_to_utf8(nrm_p) + "'";
                 return res;
             }
+            res.written_files = {path_to_utf8(alb_p), path_to_utf8(nrm_p)};
             if (!inputs.empty()) res.output = inputs[0];
             res.output.metadata["pbr_preset"] = preset;
-            res.output.metadata["pbr_albedo_png"] = alb_p.string();
-            res.output.metadata["pbr_normal_png"] = nrm_p.string();
+            res.output.metadata["pbr_albedo_png"] = path_to_utf8(alb_p);
+            res.output.metadata["pbr_normal_png"] = path_to_utf8(nrm_p);
             res.output.metadata["pbr_bytes"] = std::to_string(alb_png.size() + nrm_png.size());
             res.ok = true;
             return res;

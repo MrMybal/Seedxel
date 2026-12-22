@@ -1,5 +1,6 @@
 #include "sx/mcp/session.hpp"
 #include "sx/core/image_io.hpp"
+#include "sx/core/paths.hpp"
 #include "sx/graph/digital_asset.hpp"
 #include "sx/graph/tiled_world.hpp"
 #include "sx/io/exchange.hpp"
@@ -14,21 +15,31 @@
 #include "sx/viewport/renderer_3d.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 
 namespace sx::mcp {
 
 namespace {
 
-graph::ParamValue json_to_param_value(const nlohmann::json& j) {
-    if (j.is_boolean()) return j.get<bool>();
-    if (j.is_number_integer()) return j.get<int64_t>();
-    if (j.is_number_float()) return j.get<double>();
-    if (j.is_string()) return j.get<std::string>();
-    return j.dump();
+// Replaces the bytes that are not UTF-8, which a JSON document cannot hold.
+std::string valid_utf8(const std::string& text) {
+    using nlohmann::json;
+    return json::parse(json(text).dump(-1, ' ', false, json::error_handler_t::replace)).get<std::string>();
+}
+
+std::string absolute_utf8(const std::string& path) {
+    std::error_code ec;
+    const auto absolute = std::filesystem::absolute(path_from_utf8(path), ec);
+    return ec ? path : path_to_utf8(absolute);
 }
 
 } // namespace
+
+std::size_t standing_building_count(const CityLayout& city) {
+    return static_cast<std::size_t>(std::count_if(city.buildings.begin(), city.buildings.end(),
+                                                  [](const BuildingSpec& b) { return !b.is_destroyed; }));
+}
 
 nlohmann::json cook_report_to_json(const graph::CookReport& report) {
     nlohmann::json j;
@@ -38,7 +49,7 @@ nlohmann::json cook_report_to_json(const graph::CookReport& report) {
     j["pcie_upload_bytes"] = report.total_pcie_upload_bytes;
     j["pcie_download_bytes"] = report.total_pcie_download_bytes;
     if (!report.error.empty()) {
-        j["error"] = report.error;
+        j["error"] = valid_utf8(report.error);
     }
 
     nlohmann::json profs = nlohmann::json::array();
@@ -135,6 +146,7 @@ nlohmann::json cook_report_to_json(const graph::CookReport& report) {
             {"blocks", report.output.city->blocks.size()},
             {"parcels", report.output.city->parcels.size()},
             {"buildings", report.output.city->buildings.size()},
+            {"destroyed_buildings", report.output.city->buildings.size() - standing_building_count(*report.output.city)},
             {"rooms", report.output.city->total_rooms()},
             {"furniture", report.output.city->total_furniture()},
             {"modular_placements", report.output.city->total_modular_placements()},
@@ -215,7 +227,8 @@ nlohmann::json cook_report_to_json(const graph::CookReport& report) {
         };
     }
     if (!report.output.metadata.empty()) {
-        j["metadata"] = report.output.metadata;
+        auto& metadata = j["metadata"] = nlohmann::json::object();
+        for (const auto& [key, value] : report.output.metadata) metadata[key] = valid_utf8(value);
     }
     return j;
 }
@@ -229,13 +242,39 @@ Session::Session() : registry_(graph::OperatorRegistry::create_default()) {
     ops::register_sdf_operators(registry_);
     ops::register_geo_operators(registry_);
     ops::register_sim_operators(registry_);
+    for (const auto* def : registry_.list()) built_in_types_.insert(def->type);
     register_mcp_operations(operations_);
+}
+
+Session::~Session() {
+    const auto gpu_lock = lock_gpu();
+    graph_ = graph::Graph{};
+    gpu_.shutdown();
+}
+
+std::unique_lock<std::recursive_mutex> Session::lock_gpu() {
+    // Never destroyed: a session may outlive the static objects of this library.
+    static auto* const mutex = new std::recursive_mutex;
+    return std::unique_lock(*mutex);
+}
+
+bool Session::ensure_gpu() {
+    if (lazy_gpu_ && !gpu_.is_ready()) {
+        lazy_gpu_ = false;
+        const auto gpu_lock = lock_gpu();
+        init_gpu();
+    }
+    return gpu_.is_ready();
 }
 
 bool Session::init_gpu(const std::vector<const char*>& extra_instance_extensions,
                        bool enable_swapchain,
                        std::string* error_out) {
-    return gpu_.init(extra_instance_extensions, enable_swapchain, error_out);
+    const auto previous = gpu_.shared_device();
+    const bool ok = gpu_.init(extra_instance_extensions, enable_swapchain, error_out);
+    // Cached layers on a replaced device would keep that device and its memory alive.
+    if (previous && previous != gpu_.shared_device()) graph_.clear_cache();
+    return ok;
 }
 
 void Session::create_demo_graph() {
@@ -369,9 +408,10 @@ std::string Session::execute_copilot_command(const std::string& command, bool* o
 
     auto append_op = [&](const std::string& op_type, const std::string& label,
                          const std::vector<std::pair<std::string, graph::ParamValue>>& params = {}) -> std::string {
-        const auto prev = graph_.output_node();
-        const float px = prev ? (graph_.find_node(prev)->pos_x + 220.0f) : 100.0f;
-        const float py = prev ? graph_.find_node(prev)->pos_y : 120.0f;
+        const auto* prev_node = graph_.find_node(graph_.output_node());
+        const auto prev = prev_node ? prev_node->id : graph::NodeId{0};
+        const float px = prev_node ? prev_node->pos_x + 220.0f : 100.0f;
+        const float py = prev_node ? prev_node->pos_y : 120.0f;
         const auto nid = graph_.add_node(op_type, registry_, label, px, py);
         if (nid == 0) return "Unknown operator: " + op_type;
         if (prev != 0) graph_.connect(prev, 0, nid, 0);
@@ -453,25 +493,197 @@ graph::EvalContext Session::eval_context() const {
     return graph::EvalContext{&gpu_, &slang_, true};
 }
 
+void Session::edit(const std::function<void()>& change) {
+    const auto session_lock = lock();
+    history_.push(graph_); // Records what was changed directly through graph() since the last step
+    change();
+    history_.push(graph_);
+}
+
+bool Session::undo() {
+    const auto session_lock = lock();
+    history_.push(graph_);
+    std::string err;
+    if (!history_.can_undo()) return false;
+    if (!history_.undo(graph_, registry_, &err)) throw cymcp::Error("GraphError", err);
+    return true;
+}
+
+bool Session::redo() {
+    const auto session_lock = lock();
+    history_.push(graph_);
+    std::string err;
+    if (!history_.can_redo()) return false;
+    if (!history_.redo(graph_, registry_, &err)) throw cymcp::Error("GraphError", err);
+    return true;
+}
+
+const graph::NodeInstance& Session::require_node(graph::NodeId id) const {
+    const auto* node = graph_.find_node(id);
+    if (!node) throw cymcp::Error("NotFound", "Node not found: " + std::to_string(id));
+    return *node;
+}
+
+graph::ParamValue Session::checked_param(const graph::OperatorDef& def,
+                                         const std::string& name,
+                                         const nlohmann::json& value) const {
+    const auto spec = std::find_if(def.params.begin(), def.params.end(), [&](const auto& p) { return p.name == name; });
+    if (spec == def.params.end()) {
+        std::string valid;
+        for (const auto& p : def.params) valid += (valid.empty() ? "" : ", ") + p.name;
+        throw cymcp::Error("InvalidArguments", "Unknown parameter for " + def.type + ": " + name +
+                                                   (valid.empty() ? " (it has no parameters)" : " (valid: " + valid + ")"));
+    }
+    auto expected = [&](const char* what) {
+        return cymcp::Error("InvalidArguments", "Parameter " + name + " of " + def.type + " expects " + what + ", not " +
+                                                    value.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+    };
+    if (std::holds_alternative<std::string>(spec->default_value))
+        return value.is_string() ? value.get<std::string>() : value.dump(); // Lists and objects: JSON text parameters
+    if (std::holds_alternative<bool>(spec->default_value)) {
+        if (value.is_boolean()) return value.get<bool>();
+        if (value.is_number_integer() && (value == 0 || value == 1)) return value == 1;
+        throw expected("true or false");
+    }
+    if (std::holds_alternative<int64_t>(spec->default_value)) {
+        if (value.is_boolean()) return int64_t{value.get<bool>()};
+        if (value.is_number_unsigned() && value.get<uint64_t>() > static_cast<uint64_t>(INT64_MAX)) throw expected("an integer");
+        if (value.is_number_integer()) return value.get<int64_t>();
+        if (value.is_number_float()) {
+            const double v = value.get<double>();
+            if (std::abs(v) < 9.0e15 && v == std::floor(v)) return static_cast<int64_t>(v);
+        }
+        throw expected("an integer");
+    }
+    if (!value.is_number() || !std::isfinite(value.get<double>())) throw expected("a number");
+    return value.get<double>();
+}
+
+graph::NodeId Session::add_node(const std::string& type,
+                                const std::string& name,
+                                float pos_x,
+                                float pos_y,
+                                const nlohmann::json& params) {
+    const auto session_lock = lock();
+    const auto* def = registry_.find(type);
+    if (!def) throw cymcp::Error("InvalidArguments", "Unknown operator type: " + type + " (graph.list_operators lists them)");
+    std::vector<std::pair<std::string, graph::ParamValue>> values;
+    for (const auto& [key, value] : params.items()) values.emplace_back(key, checked_param(*def, key, value));
+    graph::NodeId id = 0;
+    edit([&] {
+        id = graph_.add_node(type, registry_, name, pos_x, pos_y);
+        for (auto& [key, value] : values) graph_.set_param(id, key, std::move(value));
+    });
+    return id;
+}
+
+void Session::remove_node(graph::NodeId id) {
+    const auto session_lock = lock();
+    require_node(id);
+    edit([&] { graph_.remove_node(id); });
+}
+
+void Session::connect(graph::NodeId from_node, uint32_t from_port, graph::NodeId to_node, uint32_t to_port) {
+    std::string err;
+    bool ok = false;
+    edit([&] { ok = graph_.connect(from_node, from_port, to_node, to_port, &err); });
+    if (!ok) throw cymcp::Error("GraphError", err);
+}
+
+bool Session::disconnect(graph::NodeId to_node, uint32_t to_port) {
+    const auto session_lock = lock();
+    const auto& node = require_node(to_node);
+    if (to_port >= node.input_count)
+        throw cymcp::Error("InvalidArguments", node.type + " has no input port " + std::to_string(to_port));
+    bool removed = false;
+    edit([&] { removed = graph_.disconnect(to_node, to_port); });
+    return removed;
+}
+
+void Session::set_param(graph::NodeId id, const std::string& name, const nlohmann::json& value) {
+    const auto session_lock = lock();
+    const auto& node = require_node(id);
+    const auto* def = registry_.find(node.type);
+    if (!def) throw cymcp::Error("NotFound", "Unknown operator type: " + node.type);
+    auto checked = checked_param(*def, name, value);
+    edit([&] { graph_.set_param(id, name, std::move(checked)); });
+}
+
+void Session::set_output_node(graph::NodeId id) {
+    const auto session_lock = lock();
+    if (id != 0) require_node(id);
+    edit([&] { graph_.set_output_node(id); });
+}
+
+void Session::load_graph(const nlohmann::json& graph) {
+    const auto session_lock = lock();
+    graph::Graph next;
+    std::string err;
+    if (!graph::Graph::from_json(graph, registry_, next, &err)) throw cymcp::Error("GraphError", err);
+    edit([&] {
+        next.adopt_cache(graph_);
+        graph_ = std::move(next);
+    });
+}
+
+bool Session::cook_uses_gpu(graph::NodeId target) const {
+    std::set<graph::NodeId> upstream;
+    std::vector<graph::NodeId> pending{target == 0 ? graph_.output_node() : target};
+    while (!pending.empty()) {
+        const auto id = pending.back();
+        pending.pop_back();
+        const auto* node = graph_.find_node(id);
+        if (!node || !upstream.insert(id).second) continue;
+        if (node->type == "terrain.generate_gpu") {
+            if (graph::param_bool(*node, "prefer_gpu", true)) return true;
+        } else if (node->type == "terrain.erode_gpu" || node->type == "terrain.masks_gpu" ||
+                   node->type == "slang.wrangle_heightfield" || node->type.starts_with("ai.") ||
+                   !built_in_types_.contains(node->type)) {
+            // ai.* operators and digital assets cook graphs of their own, which may use any of the others.
+            return true;
+        }
+        for (const auto& link : graph_.links())
+            if (link.to_node == id) pending.push_back(link.from_node);
+    }
+    return false;
+}
+
 graph::CookReport Session::cook(graph::NodeId target) {
+    const auto session_lock = lock();
+    if (lazy_gpu_ && cook_uses_gpu(target)) ensure_gpu();
+    std::unique_lock<std::recursive_mutex> gpu_lock;
+    if (gpu_.is_ready()) gpu_lock = lock_gpu();
     if (target == 0) {
         return graph_.cook_output(registry_, eval_context());
     }
     return graph_.cook(target, registry_, eval_context());
 }
 
+void Session::add_operation(cymcp::Registry& out_registry, cymcp::Operation operation) {
+    operation.handler = [this, handler = std::move(operation.handler)](const cymcp::Json& args, const cymcp::CallContext& ctx) {
+        const auto session_lock = lock();
+        return handler(args, ctx);
+    };
+    out_registry.add(std::move(operation));
+}
+
 void Session::register_mcp_operations(cymcp::Registry& out_registry) {
     using cymcp::CallContext;
     using cymcp::Error;
     using cymcp::Json;
+    const auto add = [&](cymcp::Operation operation) { add_operation(out_registry, std::move(operation)); };
+    const Json node_id{{"type", "integer"}, {"minimum", 1}};
+    const Json target_node{{"type", "integer"}, {"minimum", 0}};
+    const Json port{{"type", "integer"}, {"minimum", 0}, {"maximum", 255}};
 
-    out_registry.add({
+    add({
         "gpu.info",
         "Returns Vulkan GPU device information and Slang compiler status.",
         {{"type", "object"}, {"properties", Json::object()}, {"additionalProperties", false}},
         {{"type", "object"}},
         true,
         [this](const Json&, const CallContext&) {
+            ensure_gpu();
             const auto& info = gpu_.info();
             return Json{
                 {"available", info.available},
@@ -489,7 +701,7 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
         },
     });
 
-    out_registry.add({
+    add({
         "graph.list_operators",
         "Lists all registered Seedxel procedural operators and their parameter schemas.",
         {{"type", "object"}, {"properties", Json::object()}, {"additionalProperties", false}},
@@ -523,7 +735,7 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
         },
     });
 
-    out_registry.add({
+    add({
         "graph.get",
         "Returns the current Seedxel procedural graph in compact JSON format.",
         {{"type", "object"}, {"properties", Json::object()}, {"additionalProperties", false}},
@@ -532,40 +744,41 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
         [this](const Json&, const CallContext&) { return graph_.to_json(); },
     });
 
-    out_registry.add({
+    add({
         "graph.reset",
-        "Replace the graph with an empty graph or a built-in scene. Save graph.get first to keep edits.",
+        "Replace the graph with an empty graph or a built-in scene. graph.undo brings the previous graph back.",
         {{"type", "object"}, {"properties", {
             {"scene", {{"type", "string"}, {"enum", {"empty", "terrain", "world", "city", "sdf", "unified"}}}}
         }}, {"required", {"scene"}}, {"additionalProperties", false}},
         {{"type", "object"}}, false,
         [this](const Json& args, const CallContext&) {
             const auto scene = args.at("scene").get<std::string>();
-            if (scene == "unified") create_unified_world_demo_graph();
-            else if (scene == "city") create_city_demo_graph();
-            else if (scene == "world") create_world_demo_graph();
-            else if (scene == "sdf") create_sdf_demo_graph();
-            else if (scene == "terrain") create_demo_graph();
-            else graph_ = graph::Graph{};
+            edit([&] {
+                if (scene == "unified") create_unified_world_demo_graph();
+                else if (scene == "city") create_city_demo_graph();
+                else if (scene == "world") create_world_demo_graph();
+                else if (scene == "sdf") create_sdf_demo_graph();
+                else if (scene == "terrain") create_demo_graph();
+                else graph_ = graph::Graph{};
+            });
             return Json{{"nodes", graph_.nodes().size()}, {"output_node", graph_.output_node()}};
         },
     });
 
-    out_registry.add({
+    add({
         "graph.set_output",
         "Select the default node for cooking, preview and export.",
-        {{"type", "object"}, {"properties", {{"node_id", {{"type", "integer"}, {"minimum", 1}}}}},
+        {{"type", "object"}, {"properties", {{"node_id", node_id}}},
          {"required", {"node_id"}}, {"additionalProperties", false}},
         {{"type", "object"}}, false,
         [this](const Json& args, const CallContext&) {
             const auto id = args.at("node_id").get<graph::NodeId>();
-            if (!graph_.find_node(id)) throw Error("NotFound", "Unknown output node");
-            graph_.set_output_node(id);
+            set_output_node(id);
             return Json{{"output_node", id}};
         },
     });
 
-    out_registry.add({
+    add({
         "graph.command",
         "Run a Studio copilot command (English or French). Use help for commands. May replace the graph.",
         {{"type", "object"}, {"properties", {{"command", {{"type", "string"}}}}},
@@ -573,12 +786,13 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
         {{"type", "object"}}, false,
         [this](const Json& args, const CallContext&) {
             bool changed = false;
-            const auto message = execute_copilot_command(args.at("command").get<std::string>(), &changed);
+            std::string message;
+            edit([&] { message = execute_copilot_command(args.at("command").get<std::string>(), &changed); });
             return Json{{"message", message}, {"changed", changed}, {"output_node", graph_.output_node()}};
         },
     });
 
-    out_registry.add({
+    add({
         "graph.add_node",
         "Add a node and select it as output. Use graph.list_operators for valid parameters. JSON parameters accept arrays or objects.",
         {{"type", "object"},
@@ -594,35 +808,18 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
         false,
         [this](const Json& args, const CallContext&) {
             const std::string type = args.at("type").get<std::string>();
-            const std::string name = args.value("name", std::string{});
-            const float px = args.value("pos_x", 0.0f);
-            const float py = args.value("pos_y", 0.0f);
-            if (const auto* def = registry_.find(type); def && args.contains("params")) {
-                for (const auto& entry : args["params"].items()) {
-                    if (std::none_of(def->params.begin(), def->params.end(),
-                                     [&](const auto& spec) { return spec.name == entry.key(); }))
-                        throw Error("InvalidArguments", "Unknown parameter for " + type + ": " + entry.key());
-                }
-            }
-            const auto id = graph_.add_node(type, registry_, name, px, py);
-            if (id == 0) {
-                throw Error("InvalidArguments", "Unknown operator type: " + type);
-            }
-            if (args.contains("params") && args["params"].is_object()) {
-                for (const auto& [k, v] : args["params"].items()) {
-                    graph_.set_param(id, k, json_to_param_value(v));
-                }
-            }
+            const auto id = add_node(type, args.value("name", std::string{}), args.value("pos_x", 0.0f),
+                                     args.value("pos_y", 0.0f), args.value("params", Json::object()));
             return Json{{"id", id}, {"type", type}};
         },
     });
 
-    out_registry.add({
+    add({
         "graph.set_param",
-        "Sets a parameter value on an existing node.",
+        "Sets a parameter value on an existing node. An unknown name is refused with the list of valid ones.",
         {{"type", "object"},
          {"properties",
-          {{"node_id", {{"type", "integer"}}},
+          {{"node_id", node_id},
            {"param", {{"type", "string"}}},
            {"value", Json::object()}}},
          {"required", {"node_id", "param", "value"}},
@@ -632,43 +829,70 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
         [this](const Json& args, const CallContext&) {
             const auto id = args.at("node_id").get<graph::NodeId>();
             const std::string param = args.at("param").get<std::string>();
-            const auto* node = graph_.find_node(id);
-            if (node && !node->params.contains(param))
-                throw Error("InvalidArguments", "Unknown parameter for " + node->type + ": " + param);
-            if (!graph_.set_param(id, param, json_to_param_value(args.at("value")))) {
-                throw Error("NotFound", "Node not found: " + std::to_string(id));
-            }
+            set_param(id, param, args.at("value"));
             return Json{{"ok", true}, {"node_id", id}, {"param", param}};
         },
     });
 
-    out_registry.add({
+    add({
         "graph.connect",
         "Connects an output port of one node to an input port of another node.",
         {{"type", "object"},
          {"properties",
-          {{"from_node", {{"type", "integer"}}},
-           {"from_port", {{"type", "integer"}}},
-           {"to_node", {{"type", "integer"}}},
-           {"to_port", {{"type", "integer"}}}}},
+          {{"from_node", node_id}, {"from_port", port}, {"to_node", node_id}, {"to_port", port}}},
          {"required", {"from_node", "to_node"}},
          {"additionalProperties", false}},
         {{"type", "object"}},
         false,
         [this](const Json& args, const CallContext&) {
-            std::string err;
-            if (!graph_.connect(args.at("from_node").get<graph::NodeId>(),
-                                args.value("from_port", 0u),
-                                args.at("to_node").get<graph::NodeId>(),
-                                args.value("to_port", 0u),
-                                &err)) {
-                throw Error("GraphError", err);
-            }
+            connect(args.at("from_node").get<graph::NodeId>(), args.value("from_port", 0u),
+                    args.at("to_node").get<graph::NodeId>(), args.value("to_port", 0u));
             return Json{{"ok", true}};
         },
     });
 
-    out_registry.add({
+    add({
+        "graph.disconnect",
+        "Removes the link that arrives at an input port of a node.",
+        {{"type", "object"}, {"properties", {{"to_node", node_id}, {"to_port", port}}},
+         {"required", {"to_node"}}, {"additionalProperties", false}},
+        {{"type", "object"}}, false,
+        [this](const Json& args, const CallContext&) {
+            const auto id = args.at("to_node").get<graph::NodeId>();
+            const auto to_port = args.value("to_port", 0u);
+            if (!disconnect(id, to_port))
+                throw Error("GraphError", "Nothing is connected to input " + std::to_string(to_port) + " of node " + std::to_string(id));
+            return Json{{"ok", true}};
+        },
+    });
+
+    add({
+        "graph.remove_node",
+        "Removes a node and its links. When it was the output, the most recent remaining node becomes the output.",
+        {{"type", "object"}, {"properties", {{"node_id", node_id}}}, {"required", {"node_id"}}, {"additionalProperties", false}},
+        {{"type", "object"}}, false,
+        [this](const Json& args, const CallContext&) {
+            remove_node(args.at("node_id").get<graph::NodeId>());
+            return Json{{"ok", true}, {"nodes", graph_.nodes().size()}, {"output_node", graph_.output_node()}};
+        },
+    });
+
+    for (const bool forward : {false, true}) {
+        add({
+            forward ? "graph.redo" : "graph.undo",
+            forward ? "Reapplies the last graph edit cancelled by graph.undo."
+                    : "Cancels the last graph edit (nodes, links, parameters, output, reset, load or command).",
+            {{"type", "object"}, {"properties", Json::object()}, {"additionalProperties", false}},
+            {{"type", "object"}}, false,
+            [this, forward](const Json&, const CallContext&) {
+                const bool changed = forward ? redo() : undo();
+                return Json{{"changed", changed}, {"can_undo", can_undo()}, {"can_redo", can_redo()},
+                            {"nodes", graph_.nodes().size()}, {"output_node", graph_.output_node()}};
+            },
+        });
+    }
+
+    add({
         "graph.load_json",
         "Replaces the current graph from a full Seedxel JSON graph specification.",
         {{"type", "object"},
@@ -678,21 +902,16 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
         {{"type", "object"}},
         false,
         [this](const Json& args, const CallContext&) {
-            graph::Graph next;
-            std::string err;
-            if (!graph::Graph::from_json(args.at("graph"), registry_, next, &err)) {
-                throw Error("GraphError", err);
-            }
-            graph_ = std::move(next);
+            load_graph(args.at("graph"));
             return Json{{"ok", true}, {"node_count", graph_.nodes().size()}};
         },
     });
 
-    out_registry.add({
+    add({
         "graph.cook",
         "Evaluates the procedural graph (with VRAM residency, content-hash caching, and Vulkan GPU acceleration) and returns stats & timing.",
         {{"type", "object"},
-         {"properties", {{"target_node", {{"type", "integer"}}}}},
+         {"properties", {{"target_node", target_node}}},
          {"additionalProperties", false}},
         {{"type", "object"}},
         false,
@@ -703,14 +922,14 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
         },
     });
 
-    out_registry.add({
+    add({
         "graph.render_preview",
         "Cooks the graph and writes a shaded/attribute preview PNG (viz_mode: 0=shaded, 1=height, 2=slope, 3=flow, 4=curvature).",
         {{"type", "object"},
          {"properties",
           {{"path", {{"type", "string"}}},
-           {"target_node", {{"type", "integer"}}},
-           {"viz_mode", {{"type", "integer"}}}}},
+           {"target_node", target_node},
+           {"viz_mode", {{"type", "integer"}, {"minimum", 0}, {"maximum", 4}}}}},
          {"required", {"path"}},
          {"additionalProperties", false}},
         {{"type", "object"}},
@@ -718,6 +937,8 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
         [this](const Json& args, const CallContext&) {
             const auto target = args.value("target_node", graph::NodeId{0});
             const uint32_t viz = args.value("viz_mode", 0u);
+            ensure_gpu();
+            const auto gpu_lock = lock_gpu();
             const auto report = cook(target);
             if (!report.ok) {
                 throw Error("CookError", report.error);
@@ -748,14 +969,14 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
         },
     });
 
-    out_registry.add({
+    add({
         "io.export_exr",
         "Exports a 32-bit float OpenEXR heightfield/mask layer directly compatible with Shaderixel & Unreal.",
         {{"type", "object"},
          {"properties",
           {{"path", {{"type", "string"}}},
            {"layer", {{"type", "string"}}},
-           {"target_node", {{"type", "integer"}}}}},
+           {"target_node", target_node}}},
          {"required", {"path"}},
          {"additionalProperties", false}},
         {{"type", "object"}},
@@ -778,14 +999,17 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
         },
     });
 
-    out_registry.add({
+    add({
         "io.export_glb",
-        "Exports the current PolyMesh (or triangulated Heightfield) as GLB 2.0 directly compatible with MeshShade & Unreal.",
+        "Exports the current mesh, or the heightfield as triangles sampled every `stride` cells, as GLB 2.0. "
+        "include_instances also exports trees, rocks and props as one node per instance sharing its prototype's mesh; "
+        "it defaults to true when the output holds nothing else. instances_skipped reports those left out.",
         {{"type", "object"},
          {"properties",
           {{"path", {{"type", "string"}}},
-           {"stride", {{"type", "integer"}}},
-           {"target_node", {{"type", "integer"}}}}},
+           {"stride", {{"type", "integer"}, {"minimum", 1}, {"maximum", 1024}}},
+           {"include_instances", {{"type", "boolean"}}},
+           {"target_node", target_node}}},
          {"required", {"path"}},
          {"additionalProperties", false}},
         {{"type", "object"}},
@@ -803,21 +1027,28 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
                 if (!col) throw Error("ExportError", err);
                 mesh = io::heightfield_to_polymesh(*report.output.heightfield, *col, stride);
             }
-            if (!mesh) throw Error("ExportError", "No mesh or heightfield to export");
+            const auto& instances = report.output.instances;
+            const std::size_t instance_count = instances ? instances->count() : 0;
+            if (!mesh && instance_count == 0) throw Error("ExportError", "No mesh, heightfield or instances to export");
+            const bool with_instances = instance_count > 0 && args.value("include_instances", !mesh);
+            if (!mesh && !with_instances) throw Error("ExportError", "The output holds only instances: set include_instances");
             const std::string out_path = args.at("path").get<std::string>();
-            if (!io::write_mesh_glb(out_path, *mesh, &err)) {
-                throw Error("FileError", err);
-            }
-            return Json{
+            const bool written = with_instances ? io::write_instanced_glb(out_path, mesh.get(), *instances, &err)
+                                                : io::write_mesh_glb(out_path, *mesh, &err);
+            if (!written) throw Error("FileError", err);
+            Json result{
                 {"ok", true},
                 {"path", out_path},
-                {"vertices", mesh->vertex_count()},
-                {"triangles", mesh->triangle_count()},
+                {"vertices", mesh ? mesh->vertex_count() : 0},
+                {"triangles", mesh ? mesh->triangle_count() : 0},
+                {"instances", with_instances ? instance_count : 0},
             };
+            if (!with_instances && instance_count > 0) result["instances_skipped"] = instance_count;
+            return result;
         },
     });
 
-    out_registry.add({
+    add({
         "world.tiled_cook",
         "Executes the current terrain graph across a seamless multi-tile world with halo cropping and exports World Partition EXR tiles.",
         {{"type", "object"},
@@ -852,6 +1083,8 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
             cfg.output_dir = args.at("output_dir").get<std::string>();
             cfg.export_exr = true;
 
+            ensure_gpu();
+            const auto gpu_lock = lock_gpu();
             const auto rep = graph::execute_tiled_world(graph_, registry_, eval_context(), cfg);
             if (!rep.ok) throw Error("TiledCookError", rep.error);
             return Json{
@@ -867,7 +1100,7 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
         },
     });
 
-    out_registry.add({
+    add({
         "live_link.control",
         "Start the local Unreal Live Link server (port 47821, or 0 for an available port), poll clients or stop.",
         {{"type", "object"}, {"properties", {
@@ -892,7 +1125,7 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
         },
     });
 
-    out_registry.add({
+    add({
         "io.inspect_scene_glb",
         "List named material slots, textures and embedded images in a binary glTF scene before import.",
         {{"type", "object"}, {"properties", {{"path", {{"type", "string"}, {"minLength", 1}}}}},
@@ -908,11 +1141,11 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
         },
     });
 
-    out_registry.add({
+    add({
         "io.export_scene_glb",
         "Export the complete viewport scene without a screenshot. Set publish to notify connected Live Link clients.",
         {{"type", "object"}, {"properties", {
-            {"target_node", {{"type", "integer"}, {"minimum", 0}}},
+            {"target_node", target_node},
             {"path", {{"type", "string"}, {"minLength", 1}}},
             {"terrain_stride", {{"type", "integer"}, {"minimum", 1}, {"maximum", 1024}}},
             {"publish", {{"type", "boolean"}}},
@@ -927,6 +1160,7 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
             if (!report.ok) throw Error("CookError", report.error);
             std::size_t vertices = 0, triangles = 0;
             std::string err;
+            const auto gpu_lock = lock_gpu();
             if (!viewport::Vulkan3DRenderer::export_scene_glb(report.output, eval_context(), path,
                     args.value("terrain_stride", 2u), &vertices, &triangles, &err)) throw Error("FileError", err);
             Json result{{"ok", true}, {"path", path}, {"vertices", vertices}, {"triangles", triangles}};
@@ -934,13 +1168,13 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
                 live_link_.poll(this);
                 LiveLinkSceneUpdate update;
                 update.revision = ++revision_;
-                update.scene_name = args.value("scene_name", std::filesystem::path(path).stem().string());
-                update.glb_path = std::filesystem::absolute(path).string();
+                update.scene_name = args.value("scene_name", path_to_utf8(path_from_utf8(path).stem()));
+                update.glb_path = absolute_utf8(path);
                 update.triangles = triangles;
-                if (report.output.city) update.buildings = report.output.city->buildings.size();
+                if (report.output.city) update.buildings = standing_building_count(*report.output.city);
                 if (report.output.instances) update.instances = report.output.instances->count();
                 if (report.output.game_package && !report.output.game_package->manifest_path.empty())
-                    update.world_package_path = std::filesystem::absolute(report.output.game_package->manifest_path).string();
+                    update.world_package_path = absolute_utf8(report.output.game_package->manifest_path);
                 result["delivered"] = live_link_.broadcast_scene_update(update);
                 result["revision"] = update.revision;
             }
@@ -948,7 +1182,7 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
         },
     });
 
-    out_registry.add({
+    add({
         "graph.render_3d_view",
         "Render a PNG via Cyveyl or native Vulkan. Set auto_frame=false for manual target and distance. Time of day is 0 for day, 1 for sunset or 2 for night. Inspect backend and used_camera in the result.",
         {{"type", "object"},
@@ -981,14 +1215,20 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
            {"far_plane", {{"type", "number"}, {"exclusiveMinimum", 0}}},
            {"time_of_day", {{"type", "integer"}, {"minimum", 0}, {"maximum", 2}}},
            {"rain_wetness", {{"type", "number"}, {"minimum", 0}, {"maximum", 1}}},
+           {"section_height_m", {{"type", "number"}, {"minimum", 0}, {"description", "Hides everything above this height and shows the rooms below, counted from the lowest ground floor; 0 = off"}}},
+           {"wind_strength", {{"type", "number"}, {"minimum", 0}, {"maximum", 2}, {"description", "0 = still, 1 = strong breeze, 2 = storm; native renderer"}}},
+           {"wind_direction_deg", {{"type", "number"}, {"description", "Where the wind blows to: 0 = +X, 90 = +Z"}}},
+           {"wind_time_s", {{"type", "number"}, {"minimum", 0}}},
            {"export_glb", {{"type", "string"}}},
-           {"target_node", {{"type", "integer"}}}}},
+           {"target_node", target_node}}},
          {"required", {"path"}},
          {"additionalProperties", false}},
         {{"type", "object"}},
         false,
         [this](const Json& args, const CallContext&) {
             const auto target = args.value("target_node", graph::NodeId{0});
+            ensure_gpu();
+            const auto gpu_lock = lock_gpu();
             const auto report = cook(target);
             if (!report.ok) throw Error("CookError", report.error);
 
@@ -1016,6 +1256,10 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
             opts.distance_scale = args.value("distance_scale", 1.0f);
             opts.time_of_day = args.value("time_of_day", 0u);
             opts.rain_wetness = args.value("rain_wetness", 0.0f);
+            opts.section_height_m = args.value("section_height_m", 0.0f);
+            opts.wind_strength = args.value("wind_strength", 0.0f);
+            opts.wind_direction_deg = args.value("wind_direction_deg", 0.0f);
+            opts.wind_time_s = args.value("wind_time_s", 0.0f);
             opts.enable_ddgi = args.value("enable_ddgi", opts.enable_ddgi);
             opts.enable_shadows = args.value("enable_shadows", opts.enable_shadows);
             opts.shadow_map_size = args.value("shadow_map_size", opts.shadow_map_size);
@@ -1082,6 +1326,8 @@ void Session::register_mcp_operations(cymcp::Registry& out_registry) {
             return res;
         },
     });
+
+    register_scene_data_operations(out_registry);
 }
 
 } // namespace sx::mcp

@@ -21,7 +21,7 @@ void register_nav_operators(graph::OperatorRegistry& reg) {
     reg.register_op({
         "nav.build_city_graph",
         "Navigation",
-        "Builds multi-agent traffic & pedestrian navigation graphs (lanes, sidewalks, crosswalks, building entrances, interior rooms/stairs, Smart Objects) and validates reachability (CyVekyr-ready).",
+        "Builds multi-agent traffic & pedestrian navigation graphs (lanes, sidewalks, alleys, crosswalks, building entrances, doorways, rooms, stairs and lifts, Smart Objects) and validates reachability (CyVekyr-ready).",
         1,
         1,
         {
@@ -168,25 +168,80 @@ void register_nav_operators(graph::OperatorRegistry& reg) {
                 }
             }
 
-            // Helper: nearest at-grade sidewalk waypoint of a street-side world point (3D distance), limited in
-            // horizontal reach and in height difference so a door never links to a far-away or stacked road.
+            // Nearest at-grade sidewalk waypoint of a street-side world point (3D distance), limited in horizontal reach
+            // and in height difference so a door never links to a far-away or stacked road.
+            constexpr float kSnapCellM = 24.0f;
+            std::unordered_map<uint64_t, std::vector<uint32_t>> snap_grid;
+            int32_t grid_x0 = INT32_MAX, grid_x1 = INT32_MIN, grid_z0 = INT32_MAX, grid_z1 = INT32_MIN;
+            auto snap_cell = [](float v) { return static_cast<int32_t>(std::floor(v / kSnapCellM)); };
+            auto snap_key = [](int32_t x, int32_t z) { return (static_cast<uint64_t>(static_cast<uint32_t>(z)) << 32) | static_cast<uint32_t>(x); };
+            auto add_snap_candidate = [&](uint32_t wid) {
+                const Vec3f& p = nav->waypoints[wid].position;
+                if (!std::isfinite(p.x) || !std::isfinite(p.z)) return;
+                const int32_t x = snap_cell(p.x), z = snap_cell(p.z);
+                grid_x0 = std::min(grid_x0, x); grid_x1 = std::max(grid_x1, x);
+                grid_z0 = std::min(grid_z0, z); grid_z1 = std::max(grid_z1, z);
+                snap_grid[snap_key(x, z)].push_back(wid);
+            };
+            for (const uint32_t wid : snap_candidates) add_snap_candidate(wid);
             auto find_nearest_sidewalk = [&](const Vec3f& pos) -> uint32_t {
                 uint32_t best = kNoWp;
                 float best_d2 = std::numeric_limits<float>::infinity();
-                for (uint32_t wid : snap_candidates) {
-                    const Vec3f d = nav->waypoints[wid].position - pos;
-                    const float h2 = d.x * d.x + d.z * d.z;
-                    if (!(h2 <= max_snap * max_snap)) continue;
-                    const float dy = std::abs(d.y);
-                    if (dy > max_height_gap && dy > 0.5f * std::sqrt(h2)) continue;
-                    const float d2 = h2 + d.y * d.y;
-                    if (d2 < best_d2) {
-                        best_d2 = d2;
-                        best = wid;
+                if (snap_grid.empty() || !std::isfinite(pos.x) || !std::isfinite(pos.z)) return best;
+                auto scan = [&](int32_t x, int32_t z) {
+                    const auto it = snap_grid.find(snap_key(x, z));
+                    if (it == snap_grid.end()) return;
+                    for (const uint32_t wid : it->second) {
+                        const Vec3f d = nav->waypoints[wid].position - pos;
+                        const float h2 = d.x * d.x + d.z * d.z;
+                        if (!(h2 <= max_snap * max_snap)) continue;
+                        const float dy = std::abs(d.y);
+                        if (dy > max_height_gap && dy > 0.5f * std::sqrt(h2)) continue;
+                        const float d2 = h2 + d.y * d.y;
+                        if (d2 < best_d2 || (d2 == best_d2 && wid < best)) {
+                            best_d2 = d2;
+                            best = wid;
+                        }
+                    }
+                };
+                // Square rings of cells around the point; ring r is at least (r - 1) cells away.
+                const int32_t cx = snap_cell(pos.x), cz = snap_cell(pos.z);
+                const int32_t reach = std::max({cx - grid_x0, grid_x1 - cx, cz - grid_z0, grid_z1 - cz, 0});
+                for (int32_t r = 0; r <= reach; ++r) {
+                    const float away = static_cast<float>(r - 1) * kSnapCellM;
+                    if (away > 0.0f && (away > max_snap || away * away > best_d2)) break;
+                    for (int32_t x = cx - r; x <= cx + r; ++x) {
+                        if (r == 0) { scan(x, cz); continue; }
+                        scan(x, cz - r);
+                        scan(x, cz + r);
+                    }
+                    for (int32_t z = cz - r + 1; z <= cz + r - 1; ++z) {
+                        scan(cx - r, z);
+                        scan(cx + r, z);
                     }
                 }
                 return best;
             };
+
+            // Alleys: walkable lanes joined to the sidewalks at both ends
+            if (inputs[0].city) {
+                std::vector<uint32_t> lane;
+                for (const auto& alley : inputs[0].city->alleys) {
+                    const std::size_t first = lane.size();
+                    if (alley.samples.size() < 2) continue;
+                    const uint32_t from = find_nearest_sidewalk(alley.samples.front()), to = find_nearest_sidewalk(alley.samples.back());
+                    uint32_t prev = from;
+                    for (const auto& p : alley.samples) {
+                        const uint32_t wp = add_wp(p, NavAgent_Pedestrian);
+                        add_link(prev, wp, NavAgent_Pedestrian, ped_speed, alley.width_m);
+                        prev = wp;
+                        lane.push_back(wp);
+                    }
+                    add_link(prev, to, NavAgent_Pedestrian, ped_speed, alley.width_m);
+                    if (from == kNoWp && to == kNoWp) lane.resize(first); // Joined to nothing: no door may use it
+                }
+                for (const uint32_t wp : lane) add_snap_candidate(wp);
+            }
 
             uint32_t next_so_id = 1;
             std::size_t unsnapped_entrances = 0;
@@ -194,6 +249,7 @@ void register_nav_operators(graph::OperatorRegistry& reg) {
             // 3. Connect every building's entrance + full multi-floor interior rooms & staircases!
             if (inputs[0].city && !inputs[0].city->empty()) {
                 for (const auto& b : inputs[0].city->buildings) {
+                    if (b.is_destroyed) continue;
                     const uint32_t ent_wp = add_wp(b.entrance_world_pos, NavAgent_Pedestrian, true, false, b.id, 0);
                     ++nav->total_entrances;
 
@@ -204,58 +260,130 @@ void register_nav_operators(graph::OperatorRegistry& reg) {
                         ++unsnapped_entrances;
                     }
 
-                    // Smart Object: door_enter (and shop_browse for commercial storefronts)
                     const Vec3f fwd{-std::sin(b.yaw_rad), 0.0f, std::cos(b.yaw_rad)};
                     nav->smart_objects.push_back({next_so_id++, "door_enter", b.entrance_world_pos, fwd, b.id});
-                    if (b.zone == BuildingZone::Commercial || b.zone == BuildingZone::Downtown) {
-                        nav->smart_objects.push_back({next_so_id++, "shop_browse", b.local_to_world({b.width_m * 0.2f, 0.0f, b.depth_m * 0.5f + 0.8f}), fwd, b.id});
-                    }
 
-                    // Map building room_id -> nav waypoint id
                     std::unordered_map<uint32_t, uint32_t> room_to_wp;
+                    std::unordered_map<uint32_t, const RoomSpec*> room_by_id;
+                    std::unordered_map<uint32_t, float> level_y; // floor_index -> height in the building frame
                     for (const auto& fp : b.floorplans) {
-                        const float fy = static_cast<float>(fp.floor_index) * b.floor_height_m;
+                        level_y[fp.floor_index] = fp.elevation_y - b.center.y;
                         for (const auto& room : fp.rooms) {
-                            Vec3f rpos = b.local_to_world(room.local_center(fy));
-                            if (room.polygon.size() >= 3) {
-                                // Rooms clipped to a polygonal footprint: stand inside the real outline.
-                                float sum_x = 0.0f, sum_z = 0.0f;
-                                for (const auto& pv : room.polygon) {
-                                    sum_x += pv.x;
-                                    sum_z += pv.z;
-                                }
-                                const float inv = 1.0f / static_cast<float>(room.polygon.size());
-                                rpos.x = sum_x * inv;
-                                rpos.z = sum_z * inv;
-                            }
-                            const uint32_t rwp = add_wp(rpos, NavAgent_Pedestrian, false, true, b.id, room.id);
-                            room_to_wp[room.id] = rwp;
+                            Vec3f stand = b.interior_doors.empty() ? room.local_center(0.0f) : room.nav_point;
+                            stand.y = fp.elevation_y - b.center.y;
+                            room_to_wp[room.id] = add_wp(b.local_to_world(stand), NavAgent_Pedestrian, false, true, b.id, room.id);
+                            room_by_id[room.id] = &room;
                             ++nav->total_rooms;
-
-                            // Connect ground-floor Lobby directly to the exterior entrance door!
-                            if (fp.floor_index == 0 && room.type == RoomType::Lobby) {
-                                add_link(ent_wp, rwp, NavAgent_Pedestrian, ped_speed * 0.8f, 1.4f);
-                            }
                         }
                     }
+                    auto wp_of = [&](uint32_t room) {
+                        const auto it = room_to_wp.find(room);
+                        return it == room_to_wp.end() ? kNoWp : it->second;
+                    };
+                    bool shop_door = false;
 
-                    // Connect room-to-room doorways and floor-to-floor stairs
-                    for (const auto& fp : b.floorplans) {
-                        for (const auto& room : fp.rooms) {
-                            const auto it_a = room_to_wp.find(room.id);
-                            if (it_a == room_to_wp.end()) continue;
-                            const uint32_t a = it_a->second;
-                            for (uint32_t other_id : room.connected_rooms) {
-                                if (other_id <= room.id) continue;
-                                const auto it = room_to_wp.find(other_id);
-                                if (it == room_to_wp.end()) continue;
-                                const bool is_stair = (room.type == RoomType::Stairwell &&
-                                                       std::abs(nav->waypoints[a].position.y - nav->waypoints[it->second].position.y) > 1.0f);
-                                add_link(a, it->second, NavAgent_Pedestrian,
-                                         is_stair ? ped_speed * 0.55f : ped_speed * 0.85f,
-                                         1.2f, false, is_stair);
+                    if (b.interior_doors.empty()) {
+                        // City data without doors: the lobby opens on the street and connected rooms on each other.
+                        for (const auto& fp : b.floorplans) {
+                            for (const auto& room : fp.rooms) {
+                                if (fp.floor_index == 0 && room.type == RoomType::Lobby) add_link(ent_wp, wp_of(room.id), NavAgent_Pedestrian, ped_speed * 0.8f, 1.4f);
+                                for (const uint32_t other : room.connected_rooms) {
+                                    if (other <= room.id || wp_of(other) == kNoWp) continue;
+                                    const float climb = nav->waypoints[wp_of(room.id)].position.y - nav->waypoints[wp_of(other)].position.y;
+                                    const bool is_stair = room.type == RoomType::Stairwell && std::abs(climb) > 1.0f;
+                                    add_link(wp_of(room.id), wp_of(other), NavAgent_Pedestrian, is_stair ? ped_speed * 0.55f : ped_speed * 0.85f, 1.2f, false, is_stair);
+                                }
                             }
                         }
+                    } else {
+                        // Every link goes through the middle of a doorway, then straight to the free spot of the room.
+                        for (const auto& door : b.interior_doors) {
+                            const Vec3f at = b.local_to_world(door.local_pos);
+                            const uint32_t door_wp = add_wp(at, NavAgent_Pedestrian, false, true, b.id, 0);
+                            auto enter = [&](uint32_t room_id) {
+                                const auto room = room_by_id.find(room_id);
+                                if (room == room_by_id.end()) return;
+                                const Vec3f d = room->second->nav_point - door.local_pos;
+                                const float across = door.along_x ? d.z : d.x, along = door.along_x ? d.x : d.z;
+                                uint32_t from = door_wp;
+                                // A walk almost parallel to the wall would clip the door jamb: step in first.
+                                if (std::abs(along) > std::abs(across) * 1.2f) {
+                                    const float in = std::copysign(std::min(0.55f, std::abs(across)), across);
+                                    Vec3f step = door.local_pos;
+                                    (door.along_x ? step.z : step.x) += in;
+                                    from = add_wp(b.local_to_world(step), NavAgent_Pedestrian, false, true, b.id, 0);
+                                    add_link(door_wp, from, NavAgent_Pedestrian, ped_speed * 0.85f, door.width_m);
+                                }
+                                add_link(from, wp_of(room_id), NavAgent_Pedestrian, ped_speed * 0.85f, door.width_m);
+                            };
+                            enter(door.room_a);
+                            if (!door.is_exterior) {
+                                enter(door.room_b);
+                                continue;
+                            }
+                            const float ex = at.x - b.entrance_world_pos.x, ez = at.z - b.entrance_world_pos.z;
+                            if (ex * ex + ez * ez < 1.0f) {
+                                add_link(ent_wp, door_wp, NavAgent_Pedestrian, ped_speed * 0.8f, door.width_m);
+                                continue;
+                            }
+                            // A shop with its own street door
+                            const Vec3f outside = at + fwd * 0.9f;
+                            const uint32_t out_wp = add_wp(outside, NavAgent_Pedestrian, false, false, b.id, 0);
+                            add_link(out_wp, door_wp, NavAgent_Pedestrian, ped_speed * 0.8f, door.width_m);
+                            add_link(find_nearest_sidewalk(outside), out_wp, NavAgent_Pedestrian, ped_speed, 1.8f);
+                            nav->smart_objects.push_back({next_so_id++, "shop_browse", outside, fwd, b.id});
+                            shop_door = true;
+                        }
+                        for (std::size_t f = 0; f < b.floorplans.size(); ++f) {
+                            for (const auto& room : b.floorplans[f].rooms) {
+                                if (room.type == RoomType::Elevator) {
+                                    for (const uint32_t other : room.connected_rooms) {
+                                        const auto it = room_by_id.find(other);
+                                        if (other > room.id && it != room_by_id.end() && it->second->type == RoomType::Elevator) {
+                                            add_link(wp_of(room.id), wp_of(other), NavAgent_Pedestrian, 5.4f, 1.1f);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for (const auto& core : b.vertical_cores) {
+                            if (core.is_elevator || !level_y.count(core.from_floor)) continue;
+                            const RoomSpec* below = nullptr;
+                            for (const auto& fp : b.floorplans) {
+                                if (fp.floor_index != core.from_floor) continue;
+                                for (const auto& room : fp.rooms) {
+                                    if (room.type == RoomType::Stairwell) below = &room;
+                                }
+                            }
+                            if (!below) continue;
+                            const RoomSpec* above = nullptr;
+                            const float y0 = level_y[core.from_floor];
+                            for (const uint32_t other : below->connected_rooms) {
+                                const auto it = room_by_id.find(other);
+                                if (it != room_by_id.end() && it->second->floor_index != below->floor_index && level_y[it->second->floor_index] > y0) above = it->second;
+                            }
+                            if (!above) continue;
+                            // Two parallel flights: up to the half landing, turn, up to the next floor
+                            const float y1 = level_y[above->floor_index];
+                            const bool foot_at_max = below->nav_point.z > (core.min_z + core.max_z) * 0.5f;
+                            float run = core.max_z - core.min_z - 0.9f;
+                            for (const auto& pl : b.placements) {
+                                if (pl.floor_index == core.from_floor && pl.piece_id == "stair_flight") { run = pl.scale.z; break; }
+                            }
+                            const float foot = foot_at_max ? core.max_z : core.min_z, turn = foot_at_max ? foot - run : foot + run;
+                            const float xa = core.min_x + (core.max_x - core.min_x) * 0.25f, xb = core.min_x + (core.max_x - core.min_x) * 0.75f;
+                            const Vec3f path[4] = {{xa, y0, foot}, {xa, (y0 + y1) * 0.5f, turn}, {xb, (y0 + y1) * 0.5f, turn}, {xb, y1, foot}};
+                            uint32_t prev = wp_of(below->id);
+                            for (int k = 0; k < 4; ++k) {
+                                const uint32_t wp = add_wp(b.local_to_world(path[k]), NavAgent_Pedestrian, false, true, b.id, 0);
+                                add_link(prev, wp, NavAgent_Pedestrian, ped_speed * 0.55f, 1.0f, false, k == 1 || k == 3);
+                                prev = wp;
+                            }
+                            add_link(prev, wp_of(above->id), NavAgent_Pedestrian, ped_speed * 0.85f, 1.0f);
+                        }
+                    }
+                    if (!shop_door && (b.zone == BuildingZone::Commercial || b.zone == BuildingZone::Downtown)) {
+                        nav->smart_objects.push_back({next_so_id++, "shop_browse", b.local_to_world({b.width_m * 0.2f, 0.0f, b.depth_m * 0.5f + 0.8f}), fwd, b.id});
                     }
                 }
 
@@ -317,7 +445,7 @@ void register_nav_operators(graph::OperatorRegistry& reg) {
                 for (std::size_t i = 0; i < n_wp; ++i) {
                     if (comp[i] != main_comp) continue;
                     if (nav->waypoints[i].is_building_entrance) ++nav->reachable_entrances;
-                    if (nav->waypoints[i].is_interior) ++nav->reachable_rooms;
+                    if (nav->waypoints[i].is_interior && nav->waypoints[i].room_id != 0u) ++nav->reachable_rooms;
                 }
             }
 

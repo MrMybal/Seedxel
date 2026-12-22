@@ -4,7 +4,7 @@ title: Automate a session
 description: Discover operator parameters and keep a graph alive with MCP.
 section: User guide
 order: 5
-revision: 2
+revision: 3
 ---
 
 ## Discover operations {#discover}
@@ -40,6 +40,8 @@ Save the object returned by `graph.get` before replacing a graph. To restore it,
 5. Use `graph.set_output` with `{"node_id":18}` to return to the original branch. Pass `target_node` to cook or render another branch once.
 
 Use `graph.list_operators` for current parameters, including `city.assemble_modular_kit`, `foliage.generate_tree_mesh`, `mat.generate_pbr_textures`, `sim.fluid_3d_eulerian`, `sim.crowd_and_traffic` and `physics.material_fracture`. Connect `physics.export_destruction_anim` to a simulated destruction scene for USD and vertex animation textures. File paths appear in the cook metadata.
+
+To examine a large city without reading all of it, call `city.summary`, then `city.list_buildings` page by page and `city.get_building` for one of them. After a destruction, use `destruction.summary`, `destruction.list_pieces` and `destruction.get_frames` in the same way. Take back an edit with `graph.undo` and restore it with `graph.redo`.
 
 ## Publish a scene locally {#live}
 

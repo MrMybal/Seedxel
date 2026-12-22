@@ -1,6 +1,13 @@
+#include "background_worker.hpp"
 #include "installation.hpp"
-#include "sx/core/runtime.hpp"
+#include "preview_slot.hpp"
+#include "scene_job.hpp"
+#include "studio_document.hpp"
+
 #include "sx/core/image_io.hpp"
+#include "sx/core/paths.hpp"
+#include "sx/core/runtime.hpp"
+#include "sx/gpu/gpu_device.hpp"
 #include "sx/io/exchange.hpp"
 #include "sx/mcp/live_link.hpp"
 #include "sx/mcp/session.hpp"
@@ -10,6 +17,7 @@
 #include <SDL3/SDL_vulkan.h>
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_vulkan.h>
 
@@ -22,10 +30,15 @@
 #include <cyui/modules/Terminal.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
+#include <deque>
 #include <filesystem>
-#include <fstream>
+#include <functional>
 #include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -77,166 +90,88 @@ bool decode_pin_id(cyui::ItemId pin_id, sx::graph::NodeId& node_id, bool& is_out
     return true;
 }
 
-struct PreviewTexture {
-    VkImage image = VK_NULL_HANDLE;
-    VmaAllocation allocation = nullptr;
-    VkImageView view = VK_NULL_HANDLE;
-    VkSampler sampler = VK_NULL_HANDLE;
-    VkDescriptorSet descriptor = VK_NULL_HANDLE;
-    uint32_t width = 0;
-    uint32_t height = 0;
-
-    void destroy(VkDevice device, VmaAllocator allocator) {
-        if (descriptor != VK_NULL_HANDLE) {
-            ImGui_ImplVulkan_RemoveTexture(descriptor);
-            descriptor = VK_NULL_HANDLE;
-        }
-        if (sampler != VK_NULL_HANDLE) {
-            vkDestroySampler(device, sampler, nullptr);
-            sampler = VK_NULL_HANDLE;
-        }
-        if (view != VK_NULL_HANDLE) {
-            vkDestroyImageView(device, view, nullptr);
-            view = VK_NULL_HANDLE;
-        }
-        if (image != VK_NULL_HANDLE) {
-            vmaDestroyImage(allocator, image, allocation);
-            image = VK_NULL_HANDLE;
-            allocation = nullptr;
-        }
-        width = 0;
-        height = 0;
-    }
-
-    bool upload(const sx::gpu::VulkanContext& gpu,
-                VkCommandPool cmd_pool,
-                uint32_t w,
-                uint32_t h,
-                const uint8_t* rgba8) {
-        if (!rgba8 || w == 0 || h == 0) return false;
-        VkDevice dev = gpu.device();
-        VmaAllocator alloc = gpu.allocator();
-        vkDeviceWaitIdle(dev);
-        destroy(dev, alloc);
-
-        const VkDeviceSize size = static_cast<VkDeviceSize>(w) * h * 4u;
-
-        VkBuffer staging = VK_NULL_HANDLE;
-        VmaAllocation staging_alloc = nullptr;
-        VmaAllocationInfo staging_info{};
-        VkBufferCreateInfo bci{};
-        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bci.size = size;
-        bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-        VmaAllocationCreateInfo saci{};
-        saci.usage = VMA_MEMORY_USAGE_AUTO;
-        saci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-        if (vmaCreateBuffer(alloc, &bci, &saci, &staging, &staging_alloc, &staging_info) != VK_SUCCESS) {
-            return false;
-        }
-        std::memcpy(staging_info.pMappedData, rgba8, static_cast<std::size_t>(size));
-
-        VkImageCreateInfo ici{};
-        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ici.imageType = VK_IMAGE_TYPE_2D;
-        ici.format = VK_FORMAT_R8G8B8A8_UNORM;
-        ici.extent = {w, h, 1};
-        ici.mipLevels = 1;
-        ici.arrayLayers = 1;
-        ici.samples = VK_SAMPLE_COUNT_1_BIT;
-        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-        VmaAllocationCreateInfo iaci{};
-        iaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-        if (vmaCreateImage(alloc, &ici, &iaci, &image, &allocation, nullptr) != VK_SUCCESS) {
-            vmaDestroyBuffer(alloc, staging, staging_alloc);
-            return false;
-        }
-
-        VkCommandBuffer cmd = VK_NULL_HANDLE;
-        VkCommandBufferAllocateInfo cbai{};
-        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        cbai.commandPool = cmd_pool;
-        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cbai.commandBufferCount = 1;
-        vkAllocateCommandBuffers(dev, &cbai, &cmd);
-
-        VkCommandBufferBeginInfo bi{};
-        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(cmd, &bi);
-
-        VkImageMemoryBarrier to_dst{};
-        to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        to_dst.image = image;
-        to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 0, nullptr, 0, nullptr, 1, &to_dst);
-
-        VkBufferImageCopy region{};
-        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.imageExtent = {w, h, 1};
-        vkCmdCopyBufferToImage(cmd, staging, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-
-        VkImageMemoryBarrier to_read{};
-        to_read.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        to_read.image = image;
-        to_read.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                             0, 0, nullptr, 0, nullptr, 1, &to_read);
-
-        vkEndCommandBuffer(cmd);
-
-        VkSubmitInfo si{};
-        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd;
-        vkQueueSubmit(gpu.graphics_queue(), 1, &si, VK_NULL_HANDLE);
-        vkQueueWaitIdle(gpu.graphics_queue());
-
-        vkFreeCommandBuffers(dev, cmd_pool, 1, &cmd);
-        vmaDestroyBuffer(alloc, staging, staging_alloc);
-
-        VkImageViewCreateInfo ivci{};
-        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        ivci.image = image;
-        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
-        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCreateImageView(dev, &ivci, nullptr, &view);
-
-        VkSamplerCreateInfo sci{};
-        sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-        sci.magFilter = VK_FILTER_LINEAR;
-        sci.minFilter = VK_FILTER_LINEAR;
-        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        vkCreateSampler(dev, &sci, nullptr, &sampler);
-
-        descriptor = ImGui_ImplVulkan_AddTexture(sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        width = w;
-        height = h;
-        return true;
-    }
-};
+// Dear ImGui reports the result of its own Vulkan calls here.
+VkResult g_imgui_error = VK_SUCCESS;
 
 void check_vk_result(VkResult err) {
-    if (err != VK_SUCCESS) {
-        std::cerr << "[Seedxel Studio] Vulkan error: " << static_cast<int>(err) << '\n';
+    if (err < 0) g_imgui_error = err;
+}
+
+std::string generic_utf8(const std::filesystem::path& path) {
+    std::string text = sx::path_to_utf8(path);
+    std::replace(text.begin(), text.end(), '\\', '/');
+    return text;
+}
+
+int grow_string(ImGuiInputTextCallbackData* data) {
+    if (data->EventFlag == ImGuiInputTextFlags_CallbackResize) {
+        auto* text = static_cast<std::string*>(data->UserData);
+        text->resize(static_cast<std::size_t>(data->BufTextLen));
+        data->Buf = text->data();
     }
+    return 0;
+}
+
+// Text fields without a length limit.
+bool input_text(const char* label, std::string& text, bool multiline) {
+    if (multiline) {
+        return ImGui::InputTextMultiline(label, text.data(), text.capacity() + 1, ImVec2(-1, 220),
+                                         ImGuiInputTextFlags_CallbackResize, grow_string, &text);
+    }
+    return ImGui::InputText(label, text.data(), text.capacity() + 1, ImGuiInputTextFlags_CallbackResize, grow_string, &text);
+}
+
+struct PaintTool {
+    const char* zone; // zone of edit.paint_zone_mask
+    const char* label;
+    ImU32 color;
+};
+
+// Index 0 is the camera; the road tool comes last and has a node of its own.
+constexpr PaintTool kTools[] = {
+    {"", "Orbit", 0},
+    {"Park", "Park", IM_COL32(120, 200, 90, 255)},
+    {"Downtown", "Downtown", IM_COL32(90, 150, 240, 255)},
+    {"Commercial", "Commercial", IM_COL32(240, 150, 60, 255)},
+    {"Residential", "Residential", IM_COL32(240, 220, 110, 255)},
+    {"Industrial", "Industrial", IM_COL32(170, 130, 200, 255)},
+    {"Historic", "Historic", IM_COL32(200, 110, 80, 255)},
+    {"Forest", "Forest", IM_COL32(40, 130, 60, 255)},
+    {"Water", "Water", IM_COL32(60, 170, 230, 255)},
+    {"Density", "Density", IM_COL32(230, 90, 160, 255)},
+    {"Raise", "Raise", IM_COL32(230, 230, 230, 255)},
+    {"Lower", "Lower", IM_COL32(120, 120, 120, 255)},
+    {"Erase", "Erase", IM_COL32(230, 60, 60, 255)},
+    {"", "Draw Road", IM_COL32(255, 200, 40, 255)},
+};
+constexpr int kRoadTool = static_cast<int>(std::size(kTools)) - 1;
+
+// Used when no layout is stored yet.
+void default_layout(ImGuiID dock) {
+    ImGuiID centre = dock;
+    const ImGuiID right = ImGui::DockBuilderSplitNode(centre, ImGuiDir_Right, 0.24f, nullptr, &centre);
+    const ImGuiID bottom = ImGui::DockBuilderSplitNode(centre, ImGuiDir_Down, 0.34f, nullptr, &centre);
+    ImGuiID right_top = right;
+    const ImGuiID right_bottom = ImGui::DockBuilderSplitNode(right, ImGuiDir_Down, 0.36f, nullptr, &right_top);
+    ImGuiID bottom_left = bottom;
+    const ImGuiID bottom_right = ImGui::DockBuilderSplitNode(bottom, ImGuiDir_Right, 0.42f, nullptr, &bottom_left);
+    ImGui::DockBuilderDockWindow("Viewport Preview (Vulkan + Slang)", centre);
+    ImGui::DockBuilderDockWindow("Inspector", right_top);
+    ImGui::DockBuilderDockWindow("Paint", right_bottom);
+    ImGui::DockBuilderDockWindow("Destruction Timeline", bottom_right);
+    ImGui::DockBuilderDockWindow("Geometry Spreadsheet (CyUI::DataGrid)", bottom_right);
+    ImGui::DockBuilderDockWindow("Training Studio & GPU Profiler (CyUI::Plots)", bottom_right);
+    ImGui::DockBuilderDockWindow("AI Copilot & MCP Console (CyUI::Terminal)", bottom_right);
+    ImGui::DockBuilderDockWindow("Procedural Graph", bottom_left);
+    ImGui::DockBuilderDockWindow("Wrangle Code Editor (Slang / Python)", bottom_left);
+    ImGui::DockBuilderFinish(dock);
+}
+
+ImU32 zone_color(const std::string& zone) {
+    for (const auto& tool : kTools) {
+        if (zone == tool.zone && !zone.empty()) return tool.color;
+    }
+    return IM_COL32(255, 255, 255, 255);
 }
 
 } // namespace
@@ -253,12 +188,13 @@ int main(int argc, char** argv) {
     if (!installation.startup()) {
         return 0;
     }
-    std::string updated_from;
+    std::string updated_from, startup_file;
     bool request_update = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--cy-updated-from" && i + 1 < argc) updated_from = argv[++i];
         else if (arg == "--check-for-updates") request_update = true;
+        else if (!arg.starts_with("--")) startup_file = sx::path_to_utf8(std::filesystem::absolute(sx::path_from_utf8(arg)));
     }
     if (!installation.projects().empty()) {
         // Relative exports and graph files must survive repairs, updates and rollback.
@@ -317,14 +253,6 @@ int main(int argc, char** argv) {
         session.gpu().instance(), session.gpu().physical_device(), session.gpu().device(),
         &wd, session.gpu().graphics_queue_family(), nullptr, fb_w, fb_h, 2, 0);
 
-    // Command pool for preview texture uploads
-    VkCommandPool upload_pool = VK_NULL_HANDLE;
-    VkCommandPoolCreateInfo upci{};
-    upci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    upci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    upci.queueFamilyIndex = session.gpu().graphics_queue_family();
-    vkCreateCommandPool(session.gpu().device(), &upci, nullptr, &upload_pool);
-
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -343,7 +271,7 @@ int main(int argc, char** argv) {
     init_info.Device = session.gpu().device();
     init_info.QueueFamily = session.gpu().graphics_queue_family();
     init_info.Queue = session.gpu().graphics_queue();
-    init_info.DescriptorPoolSize = 32;
+    init_info.DescriptorPoolSize = 64;
     init_info.MinImageCount = 2;
     init_info.ImageCount = wd.ImageCount;
     init_info.PipelineInfoMain.RenderPass = wd.RenderPass;
@@ -352,9 +280,16 @@ int main(int argc, char** argv) {
     init_info.CheckVkResultFn = check_vk_result;
     ImGui_ImplVulkan_Init(&init_info);
 
+    const std::shared_ptr<sx::gpu::GpuDevice> device = session.gpu().shared_device();
+    const auto acquire_next_image = reinterpret_cast<PFN_vkAcquireNextImageKHR>(vkGetDeviceProcAddr(device->device, "vkAcquireNextImageKHR"));
+    const auto queue_present = reinterpret_cast<PFN_vkQueuePresentKHR>(vkGetDeviceProcAddr(device->device, "vkQueuePresentKHR"));
+
     cyui::NodeState node_state;
     cyui::CodeEditor wrangle_editor;
     sx::graph::NodeId wrangle_loaded_node = 0;
+    std::string wrangle_base, wrangle_base_text;            // code of the node at load time, and as the editor returns it
+    std::map<sx::graph::NodeId, std::string> wrangle_drafts; // edited code that is not applied yet
+    bool wrangle_focused = false;
     cyui::GridModel sheet_model(8, 5);
     cyui::GridState sheet_state;
     int sheet_tab = 0; // 0=Points, 1=Buildings, 2=Instances, 3=Navigation, 4=Micro-Details
@@ -377,16 +312,20 @@ int main(int argc, char** argv) {
         fp_listing.directory = dir;
         std::error_code ec;
         cyui::ItemId fid = 1;
-        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        std::filesystem::directory_iterator it(sx::path_from_utf8(dir), std::filesystem::directory_options::skip_permission_denied, ec);
+        if (ec) fp_listing.error = ec.message();
+        for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+            std::error_code entry_error;
             cyui::FileEntry fe;
             fe.id = fid++;
-            fe.name = entry.path().filename().string();
-            fe.directory = entry.is_directory(ec);
-            fe.bytes = fe.directory ? 0u : static_cast<std::uint64_t>(entry.file_size(ec));
+            fe.name = sx::path_to_utf8(it->path().filename());
+            fe.directory = it->is_directory(entry_error);
+            const auto bytes = fe.directory ? 0u : it->file_size(entry_error);
+            fe.bytes = entry_error ? 0u : static_cast<std::uint64_t>(bytes);
             fp_listing.entries.push_back(std::move(fe));
         }
     };
-    fp_state.directory = std::filesystem::current_path().generic_string();
+    fp_state.directory = generic_utf8(std::filesystem::current_path());
     fp_state.pathText = fp_state.directory;
     fp_state.filename = "world.sxg";
     bool brush_paint_mode = false;
@@ -396,11 +335,12 @@ int main(int argc, char** argv) {
     // Phase 11: AI Copilot & MCP Terminal (CyUI::Terminal)
     cyui::Terminal copilot_term({100, 18}, 2000);
     cyui::TerminalViewState copilot_term_state;
-    char copilot_input[512] = "";
-    copilot_term.feed("\x1b[36mSeedxel AI Copilot & MCP Console ready.\x1b[0m Type 'help' or click a quick action.\r\n");
+    std::string copilot_input;
 
     sx::graph::CookReport last_cook;
-    PreviewTexture preview_tex;
+    std::array<sx::studio::PreviewSlot, 2> slots;
+    std::size_t front = 0; // slot on screen
+    sx::studio::TerrainHeights terrain_heights;
     bool needs_cook = true;
     bool needs_preview = true;
     uint32_t time_of_day_3d = 0; // 0=Day, 1=Golden Sunset, 2=Night City
@@ -413,7 +353,158 @@ int main(int argc, char** argv) {
     uint32_t viz_mode = 0; // In 3D: 0=Lit,1=Normal,2=Depth; in 2D: 0=Shaded,1=Height,2=Slope,3=Flow,4=Curvature
     sx::viewport::Camera3D camera3d;
     bool camera_auto_frame = true;
+    float section_height_3d = 0.0f;
+    float wind_strength_3d = 0.0f;
+    float wind_direction_3d = 0.0f;
+    float wind_time_3d = 0.0f;
+    bool animate_wind = true;
     std::string status_message = "Ready";
+
+    // Document state
+    std::string document_path; // UTF-8, empty until the graph is saved or opened
+    bool document_dirty = false;
+    bool history_pending = false; // an edit is in progress or not recorded yet
+    std::function<void()> after_prompt, after_save;
+    bool open_unsaved_prompt = false;
+
+    const auto wrangle_has_draft = [&] {
+        if (!wrangle_drafts.empty()) return true;
+        return session.graph().find_node(wrangle_loaded_node) && wrangle_editor.text() != wrangle_base_text;
+    };
+    const auto refresh_title = [&] {
+        const std::string name = document_path.empty() ? "Untitled" : sx::path_to_utf8(sx::path_from_utf8(document_path).filename());
+        const std::string title = name + (document_dirty ? "*" : "") + " - Seedxel Studio";
+        SDL_SetWindowTitle(window, title.c_str());
+    };
+    // Any change of the graph. It is recorded in the history once the widget or the brush is released.
+    const auto edited = [&](bool recook = true) {
+        history_pending = true;
+        if (recook) needs_cook = true;
+    };
+    const auto record_history = [&] {
+        history.push(session.graph());
+        history_pending = false;
+        document_dirty = session.graph().to_json() != saved_graph;
+        refresh_title();
+    };
+    // The nodes may be other ones than before under the same ids: nothing the editor holds belongs to them.
+    const auto forget_wrangle = [&] {
+        wrangle_loaded_node = 0;
+        wrangle_base.clear();
+        wrangle_base_text.clear();
+        wrangle_drafts.clear();
+    };
+    const auto scene_replaced = [&] {
+        forget_wrangle();
+        node_state.selection.clear();
+        camera_auto_frame = true;
+        edited();
+    };
+    // A demo is another document: saving it must not overwrite the open file.
+    const auto new_document = [&] {
+        document_path.clear();
+        scene_replaced();
+    };
+    const auto step_history = [&](bool redo) {
+        if (history_pending) record_history();
+        if (redo ? !history.can_redo() : !history.can_undo()) return;
+        std::string error;
+        if (redo ? history.redo(session.graph(), session.registry(), &error)
+                 : history.undo(session.graph(), session.registry(), &error)) {
+            forget_wrangle();
+            needs_cook = true;
+            document_dirty = session.graph().to_json() != saved_graph;
+            refresh_title();
+            status_message = std::string(redo ? "Redo (" : "Undo (") + std::to_string(history.cursor() + 1) + "/" + std::to_string(history.size()) + ")";
+        } else {
+            status_message = std::string(redo ? "Redo failed: " : "Undo failed: ") + error;
+        }
+    };
+    const auto store_wrangle_draft = [&] {
+        if (!session.graph().find_node(wrangle_loaded_node)) return;
+        const std::string text = wrangle_editor.text();
+        if (text != wrangle_base_text) wrangle_drafts[wrangle_loaded_node] = text;
+        else wrangle_drafts.erase(wrangle_loaded_node);
+    };
+    const auto save_document = [&](const std::string& path) {
+        // Code typed in the wrangle editor belongs to the document.
+        store_wrangle_draft();
+        for (const auto& [id, code] : wrangle_drafts) {
+            if (session.graph().set_param(id, "code", code)) edited();
+        }
+        forget_wrangle();
+        if (history_pending) record_history();
+        const auto json = session.graph().to_json();
+        std::string error;
+        if (!sx::studio::write_file_atomic(path, json.dump(2) + "\n", &error)) {
+            status_message = "Save failed: " + path + " (" + error + ")";
+            return false;
+        }
+        saved_graph = json;
+        document_path = path;
+        document_dirty = false;
+        refresh_title();
+        status_message = "Saved graph -> " + path;
+        return true;
+    };
+    const auto open_document = [&](const std::string& path) {
+        const auto text = sx::studio::read_file(path);
+        if (!text) {
+            status_message = "Cannot read " + path;
+            return;
+        }
+        const auto json = nlohmann::json::parse(*text, nullptr, false);
+        if (json.is_discarded()) {
+            status_message = "Not a Seedxel graph (invalid JSON): " + path;
+            return;
+        }
+        sx::graph::Graph loaded;
+        std::string error;
+        bool ok = false;
+        try {
+            ok = sx::graph::Graph::from_json(json, session.registry(), loaded, &error);
+        } catch (const std::exception& e) {
+            error = e.what();
+        }
+        if (!ok) {
+            status_message = "Load error: " + error;
+            return;
+        }
+        loaded.adopt_cache(session.graph());
+        session.graph() = std::move(loaded);
+        history.reset(session.graph());
+        scene_replaced();
+        history_pending = false;
+        saved_graph = session.graph().to_json();
+        document_path = path;
+        document_dirty = false;
+        refresh_title();
+        status_message = "Loaded graph <- " + path;
+    };
+    const auto show_picker = [&](bool save) {
+        file_picker_save_mode = save;
+        show_file_picker = true;
+        refresh_file_listing(fp_state.directory);
+    };
+    const auto save_or_ask = [&] {
+        if (document_path.empty()) {
+            show_picker(true);
+            return;
+        }
+        if (save_document(document_path) && after_save) std::exchange(after_save, nullptr)();
+    };
+    // Runs `action` at once, or after the user has decided what to do with unsaved changes.
+    const auto guard_unsaved = [&](std::function<void()> action) {
+        if (history_pending) record_history();
+        if (!document_dirty && !wrangle_has_draft()) {
+            action();
+            return;
+        }
+        after_prompt = std::move(action);
+        open_unsaved_prompt = true;
+    };
+    refresh_title();
+    if (!startup_file.empty()) open_document(startup_file);
 
     auto run_copilot = [&](const std::string& cmd) {
         if (cmd.empty()) return;
@@ -426,10 +517,7 @@ int main(int argc, char** argv) {
             else vt_reply += c;
         }
         copilot_term.feed(vt_reply + "\r\n");
-        if (changed) {
-            camera_auto_frame = true;
-            needs_cook = true;
-        }
+        if (changed) scene_replaced();
     };
 
     auto rebuild_spreadsheet = [&]() {
@@ -515,83 +603,180 @@ int main(int argc, char** argv) {
         last_sheet_tab = sheet_tab;
     };
 
-    auto upload_preview = [&]() {
-        if (view_3d) {
-            sx::viewport::Render3DOptions ropts;
-            ropts.width = 768;
-            ropts.height = 576;
-            ropts.mode = std::min(viz_mode, 2u);
-            ropts.enable_shadows = enable_shadows_3d;
-            ropts.time_of_day = time_of_day_3d;
-            ropts.rain_wetness = rain_wetness_3d;
-            ropts.backend = static_cast<sx::viewport::RenderBackend>(render_backend_3d);
-            ropts.cyveyl_mode = static_cast<sx::viewport::CyveylMode>(cyveyl_mode_3d);
-            ropts.auto_frame = camera_auto_frame;
-            ropts.camera = camera3d;
-            std::vector<uint8_t> rgba;
-            const auto st = sx::viewport::Vulkan3DRenderer::render_scene_rgba8(
-                last_cook.output, session.eval_context(), ropts, rgba);
-            if (st.ok) {
-                camera3d = st.used_camera;
-                camera_auto_frame = false;
-                preview_tex.upload(session.gpu(), upload_pool, st.width, st.height, rgba.data());
-                status_message = "Cook " + std::to_string(last_cook.total_ms) + " ms | " +
-                                 (st.used_cyveyl ? ("Cyveyl 2.4 [" + st.cyveyl_mode_name +
-                                                    (st.cache_hit ? " CACHED" : "") + " " +
-                                                    std::to_string(static_cast<int>(st.gpu_ms)) + "ms] ")
-                                                 : "Vulkan ") +
-                                 std::to_string(st.triangles) + " tris | Inst " +
-                                 std::to_string(st.instances_visible) + "/" + std::to_string(st.instances_submitted) +
-                                 (st.used_shadows ? " | PCF Shadows" : "") + " (" + std::to_string(st.gpu_ms) + " ms)";
-            }
-        } else {
-            uint32_t pw = 0, ph = 0;
-            std::vector<uint8_t> rgba;
-            bool used_gpu = false;
-            double gpu_ms = 0.0;
-            std::string err;
-            if (sx::graph::render_geometry_preview_rgba8(
-                    last_cook.output, session.eval_context(), pw, ph, rgba, &used_gpu, &gpu_ms, &err, viz_mode)) {
-                preview_tex.upload(session.gpu(), upload_pool, pw, ph, rgba.data());
-                status_message = "Cook " + std::to_string(last_cook.total_ms) + " ms | 2D Preview (" +
-                                 (used_gpu ? "GPU" : "CPU") + ") " + std::to_string(gpu_ms) + " ms";
-            }
-        }
-        needs_preview = false;
-    };
-
     sx::mcp::LiveLinkServer live_link;
-    int tool_3d_mode = 0; // 0=Orbit, 1=Paint Park, 2=Paint Downtown, 3=Paint Water, 4=Sculpt Raise, 5=Draw Road Spline
+    int tool_3d_mode = 0;
     float tool_3d_radius = 45.0f;
+    float tool_3d_strength = 1.0f;
+    std::optional<sx::Vec3f> last_stroke; // while the brush is down
+    std::string paint_text;               // strokes shown over the picture, parsed from this text
+    nlohmann::json paint_strokes = nlohmann::json::array();
 
-    auto recook_and_upload = [&]() {
-        last_cook = session.cook();
-        ++cook_revision;
-        if (!last_cook.ok) {
-            status_message = "Cook error: " + last_cook.error;
-            needs_cook = false;
+    uint32_t timeline_frames = 0; // of the destruction in the last cook
+    int timeline_frame = 0;
+    float timeline_time = 0.0f;
+    float timeline_speed = 1.0f;
+    bool timeline_play = false, timeline_loop = true;
+
+    std::deque<std::string> live_files; // GLB files published to the live link, oldest first
+    using ExportTask = std::function<std::string(const sx::GeometryContainer&, const sx::graph::EvalContext&)>;
+    std::deque<ExportTask> exports;
+    sx::studio::BackgroundWorker worker; // after everything its completions touch
+
+    constexpr uint32_t kPictureWidth = 768, kPictureHeight = 576;
+
+    const auto finish_scene = [&](const std::shared_ptr<sx::studio::SceneJob>& job, const std::string& error) {
+        if (job->cook) session.graph().adopt_cache(job->graph);
+        if (!error.empty()) {
+            status_message = "Internal error: " + error;
             return;
         }
-        needs_cook = false;
-        upload_preview();
-        if (live_link.is_running() && live_link.client_count() > 0) {
-            const std::string live_glb = "seedxel_livelink_live.glb";
-            std::size_t gv = 0, gt = 0;
-            if (sx::viewport::Vulkan3DRenderer::export_scene_glb(
-                    last_cook.output, session.eval_context(), live_glb, 2u, &gv, &gt)) {
-                sx::mcp::LiveLinkSceneUpdate upd;
-                upd.revision = cook_revision;
-                upd.scene_name = "SeedxelStudioLive";
-                upd.glb_path = std::filesystem::absolute(live_glb).string();
-                upd.buildings = last_cook.output.city ? last_cook.output.city->buildings.size() : 0u;
-                upd.triangles = gt;
-                upd.instances = last_cook.output.instances ? last_cook.output.instances->count() : 0u;
-                live_link.broadcast_scene_update(upd);
+        if (job->cook) {
+            if (!job->report.ok) {
+                last_cook.ok = false; // the last good result stays on screen
+                last_cook.error = job->report.error;
+                last_cook.profiles = job->report.profiles;
+                status_message = "Cook error: " + job->report.error;
+                return;
+            }
+            const auto previous = last_cook.output.destruction;
+            last_cook = std::move(job->report);
+            terrain_heights = std::move(job->heights);
+            ++cook_revision;
+            if (last_cook.output.destruction != previous) {
+                timeline_frames = last_cook.output.destruction ? sx::studio::destruction_frame_count(*last_cook.output.destruction) : 0u;
+                timeline_frame = timeline_frames > 0 ? static_cast<int>(timeline_frames) - 1 : 0;
+                timeline_play = false;
             }
         }
+        const std::string cook_text = "Cook " + std::to_string(last_cook.total_ms) + " ms | ";
+        if (job->picture_ok) {
+            std::string upload_error;
+            auto& back = slots[1u - front];
+            const bool shown = job->in_target || (back.resize(*device, job->width, job->height, &upload_error) &&
+                                                  back.upload(*device, job->pixels, &upload_error));
+            if (shown) front = 1u - front;
+            else status_message = "Preview failed: " + upload_error;
+            if (shown && job->view_3d) {
+                const auto& st = job->stats;
+                if (job->options.auto_frame) camera3d = st.used_camera;
+                status_message = cook_text +
+                                 (st.used_cyveyl ? ("Cyveyl 2.4 [" + st.cyveyl_mode_name + (st.cache_hit ? " CACHED] " : "] ")) : "Vulkan ") +
+                                 std::to_string(st.triangles) + " tris | Inst " + std::to_string(st.instances_visible) + "/" +
+                                 std::to_string(st.instances_submitted) + (st.used_shadows ? " | PCF Shadows" : "") + " (" +
+                                 std::to_string(st.gpu_ms) + " ms)";
+            } else if (shown) {
+                status_message = cook_text + "2D Preview (" + (job->layer_on_gpu ? "GPU" : "CPU") + ") " + std::to_string(job->layer_ms) + " ms";
+            }
+        } else {
+            status_message = "Preview failed: " + job->picture_error;
+        }
+        if (job->cook && !job->live_glb.empty()) {
+            if (!job->live_error.empty()) {
+                status_message = "Live-Link export failed: " + job->live_error;
+                return;
+            }
+            sx::mcp::LiveLinkSceneUpdate upd;
+            upd.revision = cook_revision;
+            upd.scene_name = "SeedxelStudioLive";
+            upd.glb_path = job->live_glb;
+            upd.buildings = last_cook.output.city ? sx::mcp::standing_building_count(*last_cook.output.city) : 0u;
+            if (const auto& package = last_cook.output.game_package; package && !package->manifest_path.empty()) {
+                std::error_code ec;
+                const auto manifest = std::filesystem::absolute(sx::path_from_utf8(package->manifest_path), ec);
+                if (!ec) upd.world_package_path = sx::path_to_utf8(manifest);
+            }
+            upd.triangles = job->live_triangles;
+            upd.instances = last_cook.output.instances ? last_cook.output.instances->count() : 0u;
+            live_link.broadcast_scene_update(upd);
+            // A client may still be reading the previous files.
+            live_files.push_back(job->live_glb);
+            while (live_files.size() > 3) {
+                std::error_code ec;
+                std::filesystem::remove(sx::path_from_utf8(live_files.front()), ec);
+                live_files.pop_front();
+            }
+        }
+    };
+
+    const auto launch_scene = [&] {
+        auto job = std::make_shared<sx::studio::SceneJob>();
+        job->cook = needs_cook;
+        job->geometry = last_cook.output;
+        job->context = session.eval_context();
+        job->registry = &session.registry();
+        job->view_3d = view_3d;
+        job->layer_view = viz_mode;
+        auto& o = job->options;
+        o.width = kPictureWidth;
+        o.height = kPictureHeight;
+        o.mode = std::min(viz_mode, 2u);
+        o.enable_shadows = enable_shadows_3d;
+        o.time_of_day = time_of_day_3d;
+        o.rain_wetness = rain_wetness_3d;
+        o.section_height_m = sx::studio::section_height_at(last_cook.output, camera3d.target.x, camera3d.target.z, section_height_3d);
+        o.wind_strength = wind_strength_3d;
+        o.wind_direction_deg = wind_direction_3d;
+        o.wind_time_s = wind_time_3d;
+        o.backend = static_cast<sx::viewport::RenderBackend>(render_backend_3d);
+        o.cyveyl_mode = static_cast<sx::viewport::CyveylMode>(cyveyl_mode_3d);
+        o.auto_frame = camera_auto_frame;
+        o.camera = camera3d;
+        // Cyveyl takes seconds to start: something is on screen in the meantime.
+        const bool stand_in = view_3d && slots[front].image == VK_NULL_HANDLE && o.backend == sx::viewport::RenderBackend::Auto;
+        if (stand_in) o.backend = sx::viewport::RenderBackend::NativeVulkan;
+        if (timeline_frames > 0 && timeline_frame + 1 < static_cast<int>(timeline_frames)) {
+            job->destruction_frame = static_cast<uint32_t>(timeline_frame);
+        }
+        if (view_3d) {
+            std::string error;
+            if (!slots[1u - front].resize(*device, kPictureWidth, kPictureHeight, &error)) {
+                status_message = "Preview failed: " + error;
+                needs_preview = needs_cook = false;
+                return;
+            }
+            job->target = slots[1u - front];
+            camera_auto_frame = false;
+        }
+        if (needs_cook) {
+            job->graph = session.graph();
+            session.graph().clear_cache(); // comes back with the finished job
+            if (live_link.is_running() && live_link.client_count() > 0) {
+                const std::string name = "seedxel_livelink_live_" + std::to_string(cook_revision + 1u) + ".glb";
+                job->live_glb = sx::path_to_utf8(std::filesystem::current_path() / name);
+            }
+        }
+        needs_cook = false;
+        needs_preview = stand_in;
+        worker.start([job] { job->run(); }, [&, job](const std::string& error) { finish_scene(job, error); });
+    };
+
+    const auto launch_export = [&] {
+        auto message = std::make_shared<std::string>();
+        worker.start([task = std::move(exports.front()), geometry = last_cook.output, context = session.eval_context(),
+                      message] { *message = task(geometry, context); },
+                     [&, message](const std::string& error) { status_message = error.empty() ? *message : "Export failed: " + error; });
+        exports.pop_front();
+    };
+
+    // Not recoverable without a new device: keep the work and leave.
+    const auto gpu_is_gone = [&](const std::string& error) {
+        const std::string graph = session.graph().to_json().dump(2);
+        std::string where;
+        if (installation.projects().empty()) {
+            const std::string path = generic_utf8(std::filesystem::current_path() / "seedxel_recovery.sxg");
+            std::string failure;
+            where = sx::studio::write_file_atomic(path, graph + "\n", &failure) ? "The graph is saved in " + path
+                                                                               : "The graph could not be saved: " + failure;
+        } else {
+            where = installation.save_recovery(graph, wrangle_has_draft() ? wrangle_editor.text() : std::string{})
+                        ? "The graph is saved in the Projects folder." : installation.message();
+        }
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Seedxel", ("The graphics device stopped working. " + error + "\n" + where).c_str(), window);
     };
 
     bool running = true;
+    bool first_layout = true;
+    bool image_acquired = false; // a swapchain image waits for its frame
     while (running) {
         installation.poll();
         bool close_requested = false;
@@ -605,17 +790,25 @@ int main(int argc, char** argv) {
             }
         }
         if (close_requested) {
-            if (installation.projects().empty()) break;
-            const auto graph = session.graph().to_json();
-            std::string draft;
-            if (auto* node = session.graph().find_node(wrangle_loaded_node)) {
-                const auto code = node->params.find("code");
-                if (code != node->params.end() && std::holds_alternative<std::string>(code->second) &&
-                    std::get<std::string>(code->second) != wrangle_editor.text())
-                    draft = wrangle_editor.text();
-            }
-            if ((graph == saved_graph && draft.empty()) || installation.save_recovery(graph.dump(2), draft)) break;
-            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Seedxel", installation.message().c_str(), window);
+            guard_unsaved([&] {
+                if (document_dirty || wrangle_has_draft()) {
+                    // Discarded on purpose. An installed copy still keeps a recovery file.
+                    installation.save_recovery(session.graph().to_json().dump(2), wrangle_has_draft() ? wrangle_editor.text() : std::string{});
+                }
+                running = false;
+            });
+            if (!running) break;
+        }
+
+        worker.poll();
+        if (!worker.busy()) {
+            if (needs_cook || (needs_preview && last_cook.ok)) launch_scene();
+            else if (!exports.empty()) launch_export();
+            else if (live_link.is_running()) live_link.poll(&session); // may cook the graph of the session
+        }
+        if (device->lost()) {
+            gpu_is_gone("The driver reported a lost device.");
+            break;
         }
 
         if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
@@ -626,74 +819,91 @@ int main(int argc, char** argv) {
         int cur_w = 0, cur_h = 0;
         SDL_GetWindowSizeInPixels(window, &cur_w, &cur_h);
         if (cur_w > 0 && cur_h > 0 && (rebuild_swapchain || wd.Width != cur_w || wd.Height != cur_h)) {
+            std::unique_lock volk(sx::gpu::volk_mutex(), std::try_to_lock);
+            if (!volk) {
+                SDL_Delay(2);
+                continue;
+            }
+            std::lock_guard queue(device->queue_mutex());
             ImGui_ImplVulkan_SetMinImageCount(2);
             ImGui_ImplVulkanH_CreateOrResizeWindow(
                 session.gpu().instance(), session.gpu().physical_device(), session.gpu().device(),
                 &wd, session.gpu().graphics_queue_family(), nullptr, cur_w, cur_h, 2, 0);
             wd.FrameIndex = 0;
             rebuild_swapchain = false;
+            image_acquired = false;
+        }
+        if (wd.Swapchain == VK_NULL_HANDLE) {
+            SDL_Delay(16);
+            continue;
+        }
+        if (!image_acquired) {
+            const VkSemaphore semaphore = wd.FrameSemaphores[wd.SemaphoreIndex].ImageAcquiredSemaphore;
+            const VkResult acquired = acquire_next_image(device->device, wd.Swapchain, UINT64_MAX, semaphore, VK_NULL_HANDLE, &wd.FrameIndex);
+            if (acquired == VK_ERROR_OUT_OF_DATE_KHR) {
+                rebuild_swapchain = true;
+                continue;
+            }
+            std::string error;
+            if (acquired != VK_SUBOPTIMAL_KHR && !device->check(acquired, "vkAcquireNextImageKHR", &error)) {
+                gpu_is_gone(error);
+                break;
+            }
+            rebuild_swapchain = acquired == VK_SUBOPTIMAL_KHR; // after this frame
+            image_acquired = true;
         }
 
-        if (needs_cook) {
-            history.push(session.graph());
-            recook_and_upload();
-        } else if (needs_preview) {
-            upload_preview();
+        // Cyveyl borrows the Vulkan entry points that Dear ImGui uses. While it works (for long seconds the first time)
+        // the window keeps its last frame and still answers the system.
+        std::unique_lock volk(sx::gpu::volk_mutex(), std::try_to_lock);
+        if (!volk) {
+            SDL_Delay(2);
+            continue;
         }
-        if (live_link.is_running()) {
-            live_link.poll(&session);
+        {
+            std::lock_guard queue(device->queue_mutex());
+            ImGui_ImplVulkan_NewFrame();
         }
-
-        ImGui_ImplVulkan_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
-
-        // Global Ctrl+Z / Ctrl+Y Undo/Redo shortcuts
-        if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false) && history.can_undo()) {
-            std::string uerr;
-            if (history.undo(session.graph(), session.registry(), &uerr)) {
-                recook_and_upload();
-                status_message = "Undo (" + std::to_string(history.cursor() + 1) + "/" + std::to_string(history.size()) + ")";
-            }
-        }
-        if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y, false) && history.can_redo()) {
-            std::string rerr;
-            if (history.redo(session.graph(), session.registry(), &rerr)) {
-                recook_and_upload();
-                status_message = "Redo (" + std::to_string(history.cursor() + 1) + "/" + std::to_string(history.size()) + ")";
-            }
+        // Once the panel has its size: a terminal cuts its lines when it shrinks.
+        if (ImGui::GetFrameCount() == 4) {
+            copilot_term.feed("\x1b[36mSeedxel AI Copilot & MCP Console ready.\x1b[0m Type 'help' or click a quick action.\r\n");
         }
 
-        ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport());
+        // One history entry per finished edit: a slider drag, a brush stroke or a text field.
+        if (history_pending && !ImGui::IsAnyItemActive()) record_history();
+
+        if (io.KeyCtrl && !io.WantTextInput && !ImGui::IsAnyItemActive()) {
+            // The code editor has its own undo.
+            if (!wrangle_focused && ImGui::IsKeyPressed(ImGuiKey_Z, false)) step_history(io.KeyShift);
+            if (!wrangle_focused && ImGui::IsKeyPressed(ImGuiKey_Y, false)) step_history(true);
+        }
+        if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_S, false)) save_or_ask();
+        if (wind_strength_3d > 0.0f && animate_wind && view_3d) {
+            wind_time_3d += io.DeltaTime;
+            needs_preview = true;
+        }
+
+        const ImGuiID dock = ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport());
+        if (std::exchange(first_layout, false) && !ImGui::FindWindowSettingsByID(ImHashStr("Inspector"))) default_layout(dock);
 
         if (ImGui::IsKeyPressed(ImGuiKey_F1, false)) status_message = open_manual(false);
         if (ImGui::BeginMainMenuBar()) {
             if (ImGui::BeginMenu("File")) {
-                if (ImGui::MenuItem("Open Graph (.sxg)...")) {
-                    file_picker_save_mode = false;
-                    show_file_picker = true;
-                    refresh_file_listing(fp_state.directory);
-                }
-                if (ImGui::MenuItem("Save Graph (.sxg)...")) {
-                    file_picker_save_mode = true;
-                    show_file_picker = true;
-                    refresh_file_listing(fp_state.directory);
-                }
+                if (ImGui::MenuItem("Open Graph (.sxg)...")) guard_unsaved([&] { show_picker(false); });
+                if (ImGui::MenuItem("Save", "Ctrl+S")) save_or_ask();
+                if (ImGui::MenuItem("Save Graph (.sxg)...")) show_picker(true);
                 ImGui::Separator();
-                if (ImGui::MenuItem("Undo", "Ctrl+Z", false, history.can_undo())) {
-                    if (history.undo(session.graph(), session.registry())) recook_and_upload();
-                }
-                if (ImGui::MenuItem("Redo", "Ctrl+Y", false, history.can_redo())) {
-                    if (history.redo(session.graph(), session.registry())) recook_and_upload();
-                }
+                if (ImGui::MenuItem("Undo", "Ctrl+Z", false, history.can_undo())) step_history(false);
+                if (ImGui::MenuItem("Redo", "Ctrl+Y", false, history.can_redo())) step_history(true);
                 ImGui::EndMenu();
             }
             if (ImGui::BeginMenu("Graph")) {
                 if (ImGui::MenuItem("Load Unified World Showcase (Terrain + Rivers + City CGA + Forest)")) {
                     session.create_unified_world_demo_graph();
                     view_3d = true;
-                    camera_auto_frame = true;
-                    needs_cook = true;
+                    new_document();
                 }
                 if (ImGui::MenuItem("Load Hydrology + Winter Biome Demo (Rivers, Lakes & Snow)")) {
                     session.graph() = sx::graph::Graph{};
@@ -705,35 +915,30 @@ int main(int argc, char** argv) {
                     session.graph().connect(n_e, 0, n_w, 0);
                     session.graph().connect(n_w, 0, n_b, 0);
                     session.graph().set_output_node(n_b);
-                    camera_auto_frame = true;
-                    needs_cook = true;
+                    new_document();
                 }
                 if (ImGui::MenuItem("Load Full City A-to-Z Demo (km -> cm)")) {
                     session.create_city_demo_graph();
-                    camera_auto_frame = true;
-                    needs_cook = true;
+                    new_document();
                 }
                 if (ImGui::MenuItem("Load 3D SDF Cliff Arch & Cave Demo")) {
                     session.create_sdf_demo_graph();
                     view_3d = true;
-                    camera_auto_frame = true;
-                    needs_cook = true;
+                    new_document();
                 }
                 if (ImGui::MenuItem("Load Macro World Demo (Terrain + Roads + Foliage)")) {
                     session.create_world_demo_graph();
-                    camera_auto_frame = true;
-                    needs_cook = true;
+                    new_document();
                 }
                 if (ImGui::MenuItem("Reset Terrain Demo Graph")) {
                     session.create_demo_graph();
-                    camera_auto_frame = true;
-                    needs_cook = true;
+                    new_document();
                 }
                 if (ImGui::BeginMenu("Add Node")) {
                     for (const auto* def : session.registry().list()) {
                         if (ImGui::MenuItem(def->type.c_str())) {
                             session.graph().add_node(def->type, session.registry(), {}, 200.0f, 220.0f);
-                            needs_cook = true;
+                            edited();
                         }
                     }
                     ImGui::EndMenu();
@@ -742,39 +947,39 @@ int main(int argc, char** argv) {
                     needs_cook = true;
                 }
                 if (ImGui::MenuItem("Export Preview PNG (seedxel_studio_preview.png)")) {
-                    uint32_t pw = 0, ph = 0;
-                    std::vector<uint8_t> rgba;
-                    std::string err;
-                    if (sx::graph::render_geometry_preview_rgba8(
-                            last_cook.output, session.eval_context(), pw, ph, rgba, nullptr, nullptr, &err, viz_mode) &&
-                        sx::write_png_rgba8("seedxel_studio_preview.png", pw, ph, rgba.data(), &err)) {
-                        status_message = "Saved seedxel_studio_preview.png";
-                    } else {
-                        status_message = "Export failed: " + err;
-                    }
+                    exports.push_back([layer = view_3d ? 0u : viz_mode](const sx::GeometryContainer& geo, const sx::graph::EvalContext& ctx) -> std::string {
+                        uint32_t pw = 0, ph = 0;
+                        std::vector<uint8_t> rgba;
+                        std::string err;
+                        if (sx::graph::render_geometry_preview_rgba8(geo, ctx, pw, ph, rgba, nullptr, nullptr, &err, layer) &&
+                            sx::write_png_rgba8("seedxel_studio_preview.png", pw, ph, rgba.data(), &err)) {
+                            return "Saved seedxel_studio_preview.png";
+                        }
+                        return "Export failed: " + err;
+                    });
                 }
                 if (ImGui::MenuItem("Export EXR 32-bit (Shaderixel -> seedxel_height.exr)")) {
-                    std::string err;
-                    if (last_cook.output.heightfield) {
-                        auto col = sx::graph::resolve_heightfield_cpu(*last_cook.output.heightfield, "height", session.eval_context(), nullptr, &err);
-                        if (col && sx::io::write_exr_f32("seedxel_height.exr", last_cook.output.heightfield->width, last_cook.output.heightfield->height, col->data(), &err)) {
-                            status_message = "Saved seedxel_height.exr (32-bit float for Shaderixel)";
-                        } else {
-                            status_message = "EXR export failed: " + err;
+                    exports.push_back([](const sx::GeometryContainer& geo, const sx::graph::EvalContext& ctx) -> std::string {
+                        if (!geo.heightfield) return "EXR export failed: the output has no terrain";
+                        std::string err;
+                        const auto col = sx::graph::resolve_heightfield_cpu(*geo.heightfield, "height", ctx, nullptr, &err);
+                        if (col && sx::io::write_exr_f32("seedxel_height.exr", geo.heightfield->width, geo.heightfield->height, col->data(), &err)) {
+                            return "Saved seedxel_height.exr (32-bit float for Shaderixel)";
                         }
-                    }
+                        return "EXR export failed: " + err;
+                    });
                 }
                 if (ImGui::MenuItem("Export GLB 2.0 (MeshShade -> seedxel_terrain.glb)")) {
-                    std::string err;
-                    if (last_cook.output.heightfield) {
-                        auto col = sx::graph::resolve_heightfield_cpu(*last_cook.output.heightfield, "height", session.eval_context(), nullptr, &err);
-                        auto mesh = col ? sx::io::heightfield_to_polymesh(*last_cook.output.heightfield, *col, 2) : nullptr;
+                    exports.push_back([](const sx::GeometryContainer& geo, const sx::graph::EvalContext& ctx) -> std::string {
+                        if (!geo.heightfield) return "GLB export failed: the output has no terrain";
+                        std::string err;
+                        const auto col = sx::graph::resolve_heightfield_cpu(*geo.heightfield, "height", ctx, nullptr, &err);
+                        const auto mesh = col ? sx::io::heightfield_to_polymesh(*geo.heightfield, *col, 2) : nullptr;
                         if (mesh && sx::io::write_mesh_glb("seedxel_terrain.glb", *mesh, &err)) {
-                            status_message = "Saved seedxel_terrain.glb (" + std::to_string(mesh->triangle_count()) + " tris for MeshShade)";
-                        } else {
-                            status_message = "GLB export failed: " + err;
+                            return "Saved seedxel_terrain.glb (" + std::to_string(mesh->triangle_count()) + " tris for MeshShade)";
                         }
-                    }
+                        return "GLB export failed: " + err;
+                    });
                 }
                 ImGui::EndMenu();
             }
@@ -797,7 +1002,7 @@ int main(int argc, char** argv) {
             }
             ImGui::Separator();
             if (!installation.message().empty()) ImGui::TextUnformatted(installation.message().c_str());
-            ImGui::Text("GPU: %s | %s", session.gpu().info().device_name.c_str(), status_message.c_str());
+            ImGui::Text("GPU: %s | %s%s", session.gpu().info().device_name.c_str(), worker.busy() ? "Working... | " : "", status_message.c_str());
             ImGui::EndMainMenuBar();
         }
 
@@ -822,10 +1027,9 @@ int main(int argc, char** argv) {
                 }
                 ui_nodes.push_back(std::move(un));
             }
-            cyui::ItemId link_id = 1;
             for (const auto& l : session.graph().links()) {
                 ui_links.push_back({
-                    link_id++,
+                    sx::studio::make_link_id(l.to_node, l.to_port),
                     make_pin_id(l.from_node, true, l.from_port),
                     make_pin_id(l.to_node, false, l.to_port),
                     2,
@@ -840,6 +1044,7 @@ int main(int argc, char** argv) {
                         n->pos_y = static_cast<float>(m.position.y);
                     }
                 }
+                edited(false);
             }
             ImGui::SameLine();
             if (ImGui::Button("Recook")) {
@@ -855,6 +1060,7 @@ int main(int argc, char** argv) {
                         n->pos_y = static_cast<float>(m.position.y);
                     }
                 }
+                edited(false);
             }
             if (res.connect) {
                 sx::graph::NodeId fn = 0, tn = 0;
@@ -867,15 +1073,20 @@ int main(int argc, char** argv) {
                     }
                     std::string cerr;
                     if (session.graph().connect(fn, fp, tn, tp, &cerr)) {
-                        needs_cook = true;
+                        edited();
                     } else {
                         status_message = cerr;
                     }
                 }
             }
+            if (res.linkRemoved && sx::studio::remove_link(session.graph(), res.removeLink)) edited();
+            for (auto link : res.removeLinks) {
+                if (sx::studio::remove_link(session.graph(), link)) edited();
+            }
             for (auto del_id : res.removeNodes) {
                 session.graph().remove_node(static_cast<sx::graph::NodeId>(del_id));
-                needs_cook = true;
+                wrangle_drafts.erase(static_cast<sx::graph::NodeId>(del_id));
+                edited();
             }
         }
         ImGui::End();
@@ -929,19 +1140,22 @@ int main(int argc, char** argv) {
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("Export GLB")) {
-                    std::size_t gv = 0, gt = 0;
-                    std::string gerr;
-                    if (sx::viewport::Vulkan3DRenderer::export_scene_glb(
-                            last_cook.output, session.eval_context(), "seedxel_studio_scene.glb", 2u, &gv, &gt, &gerr)) {
-                        status_message = "Exported AAA 3D Scene -> seedxel_studio_scene.glb (" + std::to_string(gt) + " tris)";
-                    } else {
-                        status_message = "GLB export failed: " + gerr;
-                    }
+                    exports.push_back([](const sx::GeometryContainer& geo, const sx::graph::EvalContext& ctx) -> std::string {
+                        std::size_t gv = 0, gt = 0;
+                        std::string gerr;
+                        if (sx::viewport::Vulkan3DRenderer::export_scene_glb(geo, ctx, "seedxel_studio_scene.glb", 2u, &gv, &gt, &gerr)) {
+                            return "Exported AAA 3D Scene -> seedxel_studio_scene.glb (" + std::to_string(gt) + " tris)";
+                        }
+                        return "GLB export failed: " + gerr;
+                    });
                 }
-                ImGui::SameLine();
-                static const char* k3DTools[] = {"Orbit", "Paint Park", "Paint Downtown", "Paint Water", "Sculpt Raise", "Draw Road"};
-                ImGui::SetNextItemWidth(122.0f);
-                ImGui::Combo("Tool", &tool_3d_mode, k3DTools, 6);
+                ImGui::SetNextItemWidth(130.0f);
+                if (ImGui::BeginCombo("Tool", kTools[tool_3d_mode].label)) {
+                    for (int i = 0; i <= kRoadTool; ++i) {
+                        if (ImGui::Selectable(kTools[i].label, i == tool_3d_mode)) tool_3d_mode = i;
+                    }
+                    ImGui::EndCombo();
+                }
                 ImGui::SameLine();
                 if (ImGui::Button(live_link.is_running() ? "Live-Link: ON" : "Live-Link UE5")) {
                     if (live_link.is_running()) {
@@ -964,7 +1178,23 @@ int main(int argc, char** argv) {
                     needs_preview = true;
                 }
                 ImGui::SameLine();
-                ImGui::TextDisabled(tool_3d_mode == 0 ? "(Right-drag: orbit, Scroll: zoom)" : "(Left-click 3D terrain to edit!)");
+                ImGui::SetNextItemWidth(110.0f);
+                if (ImGui::SliderFloat("Section (m)", &section_height_3d, 0.0f, 80.0f, section_height_3d > 0.0f ? "%.1f" : "off")) {
+                    needs_preview = true;
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Hides everything above this height, counted from the ground floor of the building nearest to the middle of the view, and shows the rooms inside the buildings");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(80.0f);
+                if (ImGui::SliderFloat("Wind", &wind_strength_3d, 0.0f, 2.0f, "%.2f")) needs_preview = true;
+                if (wind_strength_3d > 0.0f) {
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(80.0f);
+                    if (ImGui::SliderFloat("Direction", &wind_direction_3d, 0.0f, 360.0f, "%.0f deg")) needs_preview = true;
+                    ImGui::SameLine();
+                    ImGui::Checkbox("Animate", &animate_wind);
+                }
+                ImGui::SameLine();
+                ImGui::TextDisabled(tool_3d_mode == 0 ? "(Right-drag: orbit, Middle-drag: move, Scroll: zoom)" : "(Left-drag on the terrain to edit)");
             } else {
                 static const char* kVizLabels[] = {"Shaded", "Height", "Slope", "Flow", "Curvature"};
                 int cur_viz = static_cast<int>(viz_mode);
@@ -985,9 +1215,10 @@ int main(int argc, char** argv) {
                 }
             }
             ImGui::Separator();
-            if (preview_tex.descriptor != VK_NULL_HANDLE) {
+            const auto& picture = slots[front];
+            if (picture.descriptor != VK_NULL_HANDLE) {
                 const ImVec2 avail = ImGui::GetContentRegionAvail();
-                const float aspect = preview_tex.height > 0 ? static_cast<float>(preview_tex.width) / static_cast<float>(preview_tex.height) : 1.0f;
+                const float aspect = picture.height > 0 ? static_cast<float>(picture.width) / static_cast<float>(picture.height) : 1.0f;
                 float draw_w = std::max(64.0f, avail.x);
                 float draw_h = draw_w / aspect;
                 if (draw_h > avail.y) {
@@ -995,106 +1226,185 @@ int main(int argc, char** argv) {
                     draw_w = draw_h * aspect;
                 }
                 const ImVec2 img_min = ImGui::GetCursorScreenPos();
-                ImGui::Image(reinterpret_cast<ImTextureID>(preview_tex.descriptor), ImVec2(draw_w, draw_h));
+                const ImVec2 img_max(img_min.x + draw_w, img_min.y + draw_h);
+                // A button, so that dragging paints or orbits instead of moving the window.
+                ImGui::InvisibleButton("picture", ImVec2(draw_w, draw_h), ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
+                ImGui::GetWindowDrawList()->AddImage(reinterpret_cast<ImTextureID>(picture.descriptor), img_min, img_max);
                 if (!view_3d && brush_paint_mode && ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                     const ImVec2 mp = ImGui::GetIO().MousePos;
                     const float u = std::clamp((mp.x - img_min.x) / std::max(1.0f, draw_w), 0.0f, 1.0f);
                     const float v = std::clamp((mp.y - img_min.y) / std::max(1.0f, draw_h), 0.0f, 1.0f);
-                    // Append non-destructive brush stroke to output override.paint_mask node (creating one if needed)
-                    auto out_id = session.graph().output_node();
-                    auto* onode = session.graph().find_node(out_id);
-                    if (!onode || onode->type != "override.paint_mask") {
-                        const auto np = session.graph().add_node("override.paint_mask", session.registry(), "ArtistSculpt", 1040.0f, 120.0f);
-                        if (out_id != 0) session.graph().connect(out_id, 0, np, 0);
-                        session.graph().set_output_node(np);
-                        onode = session.graph().find_node(np);
-                    }
-                    if (onode) {
-                        nlohmann::json arr = nlohmann::json::array();
-                        try { arr = nlohmann::json::parse(sx::graph::param_str(*onode, "strokes_json", "[]")); } catch (...) {}
-                        if (!arr.is_array()) arr = nlohmann::json::array();
-                        arr.push_back({{"u", u}, {"v", v}, {"radius", brush_radius}, {"value", 1.0f}, {"height_delta", brush_height_delta}});
-                        session.graph().set_param(onode->id, "strokes_json", arr.dump());
-                        needs_cook = true;
+                    // Non-destructive strokes, kept by an override.paint_mask node after the output.
+                    const auto id = sx::studio::ensure_edit_node(session.graph(), session.registry(), "override.paint_mask", "ArtistSculpt");
+                    if (sx::studio::append_to_json_list(session.graph(), id, "strokes_json",
+                                                        {{"u", u}, {"v", v}, {"radius", brush_radius}, {"value", 1.0f}, {"height_delta", brush_height_delta}})) {
+                        edited();
                     }
                 }
-                if (view_3d && ImGui::IsItemHovered()) {
-                    if (tool_3d_mode > 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && last_cook.output.heightfield) {
-                        // Interactive 3D Viewport Raycast onto terrain horizontal plane!
-                        const ImVec2 mp = ImGui::GetIO().MousePos;
-                        const float ndc_x = ((mp.x - img_min.x) / std::max(1.0f, draw_w)) * 2.0f - 1.0f;
-                        const float ndc_y = 1.0f - ((mp.y - img_min.y) / std::max(1.0f, draw_h)) * 2.0f;
-                        const float cy = std::cos(camera3d.yaw_rad), sy = std::sin(camera3d.yaw_rad);
-                        const float cp = std::cos(camera3d.pitch_rad), sp = std::sin(camera3d.pitch_rad);
-                        const sx::Vec3f eye{
-                            camera3d.target.x + camera3d.distance * cp * sy,
-                            camera3d.target.y + camera3d.distance * sp,
-                            camera3d.target.z + camera3d.distance * cp * cy,
-                        };
-                        const sx::Vec3f fwd = sx::normalize(camera3d.target - eye);
-                        const sx::Vec3f right = sx::normalize({-fwd.z, 0.0f, fwd.x});
-                        const sx::Vec3f up{
-                            right.y * fwd.z - right.z * fwd.y,
-                            right.z * fwd.x - right.x * fwd.z,
-                            right.x * fwd.y - right.y * fwd.x,
-                        };
-                        const float tan_half = std::tan(camera3d.fov_deg * 0.5f * 3.14159265f / 180.0f);
-                        const sx::Vec3f ray = sx::normalize(fwd + right * (ndc_x * aspect * tan_half) + up * (ndc_y * tan_half));
-                        if (std::abs(ray.y) > 1e-4f) {
-                            const float t_hit = (camera3d.target.y - eye.y) / ray.y;
-                            if (t_hit > 0.0f) {
-                                const auto& hf = *last_cook.output.heightfield;
-                                const float wx = std::clamp(eye.x + ray.x * t_hit, 12.0f, hf.world_size_x - 12.0f);
-                                const float wz = std::clamp(eye.z + ray.z * t_hit, 12.0f, hf.world_size_z - 12.0f);
-                                const auto out_id = session.graph().output_node();
-                                auto* onode = session.graph().find_node(out_id);
-                                if (tool_3d_mode == 5) {
-                                    if (!onode || onode->type != "edit.draw_road_spline") {
-                                        const auto ns = session.graph().add_node("edit.draw_road_spline", session.registry(), "UserRoadSpline", 1120.0f, 120.0f);
-                                        if (out_id != 0) session.graph().connect(out_id, 0, ns, 0);
-                                        session.graph().set_output_node(ns);
-                                        onode = session.graph().find_node(ns);
-                                    }
-                                    if (onode) {
-                                        nlohmann::json pts = nlohmann::json::array();
-                                        try { pts = nlohmann::json::parse(sx::graph::param_str(*onode, "points_json", "[]")); } catch (...) {}
-                                        pts.push_back({{"x", wx}, {"z", wz}});
-                                        session.graph().set_param(onode->id, "points_json", pts.dump());
-                                        needs_cook = true;
-                                    }
-                                } else {
-                                    static const char* kZoneNames[] = {"", "Park", "Downtown", "Water", "Raise"};
-                                    if (!onode || onode->type != "edit.paint_zone_mask") {
-                                        const auto np = session.graph().add_node("edit.paint_zone_mask", session.registry(), "ZoneBrushEdit", 1120.0f, 120.0f);
-                                        if (out_id != 0) session.graph().connect(out_id, 0, np, 0);
-                                        session.graph().set_output_node(np);
-                                        onode = session.graph().find_node(np);
-                                    }
-                                    if (onode) {
-                                        nlohmann::json arr = nlohmann::json::array();
-                                        try { arr = nlohmann::json::parse(sx::graph::param_str(*onode, "strokes_json", "[]")); } catch (...) {}
-                                        arr.push_back({{"x", wx}, {"z", wz}, {"radius", tool_3d_radius}, {"zone", kZoneNames[tool_3d_mode]}, {"strength", 1.0f}});
-                                        session.graph().set_param(onode->id, "strokes_json", arr.dump());
-                                        needs_cook = true;
-                                    }
-                                }
+                const bool hovered = ImGui::IsItemHovered(), held = ImGui::IsItemActive();
+                if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) last_stroke.reset();
+                if (view_3d && tool_3d_mode > 0 && (hovered || held)) {
+                    const auto basis = sx::studio::camera_basis(camera3d);
+                    const auto to_screen = [&](const sx::Vec3f& p) -> std::optional<ImVec2> {
+                        const auto uv = sx::studio::project(basis, p, aspect);
+                        if (!uv) return std::nullopt;
+                        return ImVec2(img_min.x + uv->x * draw_w, img_min.y + uv->y * draw_h);
+                    };
+                    const auto ring = [&](float x, float z, float radius, ImU32 color, float thickness) {
+                        std::vector<ImVec2> line;
+                        for (int i = 0; i <= 40; ++i) {
+                            const float a = static_cast<float>(i) * 6.2831853f / 40.0f;
+                            const float px = std::clamp(x + std::cos(a) * radius, 0.0f, terrain_heights.size_x);
+                            const float pz = std::clamp(z + std::sin(a) * radius, 0.0f, terrain_heights.size_z);
+                            if (const auto s = to_screen({px, terrain_heights.at(px, pz) + 0.5f, pz})) line.push_back(*s);
+                        }
+                        ImGui::GetWindowDrawList()->AddPolyline(line.data(), static_cast<int>(line.size()), color, 0, thickness);
+                    };
+                    const ImVec2 mp = io.MousePos;
+                    const auto ray = sx::studio::pixel_ray(basis, (mp.x - img_min.x) / draw_w, (mp.y - img_min.y) / draw_h, aspect);
+                    const auto hit = sx::studio::pick_terrain(terrain_heights, ray);
+                    ImGui::PushClipRect(img_min, img_max, true);
+                    if (tool_3d_mode != kRoadTool && !terrain_heights.empty()) {
+                        const auto* output = session.graph().find_node(session.graph().output_node());
+                        const std::string text = output && output->type == "edit.paint_zone_mask" ? sx::graph::param_str(*output, "strokes_json", "[]") : "[]";
+                        if (text != paint_text) {
+                            paint_text = text;
+                            paint_strokes = nlohmann::json::parse(text, nullptr, false);
+                            if (!paint_strokes.is_array()) paint_strokes = nlohmann::json::array();
+                        }
+                        const std::size_t first = paint_strokes.size() > 300 ? paint_strokes.size() - 300 : 0;
+                        for (std::size_t i = first; i < paint_strokes.size(); ++i) {
+                            const auto& s = paint_strokes[i];
+                            const auto number = [&](const char* key) { return s.is_object() && s.contains(key) && s[key].is_number() ? s[key].get<float>() : 0.0f; };
+                            const std::string zone = s.is_object() && s.contains("zone") && s["zone"].is_string() ? s["zone"].get<std::string>() : std::string{};
+                            ring(number("x"), number("z"), number("radius"), (zone_color(zone) & 0x00FFFFFFu) | 0x90000000u, 1.5f);
+                        }
+                    }
+                    if (hit) ring(hit->x, hit->z, tool_3d_mode == kRoadTool ? 4.0f : tool_3d_radius, kTools[tool_3d_mode].color, 2.5f);
+                    ImGui::PopClipRect();
+
+                    if (hit && held && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                        const float wx = std::clamp(hit->x, 12.0f, std::max(12.0f, terrain_heights.size_x - 12.0f));
+                        const float wz = std::clamp(hit->z, 12.0f, std::max(12.0f, terrain_heights.size_z - 12.0f));
+                        if (tool_3d_mode == kRoadTool) {
+                            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                                const auto id = sx::studio::ensure_edit_node(session.graph(), session.registry(), "edit.draw_road_spline", "UserRoadSpline");
+                                if (sx::studio::append_to_json_list(session.graph(), id, "points_json", {{"x", wx}, {"z", wz}})) edited();
+                            }
+                        } else if (!last_stroke || std::hypot(wx - last_stroke->x, wz - last_stroke->z) > tool_3d_radius * 0.4f) {
+                            const auto id = sx::studio::ensure_edit_node(session.graph(), session.registry(), "edit.paint_zone_mask", "ZoneBrushEdit");
+                            if (sx::studio::append_to_json_list(session.graph(), id, "strokes_json",
+                                                                {{"x", wx}, {"z", wz}, {"radius", tool_3d_radius},
+                                                                 {"zone", kTools[tool_3d_mode].zone}, {"strength", tool_3d_strength}})) {
+                                last_stroke = sx::Vec3f{wx, 0.0f, wz};
+                                edited();
                             }
                         }
                     }
-                    if (ImGui::IsMouseDragging(ImGuiMouseButton_Right)) {
-                        const ImVec2 d = ImGui::GetIO().MouseDelta;
-                        camera3d.yaw_rad -= d.x * 0.008f;
-                        camera3d.pitch_rad = std::clamp(camera3d.pitch_rad + d.y * 0.008f, 0.08f, 1.48f);
-                        needs_preview = true;
+                }
+                if (view_3d && held && ImGui::IsMouseDragging(ImGuiMouseButton_Right)) {
+                    const ImVec2 d = io.MouseDelta;
+                    camera3d.yaw_rad -= d.x * 0.008f;
+                    camera3d.pitch_rad = std::clamp(camera3d.pitch_rad + d.y * 0.008f, 0.08f, 1.48f);
+                    needs_preview = true;
+                }
+                if (view_3d && held && ImGui::IsMouseDragging(ImGuiMouseButton_Middle)) {
+                    // The ground follows the pointer.
+                    const auto basis = sx::studio::camera_basis(camera3d);
+                    const float metres = 2.0f * camera3d.distance * std::tan(camera3d.fov_deg * 0.00872665f) / draw_h;
+                    const float flat = std::max(1e-3f, std::hypot(basis.forward.x, basis.forward.z));
+                    const float across = -io.MouseDelta.x * metres, along = io.MouseDelta.y * metres / std::max(0.2f, std::sin(camera3d.pitch_rad));
+                    auto& target = camera3d.target;
+                    target.x += basis.right.x * across + basis.forward.x / flat * along;
+                    target.z += basis.right.z * across + basis.forward.z / flat * along;
+                    if (!terrain_heights.empty()) {
+                        target.x = std::clamp(target.x, 0.0f, terrain_heights.size_x);
+                        target.z = std::clamp(target.z, 0.0f, terrain_heights.size_z);
+                        target.y = terrain_heights.at(target.x, target.z);
                     }
-                    const float wheel = ImGui::GetIO().MouseWheel;
-                    if (std::abs(wheel) > 1e-4f) {
-                        camera3d.distance = std::clamp(camera3d.distance * (wheel > 0.0f ? 0.88f : 1.14f), 5.0f, 5000.0f);
-                        needs_preview = true;
-                    }
+                    needs_preview = true;
+                }
+                if (view_3d && hovered && std::abs(io.MouseWheel) > 1e-4f) {
+                    camera3d.distance = std::clamp(camera3d.distance * (io.MouseWheel > 0.0f ? 0.88f : 1.14f), 5.0f, 5000.0f);
+                    needs_preview = true;
                 }
             } else {
                 ImGui::TextUnformatted("No preview texture yet.");
+            }
+        }
+        ImGui::End();
+
+        if (ImGui::Begin("Paint")) {
+            for (int i = 0; i <= kRoadTool; ++i) {
+                if (i % 3 != 0) ImGui::SameLine(static_cast<float>(i % 3) * 120.0f);
+                if (kTools[i].color != 0) {
+                    ImGui::PushStyleColor(ImGuiCol_CheckMark, kTools[i].color);
+                    ImGui::PushStyleColor(ImGuiCol_Text, kTools[i].color);
+                }
+                if (ImGui::RadioButton(kTools[i].label, tool_3d_mode == i)) tool_3d_mode = i;
+                if (kTools[i].color != 0) ImGui::PopStyleColor(2);
+            }
+            ImGui::Separator();
+            const bool brush = tool_3d_mode > 0 && tool_3d_mode != kRoadTool;
+            ImGui::BeginDisabled(!brush);
+            ImGui::SliderFloat("Radius (m)", &tool_3d_radius, 4.0f, 300.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+            ImGui::SliderFloat("Strength", &tool_3d_strength, 0.05f, 1.0f, "%.2f");
+            ImGui::EndDisabled();
+            const auto* output = session.graph().find_node(session.graph().output_node());
+            const char* list = !output ? nullptr : output->type == "edit.paint_zone_mask" ? "strokes_json"
+                                                 : output->type == "edit.draw_road_spline" ? "points_json" : nullptr;
+            const std::size_t count = list ? sx::studio::json_list(session.graph(), output->id, list).size() : 0u;
+            ImGui::Text("%zu %s", count, list && *list == 'p' ? "road points" : "strokes");
+            ImGui::BeginDisabled(count == 0);
+            if (ImGui::Button("Remove last") && sx::studio::pop_from_json_list(session.graph(), output->id, list, 1)) edited();
+            ImGui::SameLine();
+            if (ImGui::Button("Clear") && sx::studio::pop_from_json_list(session.graph(), output->id, list, count)) edited();
+            ImGui::EndDisabled();
+            if (!view_3d) ImGui::TextDisabled("Enable 3D Perspective to paint.");
+            else if (terrain_heights.empty()) ImGui::TextDisabled("The output has no terrain to paint on.");
+        }
+        ImGui::End();
+
+        if (ImGui::Begin("Destruction Timeline")) {
+            if (timeline_frames < 2) {
+                ImGui::TextDisabled("The output has no baked destruction (add physics.fracture_and_destroy).");
+            } else {
+                const auto& destruction = *last_cook.output.destruction;
+                const float dt = destruction.dt > 0.0f ? destruction.dt : 1.0f / 60.0f;
+                const int last = static_cast<int>(timeline_frames) - 1;
+                const int before = timeline_frame;
+                if (ImGui::Button(timeline_play ? "Pause" : "Play")) {
+                    timeline_play = !timeline_play;
+                    if (timeline_play && timeline_frame == last) timeline_frame = 0;
+                    timeline_time = static_cast<float>(timeline_frame) * dt;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("|<")) { timeline_frame = 0; timeline_play = false; }
+                ImGui::SameLine();
+                if (ImGui::Button("<")) { timeline_frame = std::max(0, timeline_frame - 1); timeline_play = false; }
+                ImGui::SameLine();
+                if (ImGui::Button(">")) { timeline_frame = std::min(last, timeline_frame + 1); timeline_play = false; }
+                ImGui::SameLine();
+                if (ImGui::Button(">|")) { timeline_frame = last; timeline_play = false; }
+                ImGui::SameLine();
+                ImGui::Checkbox("Loop", &timeline_loop);
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(90.0f);
+                ImGui::SliderFloat("Speed", &timeline_speed, 0.1f, 2.0f, "%.1fx");
+                ImGui::SetNextItemWidth(-1.0f);
+                if (ImGui::SliderInt("##frame", &timeline_frame, 0, last, "frame %d")) timeline_play = false;
+                timeline_frame = std::clamp(timeline_frame, 0, last);
+                if (timeline_play) {
+                    timeline_time += io.DeltaTime * timeline_speed;
+                    if (timeline_time > static_cast<float>(last) * dt) {
+                        timeline_play = timeline_loop;
+                        timeline_time = timeline_loop ? 0.0f : static_cast<float>(last) * dt;
+                    }
+                    timeline_frame = std::clamp(static_cast<int>(timeline_time / dt), 0, last);
+                }
+                ImGui::Text("%.2f s / %.2f s | %zu pieces | %zu events", static_cast<double>(timeline_frame) * dt,
+                            static_cast<double>(last) * dt, destruction.pieces.size(), destruction.events.size());
+                if (timeline_frame != before) needs_preview = true;
             }
         }
         ImGui::End();
@@ -1108,47 +1418,41 @@ int main(int argc, char** argv) {
                 ImGui::Text("Node #%llu (%s)", static_cast<unsigned long long>(node->id), node->type.c_str());
                 if (ImGui::Button("Set As Output")) {
                     session.graph().set_output_node(node->id);
-                    needs_cook = true;
+                    edited();
+                }
+                for (const auto& link : std::vector(session.graph().links())) {
+                    if (link.to_node != node->id) continue;
+                    ImGui::PushID(static_cast<int>(link.to_port));
+                    ImGui::Text("in%u <- #%llu", link.to_port, static_cast<unsigned long long>(link.from_node));
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Disconnect") && session.graph().disconnect(link.to_node, link.to_port)) edited();
+                    ImGui::PopID();
                 }
                 ImGui::Separator();
+                ImGui::PushID(static_cast<int>(node->id));
 
                 for (auto& [pname, pval] : node->params) {
                     if (auto* iv = std::get_if<int64_t>(&pval)) {
-                        int tmp = static_cast<int>(*iv);
-                        if (ImGui::DragInt(pname.c_str(), &tmp, 1.0f)) {
-                            *iv = static_cast<int64_t>(tmp);
-                            needs_cook = true;
-                        }
+                        if (ImGui::DragScalar(pname.c_str(), ImGuiDataType_S64, iv, 0.2f)) edited();
                     } else if (auto* dv = std::get_if<double>(&pval)) {
-                        float tmp = static_cast<float>(*dv);
-                        if (ImGui::DragFloat(pname.c_str(), &tmp, 0.05f)) {
-                            *dv = static_cast<double>(tmp);
-                            needs_cook = true;
-                        }
+                        if (ImGui::DragScalar(pname.c_str(), ImGuiDataType_Double, dv, std::max(0.05f, static_cast<float>(std::abs(*dv)) * 0.002f), nullptr, nullptr, "%.6g")) edited();
                     } else if (auto* bv = std::get_if<bool>(&pval)) {
-                        if (ImGui::Checkbox(pname.c_str(), bv)) {
-                            needs_cook = true;
-                        }
+                        if (ImGui::Checkbox(pname.c_str(), bv)) edited();
                     } else if (auto* sv = std::get_if<std::string>(&pval)) {
-                        char buf[4096];
-                        std::snprintf(buf, sizeof(buf), "%s", sv->c_str());
-                        if (sv->find('\n') != std::string::npos || pname == "code") {
-                            if (ImGui::InputTextMultiline(pname.c_str(), buf, sizeof(buf), ImVec2(-1, 220))) {
-                                *sv = buf;
-                                needs_cook = true;
-                            }
-                        } else if (ImGui::InputText(pname.c_str(), buf, sizeof(buf))) {
-                            *sv = buf;
-                            needs_cook = true;
-                        }
+                        // Half-typed text is not worth a cook: it starts when the field is left.
+                        if (input_text(pname.c_str(), *sv, sv->find('\n') != std::string::npos || pname == "code")) edited(false);
+                        if (ImGui::IsItemDeactivatedAfterEdit()) edited();
                     }
                 }
+                ImGui::PopID();
             }
         }
         ImGui::End();
 
         // 4. Wrangle Code Editor (CyUI::CodeEditor for Slang GPU & Python Wrangle)
+        wrangle_focused = false;
         if (ImGui::Begin("Wrangle Code Editor (Slang / Python)")) {
+            wrangle_focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows);
             sx::graph::NodeId sel_id = node_state.selection.empty()
                                            ? session.graph().output_node()
                                            : static_cast<sx::graph::NodeId>(node_state.selection.front());
@@ -1161,8 +1465,7 @@ int main(int argc, char** argv) {
                 if (cur_out != 0) session.graph().connect(cur_out, 0, nw, 0);
                 session.graph().set_output_node(nw);
                 node_state.selection = {static_cast<cyui::ItemId>(nw)};
-                wrangle_loaded_node = 0;
-                needs_cook = true;
+                edited();
             }
             ImGui::SameLine();
             if (ImGui::Button("+ Add Python Wrangle")) {
@@ -1171,23 +1474,33 @@ int main(int argc, char** argv) {
                 if (cur_out != 0) session.graph().connect(cur_out, 0, nw, 0);
                 session.graph().set_output_node(nw);
                 node_state.selection = {static_cast<cyui::ItemId>(nw)};
-                wrangle_loaded_node = 0;
-                needs_cook = true;
+                edited();
             }
 
             if (is_wrangle) {
                 auto* code_str = std::get_if<std::string>(&sel_node->params.at("code"));
-                if (code_str && wrangle_loaded_node != sel_node->id) {
+                // Another node, or the code of this one changed elsewhere (undo, inspector, console).
+                if (code_str && (wrangle_loaded_node != sel_node->id || *code_str != wrangle_base)) {
+                    if (wrangle_loaded_node != sel_node->id) store_wrangle_draft();
+                    else wrangle_drafts.erase(sel_node->id);
                     wrangle_editor.setLanguageForPath(sel_node->type == "python.wrangle" ? "wrangle.py" : "wrangle.hlsl");
                     wrangle_editor.setText(*code_str, true);
                     wrangle_loaded_node = sel_node->id;
+                    wrangle_base = *code_str;
+                    wrangle_base_text = wrangle_editor.text();
+                    if (const auto draft = wrangle_drafts.find(sel_node->id); draft != wrangle_drafts.end()) {
+                        wrangle_editor.setText(draft->second);
+                        wrangle_drafts.erase(draft);
+                    }
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("Apply & Cook")) {
-                    if (code_str) {
-                        *code_str = wrangle_editor.text();
-                        needs_cook = true;
-                    }
+                if (ImGui::Button("Apply & Cook") && code_str) {
+                    *code_str = wrangle_base = wrangle_base_text = wrangle_editor.text();
+                    edited();
+                }
+                if (wrangle_editor.text() != wrangle_base_text) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("(not applied)");
                 }
                 ImGui::Separator();
                 wrangle_editor.draw("seedxel_wrangle_ed", ImGui::GetContentRegionAvail());
@@ -1222,8 +1535,7 @@ int main(int argc, char** argv) {
                 session.graph() = sx::graph::Graph{};
                 const auto n_tr = session.graph().add_node("ai.train_cynnl_surrogate", session.registry(), "CyNNLTrainer", 120.0f, 120.0f);
                 session.graph().set_output_node(n_tr);
-                camera_auto_frame = true;
-                needs_cook = true;
+                new_document();
             }
             if (last_cook.output.neural_report && !last_cook.output.neural_report->train_loss_history.empty()) {
                 const auto& nr = *last_cook.output.neural_report;
@@ -1319,43 +1631,11 @@ int main(int argc, char** argv) {
                     show_file_picker = false;
                 } else if (fpres.accepted && !fpres.paths.empty()) {
                     const std::string chosen = fpres.paths.front();
-                    if (file_picker_save_mode) {
-                        std::ofstream out(chosen);
-                        if (out) {
-                            out << session.graph().to_json().dump(2) << '\n';
-                            out.close();
-                            if (out) {
-                                saved_graph = session.graph().to_json();
-                                status_message = "Saved graph -> " + chosen;
-                            } else status_message = "Save failed: " + chosen;
-                        } else {
-                            status_message = "Save failed: " + chosen;
-                        }
-                    } else {
-                        std::ifstream in(chosen);
-                        if (in) {
-                            try {
-                                nlohmann::json j;
-                                in >> j;
-                                sx::graph::Graph loaded;
-                                std::string lerr;
-                                if (sx::graph::Graph::from_json(j, session.registry(), loaded, &lerr)) {
-                                    session.graph() = std::move(loaded);
-                                    history.reset(session.graph());
-                                    camera_auto_frame = true;
-                                    needs_cook = true;
-                                    saved_graph = session.graph().to_json();
-                                    status_message = "Loaded graph <- " + chosen;
-                                } else {
-                                    status_message = "Load error: " + lerr;
-                                }
-                            } catch (const std::exception& e) {
-                                status_message = std::string("Invalid JSON: ") + e.what();
-                            }
-                        }
-                    }
                     show_file_picker = false;
+                    if (!file_picker_save_mode) open_document(chosen);
+                    else if (save_document(chosen) && after_save) std::exchange(after_save, nullptr)();
                 }
+                if (!show_file_picker) after_save = nullptr;
             }
             ImGui::End();
         }
@@ -1377,12 +1657,13 @@ int main(int argc, char** argv) {
             if (ImGui::SmallButton("Help")) run_copilot("help");
 
             ImGui::SetNextItemWidth(std::max(120.0f, ImGui::GetContentRegionAvail().x - 70.0f));
-            const bool enter = ImGui::InputText("##copilot_cmd", copilot_input, sizeof(copilot_input),
-                                                ImGuiInputTextFlags_EnterReturnsTrue);
+            const bool enter = ImGui::InputText("##copilot_cmd", copilot_input.data(), copilot_input.capacity() + 1,
+                                                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackResize,
+                                                grow_string, &copilot_input);
             ImGui::SameLine();
             if (ImGui::Button("Run") || enter) {
                 run_copilot(copilot_input);
-                copilot_input[0] = '\0';
+                copilot_input.clear();
             }
             ImGui::Separator();
             cyui::TerminalOptions topts;
@@ -1391,69 +1672,101 @@ int main(int argc, char** argv) {
         }
         ImGui::End();
 
+        if (std::exchange(open_unsaved_prompt, false)) ImGui::OpenPopup("Unsaved changes");
+        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        if (ImGui::BeginPopupModal("Unsaved changes", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("The graph has changes that are not saved.");
+            if (wrangle_has_draft()) ImGui::TextUnformatted("The wrangle editor holds code that is not applied. Saving applies it.");
+            ImGui::Separator();
+            if (ImGui::Button("Save")) {
+                ImGui::CloseCurrentPopup();
+                after_save = std::exchange(after_prompt, nullptr);
+                save_or_ask();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Do not save")) {
+                ImGui::CloseCurrentPopup();
+                if (after_prompt) std::exchange(after_prompt, nullptr)();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+                ImGui::CloseCurrentPopup();
+                after_prompt = nullptr;
+            }
+            ImGui::EndPopup();
+        }
+
         ImGui::Render();
         ImDrawData* draw_data = ImGui::GetDrawData();
 
-        // Render frame to swapchain
-        VkSemaphore image_acquired = wd.FrameSemaphores[wd.SemaphoreIndex].ImageAcquiredSemaphore;
+        // Render the frame into the acquired swapchain image
+        const auto& vk = device->vk;
+        VkSemaphore acquired_semaphore = wd.FrameSemaphores[wd.SemaphoreIndex].ImageAcquiredSemaphore;
         VkSemaphore render_complete = wd.FrameSemaphores[wd.SemaphoreIndex].RenderCompleteSemaphore;
-        VkResult err = vkAcquireNextImageKHR(
-            session.gpu().device(), wd.Swapchain, UINT64_MAX, image_acquired, VK_NULL_HANDLE, &wd.FrameIndex);
-        if (err == VK_ERROR_OUT_OF_DATE_KHR || err == VK_SUBOPTIMAL_KHR) {
-            rebuild_swapchain = true;
-            continue;
-        }
-
         ImGui_ImplVulkanH_Frame* fd = &wd.Frames[wd.FrameIndex];
-        vkWaitForFences(session.gpu().device(), 1, &fd->Fence, VK_TRUE, UINT64_MAX);
-        vkResetFences(session.gpu().device(), 1, &fd->Fence);
-        vkResetCommandPool(session.gpu().device(), fd->CommandPool, 0);
-
+        std::string gpu_error;
         VkCommandBufferBeginInfo bi{};
         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(fd->CommandBuffer, &bi);
-
-        VkClearValue clear{};
-        clear.color = {{0.10f, 0.11f, 0.13f, 1.0f}};
-        VkRenderPassBeginInfo rpbi{};
-        rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-        rpbi.renderPass = wd.RenderPass;
-        rpbi.framebuffer = fd->Framebuffer;
-        rpbi.renderArea.extent = {static_cast<uint32_t>(wd.Width), static_cast<uint32_t>(wd.Height)};
-        rpbi.clearValueCount = 1;
-        rpbi.pClearValues = &clear;
-        vkCmdBeginRenderPass(fd->CommandBuffer, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-
-        ImGui_ImplVulkan_RenderDrawData(draw_data, fd->CommandBuffer);
-
-        vkCmdEndRenderPass(fd->CommandBuffer);
-        vkEndCommandBuffer(fd->CommandBuffer);
-
-        VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        VkSubmitInfo si{};
-        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        si.waitSemaphoreCount = 1;
-        si.pWaitSemaphores = &image_acquired;
-        si.pWaitDstStageMask = &wait_stage;
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &fd->CommandBuffer;
-        si.signalSemaphoreCount = 1;
-        si.pSignalSemaphores = &render_complete;
-        vkQueueSubmit(session.gpu().graphics_queue(), 1, &si, fd->Fence);
-
-        VkPresentInfoKHR pi{};
-        pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-        pi.waitSemaphoreCount = 1;
-        pi.pWaitSemaphores = &render_complete;
-        pi.swapchainCount = 1;
-        pi.pSwapchains = &wd.Swapchain;
-        pi.pImageIndices = &wd.FrameIndex;
-        err = vkQueuePresentKHR(session.gpu().graphics_queue(), &pi);
-        if (err == VK_ERROR_OUT_OF_DATE_KHR || err == VK_SUBOPTIMAL_KHR) {
-            rebuild_swapchain = true;
+        bool frame_ok = device->check(vk.vkWaitForFences(device->device, 1, &fd->Fence, VK_TRUE, UINT64_MAX), "vkWaitForFences", &gpu_error) &&
+                        device->check(vk.vkResetFences(device->device, 1, &fd->Fence), "vkResetFences", &gpu_error) &&
+                        device->check(vk.vkResetCommandPool(device->device, fd->CommandPool, 0), "vkResetCommandPool", &gpu_error) &&
+                        device->check(vk.vkBeginCommandBuffer(fd->CommandBuffer, &bi), "vkBeginCommandBuffer", &gpu_error);
+        if (frame_ok) {
+            VkClearValue clear{};
+            clear.color = {{0.10f, 0.11f, 0.13f, 1.0f}};
+            VkRenderPassBeginInfo rpbi{};
+            rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            rpbi.renderPass = wd.RenderPass;
+            rpbi.framebuffer = fd->Framebuffer;
+            rpbi.renderArea.extent = {static_cast<uint32_t>(wd.Width), static_cast<uint32_t>(wd.Height)};
+            rpbi.clearValueCount = 1;
+            rpbi.pClearValues = &clear;
+            vk.vkCmdBeginRenderPass(fd->CommandBuffer, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+            {
+                // Dear ImGui may also create and upload its font textures here.
+                std::lock_guard queue(device->queue_mutex());
+                ImGui_ImplVulkan_RenderDrawData(draw_data, fd->CommandBuffer);
+            }
+            volk.unlock();
+            vk.vkCmdEndRenderPass(fd->CommandBuffer);
+            frame_ok = device->check(vk.vkEndCommandBuffer(fd->CommandBuffer), "vkEndCommandBuffer", &gpu_error) &&
+                       device->check(g_imgui_error, "Dear ImGui rendering", &gpu_error);
         }
-        if (err == VK_SUCCESS && last_cook.ok) {
+        VkResult presented = VK_SUCCESS;
+        if (frame_ok) {
+            VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.waitSemaphoreCount = 1;
+            si.pWaitSemaphores = &acquired_semaphore;
+            si.pWaitDstStageMask = &wait_stage;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &fd->CommandBuffer;
+            si.signalSemaphoreCount = 1;
+            si.pSignalSemaphores = &render_complete;
+            VkPresentInfoKHR pi{};
+            pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+            pi.waitSemaphoreCount = 1;
+            pi.pWaitSemaphores = &render_complete;
+            pi.swapchainCount = 1;
+            pi.pSwapchains = &wd.Swapchain;
+            pi.pImageIndices = &wd.FrameIndex;
+            std::lock_guard queue(device->queue_mutex());
+            frame_ok = device->check(vk.vkQueueSubmit(device->queue, 1, &si, fd->Fence), "vkQueueSubmit", &gpu_error);
+            if (frame_ok) presented = queue_present(device->queue, &pi);
+        }
+        if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR) {
+            rebuild_swapchain = true;
+        } else if (frame_ok) {
+            frame_ok = device->check(presented, "vkQueuePresentKHR", &gpu_error);
+        }
+        if (!frame_ok) {
+            gpu_is_gone(gpu_error);
+            break;
+        }
+        image_acquired = false;
+        if (presented == VK_SUCCESS && last_cook.ok) {
             installation.first_frame();
             if (request_update && !installation.busy()) {
                 request_update = false;
@@ -1463,12 +1776,16 @@ int main(int argc, char** argv) {
         wd.SemaphoreIndex = (wd.SemaphoreIndex + 1) % wd.SemaphoreCount;
     }
 
-    vkDeviceWaitIdle(session.gpu().device());
-    preview_tex.destroy(session.gpu().device(), session.gpu().allocator());
+    SDL_HideWindow(window);
+    worker.wait();
+    {
+        std::lock_guard queue(device->queue_mutex());
+        device->vk.vkDeviceWaitIdle(device->device);
+    }
+    for (auto& slot : slots) slot.destroy(*device);
     ImGui_ImplVulkan_Shutdown();
     ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();
-    vkDestroyCommandPool(session.gpu().device(), upload_pool, nullptr);
     ImGui_ImplVulkanH_DestroyWindow(session.gpu().instance(), session.gpu().device(), &wd, nullptr);
     SDL_DestroyWindow(window);
     return 0;

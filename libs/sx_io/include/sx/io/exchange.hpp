@@ -3,10 +3,14 @@
 #include "sx/core/geometry.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace sx::io {
+
+// Every path of this module is UTF-8, and every writer replaces its destination atomically.
 
 // Direct OpenEXR 32-bit float heightfield/mask I/O (compatible with Shaderixel 32-bit docs & Unreal).
 bool write_exr_f32(const std::string& path,
@@ -21,6 +25,7 @@ bool read_exr_f32(const std::string& path,
                   std::vector<float>& out_data,
                   std::string* error_out = nullptr);
 
+// read_exr_f32 accepts scanline and tiled files with float, half or 32-bit integer channels.
 // Reads either .exr or .pfm 32-bit float heightfield based on file extension.
 bool read_heightfield_file(const std::string& path,
                            uint32_t& out_width,
@@ -32,6 +37,20 @@ bool read_heightfield_file(const std::string& path,
 bool write_mesh_glb(const std::string& path,
                     const PolyMesh& mesh,
                     std::string* error_out = nullptr);
+
+// False, with an explanation, when the two chunks do not fit in the 32-bit sizes of the GLB container.
+bool check_glb_size(uint64_t json_bytes, uint64_t binary_bytes, std::string* error_out = nullptr);
+
+// Geometry of an instance prototype at scale 1: its own mesh, else the .glb, .obj or .fbx file of its asset_path, else a
+// light stand-in chosen from its category, name and stratum (tree, shrub, grass, rock or box).
+std::shared_ptr<const PolyMesh> instance_prototype_mesh(const InstancePrototype& prototype);
+
+// Writes `mesh` (may be null) and the instances. Every prototype is stored once, as a glTF mesh, and every instance is a
+// node that places it (position, yaw, tilt, non-uniform scale).
+bool write_instanced_glb(const std::string& path,
+                         const PolyMesh* mesh,
+                         const InstanceSet& instances,
+                         std::string* error_out = nullptr);
 
 struct GlbMaterialGroup {
     std::string name;
@@ -54,7 +73,34 @@ bool synthesize_procedural_pbr_pngs(const std::string& material_preset,
                                     std::vector<uint8_t>& out_albedo_png,
                                     std::vector<uint8_t>& out_normal_png);
 
+// A mesh stored once and drawn at many places. Every place is a plain glTF node, which all importers read.
+struct GlbPlacedMesh {
+    struct Part {
+        std::size_t material = 0; // Index of the GlbMaterialGroup that gives the material; it may have no geometry of its own
+        std::vector<Vec3f> positions, normals, colors;
+        std::vector<Vec2f> uvs;
+        std::vector<uint32_t> indices;
+    };
+    struct Place {
+        Vec3f position;
+        float rotation[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // Quaternion x, y, z, w
+        Vec3f scale{1.0f, 1.0f, 1.0f};
+    };
+    // Places of one tint, which multiplies the vertex colors. The other vertex data is shared between the tints.
+    struct Tint {
+        Vec3f color{1.0f, 1.0f, 1.0f};
+        std::vector<Place> places;
+    };
+    std::string name;
+    std::vector<Part> parts;
+    std::vector<Tint> tints;
+};
+
 // Multi-material PBR glTF 2.0 (.glb) exporter (named materials + COLOR_0 vertex colors for UE5/Blender/MeshShade).
+bool write_multi_material_glb(const std::string& path,
+                              const std::vector<GlbMaterialGroup>& groups,
+                              const std::vector<GlbPlacedMesh>& placed,
+                              std::string* error_out = nullptr);
 bool write_multi_material_glb(const std::string& path,
                               const std::vector<GlbMaterialGroup>& groups,
                               std::string* error_out = nullptr);
@@ -65,14 +111,15 @@ struct GlbSceneInfo {
     std::size_t textures = 0;
 };
 
-// Inspect the glTF JSON chunk without loading vertex or texture buffers.
+// Named materials and textures of a binary glTF file.
 bool inspect_scene_glb(const std::string& path, GlbSceneInfo& info, std::string* error_out = nullptr);
 
+// Merges every mesh of the default scene, node transforms applied, into one PolyMesh.
 bool read_mesh_glb(const std::string& path,
                    PolyMesh& out_mesh,
                    std::string* error_out = nullptr);
 
-// Wavefront OBJ (.obj) native reader & writer.
+// Wavefront OBJ (.obj) native reader & writer. Vertex colours use the common "v x y z r g b" extension.
 bool write_mesh_obj(const std::string& path,
                     const PolyMesh& mesh,
                     std::string* error_out = nullptr);
@@ -115,12 +162,13 @@ bool write_destruction_vat_pack(const std::string& output_prefix,
                                 VatExportResult* out_result = nullptr,
                                 std::string* error_out = nullptr);
 
-// Blender (.blend) headless conversion via installed Blender CLI with automatic mtime cache.
+// Blender (.blend) headless conversion with automatic cache. Uses the SEEDXEL_BLENDER executable, or blender from PATH.
 bool read_mesh_blend(const std::string& path,
                      PolyMesh& out_mesh,
                      std::string* error_out = nullptr);
 
-// Unreal Engine (.uasset / .uobject) native package header metadata inspector (zero UE install needed).
+// Unreal Engine (.uasset / .uobject) native package header metadata inspector (zero UE install needed). Reads versioned
+// packages of Unreal 4.0 to 5.9; cooked, big-endian and newer packages are refused with an explanation.
 struct UAssetHeaderInfo {
     bool valid_ue_package = false;
     bool is_ue5 = false;

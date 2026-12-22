@@ -183,7 +183,8 @@ def try_diffusers_local(req: dict) -> tuple[bool, str]:
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
         dtype = torch.float16 if device == "cuda" else torch.float32
-        pipe = AutoPipelineForText2Image.from_pretrained(model_path, torch_dtype=dtype).to(device)
+        # A graph names the model: refuse pickled weights, which can run code when loaded.
+        pipe = AutoPipelineForText2Image.from_pretrained(model_path, torch_dtype=dtype, use_safetensors=True).to(device)
         gen = torch.Generator(device=device).manual_seed(int(req.get("seed", 2026)))
         img = pipe(req.get("prompt", ""), num_inference_steps=16, width=512, height=512, generator=gen).images[0]
         img.save(req["output_texture_png"])

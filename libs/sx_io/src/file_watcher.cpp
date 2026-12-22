@@ -1,3 +1,4 @@
+#include "sx/core/paths.hpp"
 #include "sx/io/exchange.hpp"
 
 #include <filesystem>
@@ -8,7 +9,7 @@ namespace sx::io {
 std::string file_mtime_token(const std::string& path) {
     if (path.empty()) return {};
     std::error_code ec;
-    const std::filesystem::path p(path);
+    const std::filesystem::path p = path_from_utf8(path);
     if (!std::filesystem::exists(p, ec)) {
         return "missing";
     }

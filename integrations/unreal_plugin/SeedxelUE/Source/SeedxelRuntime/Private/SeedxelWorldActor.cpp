@@ -13,6 +13,15 @@ ASeedxelWorldActor::ASeedxelWorldActor()
     RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("SeedxelRoot"));
 }
 
+void ASeedxelWorldActor::AddGeneratedComponent(USceneComponent* Component, FName Tag)
+{
+    Component->ComponentTags.Add(TEXT("SeedxelGenerated"));
+    Component->ComponentTags.Add(Tag);
+    Component->SetupAttachment(RootComponent);
+    AddInstanceComponent(Component);
+    Component->RegisterComponent();
+}
+
 bool ASeedxelWorldActor::RecookOutOfProcess(FString& OutLog)
 {
     if (SeedxelCliPath.IsEmpty() || GraphFilePath.IsEmpty())

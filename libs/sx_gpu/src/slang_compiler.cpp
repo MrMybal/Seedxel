@@ -1,8 +1,10 @@
 #include "sx/gpu/slang_compiler.hpp"
 #include "sx/core/hash.hpp"
+#include "sx/core/paths.hpp"
 #include "sx/core/runtime.hpp"
 
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -16,6 +18,21 @@
 namespace sx::gpu {
 
 namespace {
+
+#ifdef _WIN32
+std::string environment_utf8(const char* name) {
+    std::wstring value(32768, L'\0');
+    const std::wstring wide_name(name, name + std::strlen(name));
+    const DWORD length = GetEnvironmentVariableW(wide_name.c_str(), value.data(), static_cast<DWORD>(value.size()));
+    value.resize(length < value.size() ? length : 0u);
+    return path_to_utf8(std::filesystem::path(value));
+}
+#else
+std::string environment_utf8(const char* name) {
+    const char* value = std::getenv(name);
+    return value ? value : "";
+}
+#endif
 
 std::string quote_arg(const std::string& arg) {
     std::string out = "\"";
@@ -53,7 +70,7 @@ bool run_process_capture(const std::string& exe,
         cmdline += quote_arg(a);
     }
 
-    STARTUPINFOA si{};
+    STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = write_pipe;
@@ -61,11 +78,11 @@ bool run_process_capture(const std::string& exe,
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
 
     PROCESS_INFORMATION pi{};
-    std::vector<char> mutable_cmd(cmdline.begin(), cmdline.end());
-    mutable_cmd.push_back('\0');
+    std::wstring wide_cmd(static_cast<std::size_t>(MultiByteToWideChar(CP_UTF8, 0, cmdline.c_str(), -1, nullptr, 0)), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, cmdline.c_str(), -1, wide_cmd.data(), static_cast<int>(wide_cmd.size()));
 
-    const BOOL created = CreateProcessA(
-        nullptr, mutable_cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    const BOOL created = CreateProcessW(
+        nullptr, wide_cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
     CloseHandle(write_pipe);
 
     if (!created) {
@@ -114,29 +131,27 @@ bool run_process_capture(const std::string& exe,
 SlangCompiler::SlangCompiler(std::string slangc_path, std::string cache_dir)
     : slangc_path_(std::move(slangc_path)), cache_dir_(std::move(cache_dir)) {
     if (slangc_path_.empty()) {
-        if (const char* env = std::getenv("SEEDXEL_SLANGC")) {
-            slangc_path_ = env;
-        } else {
-            const std::filesystem::path compiler(SEEDXEL_DEFAULT_SLANGC_PATH);
-            slangc_path_ = runtime_file(std::filesystem::path("slang/bin") / compiler.filename(), compiler).string();
+        slangc_path_ = environment_utf8("SEEDXEL_SLANGC");
+        if (slangc_path_.empty()) {
+            const auto compiler = path_from_utf8(SEEDXEL_DEFAULT_SLANGC_PATH);
+            slangc_path_ = path_to_utf8(runtime_file(std::filesystem::path("slang/bin") / compiler.filename(), compiler));
         }
     }
     if (cache_dir_.empty()) {
-        cache_dir_ = (std::filesystem::temp_directory_path() / "seedxel_slang_cache").string();
+        cache_dir_ = path_to_utf8(std::filesystem::temp_directory_path() / "seedxel_slang_cache");
     }
 }
 
 std::string SlangCompiler::default_shader_dir() {
-    if (const char* env = std::getenv("SEEDXEL_SHADER_DIR")) {
-        return env;
-    }
-    return runtime_file("shaders", SEEDXEL_DEFAULT_SHADER_DIR).string();
+    std::string directory = environment_utf8("SEEDXEL_SHADER_DIR");
+    if (!directory.empty()) return directory;
+    return path_to_utf8(runtime_file("shaders", path_from_utf8(SEEDXEL_DEFAULT_SHADER_DIR)));
 }
 
 bool SlangCompiler::load_spirv_file(const std::string& path,
                                     std::vector<uint32_t>& out_spirv,
                                     std::string* error_out) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    std::ifstream in(path_from_utf8(path), std::ios::binary | std::ios::ate);
     if (!in) {
         if (error_out) *error_out = "Cannot open SPIR-V file: " + path;
         return false;
@@ -167,14 +182,14 @@ SlangCompileResult SlangCompiler::compile_source_to_spirv(const std::string& sou
     const std::string key = hasher.finalize().to_hex();
 
     std::error_code ec;
-    const std::filesystem::path cache_root(cache_dir_);
+    const auto cache_root = path_from_utf8(cache_dir_);
     std::filesystem::create_directories(cache_root, ec);
 
     const std::filesystem::path src_path = cache_root / (key + ".slang");
     const std::filesystem::path spv_path = cache_root / (key + ".spv");
 
     if (std::filesystem::exists(spv_path, ec)) {
-        if (load_spirv_file(spv_path.string(), res.spirv)) {
+        if (load_spirv_file(path_to_utf8(spv_path), res.spirv)) {
             res.ok = true;
             res.from_cache = true;
             return res;
@@ -184,7 +199,7 @@ SlangCompileResult SlangCompiler::compile_source_to_spirv(const std::string& sou
     {
         std::ofstream out(src_path, std::ios::binary);
         if (!out) {
-            res.diagnostics = "Failed to write temporary Slang file: " + src_path.string();
+            res.diagnostics = "Failed to write temporary Slang file: " + path_to_utf8(src_path);
             return res;
         }
         out.write(source.data(), static_cast<std::streamsize>(source.size()));
@@ -193,12 +208,12 @@ SlangCompileResult SlangCompiler::compile_source_to_spirv(const std::string& sou
     int exit_code = 1;
     std::string diag;
     const std::vector<std::string> args = {
-        src_path.string(),
+        path_to_utf8(src_path),
         "-target", "spirv",
         "-profile", profile,
         "-entry", entry_point,
         "-fvk-use-entrypoint-name",
-        "-o", spv_path.string(),
+        "-o", path_to_utf8(spv_path),
     };
 
     if (!run_process_capture(slangc_path_, args, exit_code, diag)) {
@@ -212,7 +227,7 @@ SlangCompileResult SlangCompiler::compile_source_to_spirv(const std::string& sou
     }
 
     std::string load_err;
-    if (!load_spirv_file(spv_path.string(), res.spirv, &load_err)) {
+    if (!load_spirv_file(path_to_utf8(spv_path), res.spirv, &load_err)) {
         res.diagnostics += "\n" + load_err;
         return res;
     }
@@ -234,7 +249,7 @@ SlangHlslResult SlangCompiler::compile_source_to_hlsl(const std::string& source,
     const std::string key = hasher.finalize().to_hex();
 
     std::error_code ec;
-    const std::filesystem::path cache_root(cache_dir_);
+    const auto cache_root = path_from_utf8(cache_dir_);
     std::filesystem::create_directories(cache_root, ec);
 
     const std::filesystem::path src_path = cache_root / (key + ".slang");
@@ -243,7 +258,7 @@ SlangHlslResult SlangCompiler::compile_source_to_hlsl(const std::string& source,
     {
         std::ofstream out(src_path, std::ios::binary);
         if (!out) {
-            res.diagnostics = "Failed to write temporary Slang file: " + src_path.string();
+            res.diagnostics = "Failed to write temporary Slang file: " + path_to_utf8(src_path);
             return res;
         }
         out.write(source.data(), static_cast<std::streamsize>(source.size()));
@@ -252,11 +267,11 @@ SlangHlslResult SlangCompiler::compile_source_to_hlsl(const std::string& source,
     int exit_code = 1;
     std::string diag;
     const std::vector<std::string> args = {
-        src_path.string(),
+        path_to_utf8(src_path),
         "-target", "hlsl",
         "-profile", profile,
         "-entry", entry_point,
-        "-o", hlsl_path.string(),
+        "-o", path_to_utf8(hlsl_path),
     };
     if (!run_process_capture(slangc_path_, args, exit_code, diag)) {
         res.diagnostics = diag;
@@ -269,7 +284,7 @@ SlangHlslResult SlangCompiler::compile_source_to_hlsl(const std::string& source,
 
     std::ifstream in(hlsl_path);
     if (!in) {
-        res.diagnostics += "\nFailed to read generated HLSL: " + hlsl_path.string();
+        res.diagnostics += "\nFailed to read generated HLSL: " + path_to_utf8(hlsl_path);
         return res;
     }
     std::ostringstream oss;

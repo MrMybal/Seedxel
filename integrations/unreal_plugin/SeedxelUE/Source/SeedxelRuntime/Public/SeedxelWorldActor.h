@@ -64,7 +64,19 @@ public:
         return FVector(X * 100.0, Z * 100.0, Y * 100.0);
     }
 
-    // Launches seedxel-cli out-of-process to recook GraphFilePath into WorldPackageDir.
+    // Rotation of a Seedxel instance: a lean about its X and Z axes, then a yaw that turns +X towards +Z (radians).
+    UFUNCTION(BlueprintPure, Category = "Seedxel|Math")
+    static FQuat SeedxelRotationToUnreal(double YawRad, double TiltXRad = 0.0, double TiltZRad = 0.0)
+    {
+        // Swapping Y and Z mirrors space, so angles about the matching axes change sign.
+        return FQuat(FVector::ZAxisVector, YawRad) * FQuat(FVector::YAxisVector, -TiltZRad) * FQuat(FVector::XAxisVector, -TiltXRad);
+    }
+
+    // Attaches a component created by an importer, tagged so that ClearGeneratedComponents removes it, and saved with the level.
+    void AddGeneratedComponent(USceneComponent* Component, FName Tag);
+
+    // Cooks GraphFilePath with seedxel-cli out-of-process. The graph writes the package itself: its game.export_ue5_package
+    // node must have WorldPackageDir as output_dir. Import the package again afterwards.
     UFUNCTION(CallInEditor, BlueprintCallable, Category = "Seedxel")
     bool RecookOutOfProcess(FString& OutLog);
 

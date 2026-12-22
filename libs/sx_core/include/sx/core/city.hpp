@@ -64,6 +64,13 @@ enum class RoomType : uint8_t {
     Office = 7,
     Shop = 8,
     Storage = 9,
+    Hallway = 10,     // Private entrance hall of one apartment
+    Elevator = 11,
+    Basement = 12,
+    Attic = 13,
+    DiningRoom = 14,
+    MeetingRoom = 15,
+    Restroom = 16,
 };
 
 struct OpeningSpec {
@@ -95,6 +102,12 @@ struct RoomSpec {
     std::vector<uint32_t> connected_rooms;
     std::vector<InteriorFurniture> furniture;
     std::vector<Vec3f> polygon; // Exact polygon-clipped room boundary in world XZ (walkable corners!)
+    int32_t apartment_id = -1;  // Rooms of one dwelling or office unit share an id; -1 = common parts
+    // Free standing spot in the building frame (y = 0 on the floor of the room). Once half a metre inside any door of
+    // the room, a straight walk to this point crosses neither furniture nor a stair flight.
+    Vec3f nav_point{0.0f, 0.0f, 0.0f};
+    std::string floor_finish = "concrete"; // "parquet", "tiles", "carpet", "stone", "vinyl", "wood", "concrete"
+    std::string wall_finish = "plaster";   // "plaster", "wallpaper", "tiles", "brick", "concrete"
 
     float area_m2() const { return (max_x - min_x) * (max_z - min_z); }
     Vec3f local_center(float floor_y) const {
@@ -102,9 +115,66 @@ struct RoomSpec {
     }
 };
 
-struct FloorPlan {
+// An opening between two connected rooms of one floor (or between a room and the outside).
+struct DoorSpec {
+    uint32_t room_a = 0;
+    uint32_t room_b = 0;              // Equal to room_a for a door that leads outside
     uint32_t floor_index = 0;
-    float elevation_y = 0.0f;
+    Vec3f local_pos{0.0f, 0.0f, 0.0f}; // Middle of the threshold, building frame
+    bool along_x = true;              // The wall it pierces runs along local X (false: along local Z)
+    float width_m = 0.9f;
+    float height_m = 2.1f;
+    bool is_exterior = false;
+};
+
+// One storey of stairs, or a lift shaft, in the building frame. The slab above it is open over this rectangle.
+struct VerticalCoreSpec {
+    uint32_t from_floor = 0; // FloorPlan::floor_index of the lower level
+    bool is_elevator = false;
+    float min_x = 0.0f;
+    float max_x = 0.0f;
+    float min_z = 0.0f;
+    float max_z = 0.0f;
+    uint32_t step_count = 0;
+};
+
+enum class StructuralKind : uint8_t {
+    ExteriorWall = 0,
+    LoadBearingWall = 1,
+    Partition = 2,
+    FloorSlab = 3,
+    RoofSlab = 4,
+    Column = 5,
+    Glazing = 6,
+    Stair = 7,
+    Furniture = 8,
+};
+
+// Half space that cuts a StructuralElement.
+struct ClipPlane {
+    Vec3f normal{0.0f, 1.0f, 0.0f};
+    float distance = 0.0f; // Keeps dot(normal, p) <= distance
+};
+
+// One convex solid of a building, a box with optional cuts: the common ground between the city generator (which knows the walls) and the
+// destruction simulator (which breaks them).
+struct StructuralElement {
+    StructuralKind kind = StructuralKind::ExteriorWall;
+    std::string material = "concrete";   // "concrete", "brick", "wood", "glass"
+    uint32_t floor_index = 0;
+    Vec3f world_center{0.0f, 0.0f, 0.0f};
+    float yaw_rad = 0.0f;                // Same convention as BuildingSpec::yaw_rad
+    Vec3f half_extents{0.5f, 0.5f, 0.5f}; // Along local X, Y, Z
+    bool load_bearing = false;
+    uint32_t group_id = 0;               // Elements of one module (a pierced bay, a stair flight, a piece of furniture) share it; unique per building
+    std::vector<ClipPlane> clip_planes;  // Optional cuts of the box, in the frame of the element (relative to world_center, before yaw)
+};
+
+struct FloorPlan {
+    // 0 = ground floor, BuildingSpec::floors = attic. The k-th basement level (0 = just under the ground floor) has
+    // index floors + (has_attic ? 1 : 0) + k, so only elevation_y gives the height of a level.
+    uint32_t floor_index = 0;
+    float elevation_y = 0.0f; // World height of the walking surface
     std::vector<RoomSpec> rooms;
 };
 
@@ -116,6 +186,25 @@ struct ModularPlacement {
     uint32_t building_id = 0;
     uint32_t floor_index = 0;
     bool is_interior = false;
+    // Wall modules only: how much shorter the inner face is than the outer one at the local -X / +X end, so that two
+    // walls meet along the bisector of their corner (negative at an inner corner).
+    float miter_start_m = 0.0f;
+    float miter_end_m = 0.0f;
+};
+
+struct LocalRect {
+    float min_x = 0.0f;
+    float max_x = 0.0f;
+    float min_z = 0.0f;
+    float max_z = 0.0f;
+};
+
+// Storeys that share one outline.
+struct BuildingTier {
+    uint32_t first_floor = 0;
+    uint32_t floor_count = 1;
+    std::vector<Vec3f> outline;    // Outer face of the walls, building frame (XZ), counter-clockwise, y = 0
+    std::vector<LocalRect> parts;  // Street wing first, then the rear wings; empty for polygonal outlines
 };
 
 struct BuildingSpec {
@@ -150,13 +239,29 @@ struct BuildingSpec {
     std::vector<FloorPlan> floorplans;
     std::vector<ModularPlacement> placements;
     std::vector<Vec3f> footprint_polygon; // Optional exact world-space CCW polygon (wall-to-wall Haussmann / chamfered lots)
+    std::vector<DoorSpec> interior_doors;
+    std::vector<VerticalCoreSpec> vertical_cores;
+    uint32_t basement_floors = 0;   // Below the ground floor; their FloorPlan has a negative elevation_y
+    bool has_attic = false;
+    uint32_t construction_year = 0; // 0 = unknown
+    float wealth = 0.5f;            // 0..1, drives furniture and finish
+    std::string facade_material = "concrete"; // "concrete", "brick", "wood", "glass"
+    // Replaced by the pieces of a DestructionScene: every mesh builder, renderer, exporter and collider skips it.
+    // Its data stays in place so building ids and indices remain valid.
+    bool is_destroyed = false;
+    std::vector<BuildingTier> tiers; // Bottom to top, real outline of every storey (L, U, stepped, round, polygonal)
+    int32_t corner_vertex = -1;      // Vertex of tiers[0].outline that stands at a street corner, -1 = none
 
     Vec3f local_to_world(const Vec3f& local) const;
-    // Extent, in the building's local XZ frame, of everything the building occupies on the ground: the exact
-    // footprint polygon when present, otherwise the width x depth rectangle plus the L / U wings that city.to_mesh
-    // emits behind it.
+    // Extent, in the building's local XZ frame, of everything the building occupies on the ground: the outline of its
+    // lowest tier, else the exact footprint polygon, else the width x depth rectangle (L and U wings lie inside it).
     void local_footprint_bounds(float& min_x, float& max_x, float& min_z, float& max_z) const;
 };
+
+// Convex solids making up the building (foundation, walls split around their openings, slabs, partitions, stairs,
+// glazing, roof, furniture when requested), in world space. city.to_mesh draws exactly these solids; see
+// building_geometry.hpp for their vertices, volume and triangles.
+std::vector<StructuralElement> build_structural_elements(const BuildingSpec& building, bool include_furniture = false);
 
 struct UrbanDistrict {
     uint32_t id = 0;
@@ -164,6 +269,9 @@ struct UrbanDistrict {
     Vec3f center{0.0f, 0.0f, 0.0f};
     float radius_m = 120.0f;
     std::string name;
+    float density = 1.0f;         // 1 = usual height and lot occupation of the zone
+    float wealth = 0.5f;          // 0..1
+    uint32_t founded_year = 1900; // First buildings of the district
 };
 
 struct CityBlock {
@@ -226,6 +334,34 @@ struct WaterfallFeature {
     float drop_m = 10.0f;
 };
 
+// Open-air car park: a flat paved rectangle, rows of stalls along local X on both sides of the aisles.
+struct ParkingLot {
+    uint32_t id = 0;
+    uint32_t block_id = 0;
+    Vec3f center{0.0f, 0.0f, 0.0f};
+    float yaw_rad = 0.0f; // Same convention as BuildingSpec::yaw_rad
+    float width_m = 24.0f;
+    float depth_m = 16.0f;
+    uint32_t stall_count = 0;
+};
+
+// Narrow lane that cuts a large city block.
+struct CityAlley {
+    uint32_t id = 0;
+    uint32_t block_id = 0;
+    float width_m = 5.0f;
+    std::vector<Vec3f> samples; // Centre line, on the ground
+};
+
+// Wall holding the ground where the level platform of a building meets a steeper slope.
+struct RetainingWall {
+    uint32_t building_id = 0;
+    Vec3f start{0.0f, 0.0f, 0.0f}; // y = top of the wall
+    Vec3f end{0.0f, 0.0f, 0.0f};
+    float bottom_y = 0.0f;
+    float thickness_m = 0.4f;
+};
+
 struct CityLayout {
     std::vector<UrbanDistrict> districts;
     std::vector<CityBlock> blocks;
@@ -237,6 +373,10 @@ struct CityLayout {
     std::vector<PowerPylon> power_pylons;
     std::vector<WaterfallFeature> waterfalls;
     uint32_t window_partition_conflicts = 0; // Must be 0!
+    std::vector<ParkingLot> parking_lots;
+    std::vector<CityAlley> alleys;
+    std::vector<RetainingWall> retaining_walls;
+    uint32_t year = 0; // Date the layout shows, 0 = fully grown
 
     bool empty() const { return buildings.empty(); }
     std::size_t total_rooms() const;
@@ -354,6 +494,21 @@ struct FracturePiece {
     uint32_t fracture_level = 1; // 1 = primary Voronoi chunk, 2 = secondary impact-shattered shard
     int32_t dynamic_release_frame = 0; // Frame when piece broke free (>0 = mid-sim impact re-fracture)
     bool has_rebar = false;
+    int32_t building_index = -1;        // Index into CityLayout::buildings, -1 = not a city building
+    uint32_t event_index = 0;           // DestructionScene::events entry that released the piece
+    StructuralKind structural_kind = StructuralKind::ExteriorWall;
+    float char_amount = 0.0f;           // 0..1, burnt
+    Vec3f exterior_color{-1.0f, -1.0f, -1.0f}; // Of the original faces; negative = default of the material
+};
+
+// One cause of damage. Several can act on one scene, each at its own time.
+struct DestructionEvent {
+    std::string kind = "blast"; // "blast", "collapse", "earthquake", "fire", "flood", "impact"
+    Vec3f position{0.0f, 0.0f, 0.0f};
+    float radius_m = 0.0f;
+    float magnitude = 0.0f;
+    uint32_t start_frame = 0;
+    Vec3f direction{0.0f, 0.0f, 0.0f}; // Push of an "impact" or flow of a "flood"; zero = away from `position`
 };
 
 struct BreakableConstraint {
@@ -378,6 +533,8 @@ struct DestructionScene {
     std::vector<Vec3f> debris_positions;
     std::shared_ptr<const PolyMesh> baked_ruins_mesh;
     bool used_cyphys = false;
+    std::vector<DestructionEvent> events;
+    std::vector<uint32_t> destroyed_buildings; // Indices into CityLayout::buildings (their is_destroyed is set)
 
     // Advanced fracture telemetry
     std::string fracture_pattern = "voronoi_concrete";

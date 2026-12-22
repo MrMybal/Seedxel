@@ -20,5 +20,13 @@ public class SeedxelEditor : ModuleRules
             "Networking",
             "SeedxelRuntime"
         });
+
+        PrivateDependencyModuleNames.AddRange(new string[]
+        {
+            "AssetTools",
+            "InterchangeCore",
+            "InterchangeEngine",
+            "InterchangePipelines"
+        });
     }
 }

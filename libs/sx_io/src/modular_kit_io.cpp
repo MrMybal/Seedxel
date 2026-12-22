@@ -1,3 +1,7 @@
+#include "mesh_util.hpp"
+
+#include "sx/core/file.hpp"
+#include "sx/core/paths.hpp"
 #include "sx/io/exchange.hpp"
 
 #include <nlohmann/json.hpp>
@@ -5,32 +9,25 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
-#include <fstream>
 
 namespace sx::io {
 
 bool load_modular_kit(const std::string& kit_json_path,
                       ModularKit& out_kit,
                       bool load_piece_meshes,
-                      std::string* error_out) {
-    std::ifstream in(kit_json_path);
-    if (!in) {
-        if (error_out) *error_out = "Cannot open modular kit manifest: " + kit_json_path;
+                      std::string* error_out) try {
+    std::string text;
+    if (!read_file(kit_json_path, text, error_out)) return false;
+    const nlohmann::json j = nlohmann::json::parse(text);
+    if (!j.is_object()) {
+        if (error_out) *error_out = "Modular kit manifest is not a JSON object: " + kit_json_path;
         return false;
     }
 
-    nlohmann::json j;
-    try {
-        in >> j;
-    } catch (const std::exception& e) {
-        if (error_out) *error_out = std::string("Invalid JSON in modular kit: ") + e.what();
-        return false;
-    }
-
-    const std::filesystem::path base_dir = std::filesystem::path(kit_json_path).parent_path();
+    const std::filesystem::path base_dir = path_from_utf8(kit_json_path).parent_path();
 
     ModularKit kit;
-    kit.name = j.value("name", std::filesystem::path(kit_json_path).stem().string());
+    kit.name = j.value("name", detail::file_stem(kit_json_path));
     kit.source_path = kit_json_path;
     kit.base_grid_unit = j.value("base_grid_unit", 4.0f);
     kit.floor_height = j.value("floor_height", 3.0f);
@@ -43,9 +40,9 @@ bool load_modular_kit(const std::string& kit_json_path,
                                       ? jp.value("mesh", std::string{})
                                       : jp.value("glb", std::string{});
             if (!rel_glb.empty()) {
-                std::filesystem::path gp(rel_glb);
+                std::filesystem::path gp = path_from_utf8(rel_glb);
                 if (gp.is_relative()) gp = base_dir / gp;
-                p.glb_path = gp.lexically_normal().string();
+                p.glb_path = path_to_utf8(gp.lexically_normal());
             }
             if (jp.contains("grid_size") && jp["grid_size"].is_array() && jp["grid_size"].size() == 3) {
                 p.grid_size = {jp["grid_size"][0].get<float>(),
@@ -84,12 +81,15 @@ bool load_modular_kit(const std::string& kit_json_path,
 
     out_kit = std::move(kit);
     return true;
+} catch (const nlohmann::json::exception& e) {
+    if (error_out) *error_out = "Invalid modular kit manifest " + kit_json_path + ": " + e.what();
+    return false;
 }
 
 bool load_modular_kit_directory(const std::string& directory_path,
                                 ModularKit& out_kit,
                                 std::string* error_out) {
-    const std::filesystem::path dir(directory_path);
+    const std::filesystem::path dir = path_from_utf8(directory_path);
     std::error_code ec;
     if (!std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec)) {
         if (error_out) *error_out = "Modular kit directory does not exist: " + directory_path;
@@ -105,22 +105,22 @@ bool load_modular_kit_directory(const std::string& directory_path,
     // If the folder contains a .sxkit.json manifest, load it directly first!
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         if (!entry.is_regular_file()) continue;
-        const std::string fname = to_lower(entry.path().filename().string());
+        const std::string fname = to_lower(path_to_utf8(entry.path().filename()));
         if (fname.size() >= 11 && fname.substr(fname.size() - 11) == ".sxkit.json") {
-            return load_modular_kit(entry.path().string(), out_kit, true, error_out);
+            return load_modular_kit(path_to_utf8(entry.path()), out_kit, true, error_out);
         }
     }
 
     ModularKit kit;
-    kit.name = dir.filename().string();
-    kit.source_path = dir.string();
+    kit.name = path_to_utf8(dir.filename());
+    kit.source_path = directory_path;
     kit.base_grid_unit = 4.0f;
     kit.floor_height = 3.2f;
 
     std::vector<std::filesystem::path> files;
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         if (!entry.is_regular_file()) continue;
-        const std::string ext = to_lower(entry.path().extension().string());
+        const std::string ext = to_lower(path_to_utf8(entry.path().extension()));
         if (ext == ".glb" || ext == ".obj" || ext == ".fbx" || ext == ".usda" || ext == ".blend") {
             files.push_back(entry.path());
         }
@@ -130,7 +130,7 @@ bool load_modular_kit_directory(const std::string& directory_path,
     for (const auto& fpath : files) {
         auto mesh = std::make_shared<PolyMesh>();
         std::string load_err;
-        if (!read_mesh_universal(fpath.string(), *mesh, &load_err)) continue;
+        if (!read_mesh_universal(path_to_utf8(fpath), *mesh, &load_err)) continue;
         if (mesh->vertex_count() == 0 || mesh->triangle_count() == 0) continue;
 
         const Bounds3f b = mesh->compute_bounds();
@@ -141,8 +141,8 @@ bool load_modular_kit_directory(const std::string& directory_path,
         };
 
         ModularPieceDef p;
-        p.id = to_lower(fpath.stem().string());
-        p.glb_path = fpath.lexically_normal().string();
+        p.id = to_lower(path_to_utf8(fpath.stem()));
+        p.glb_path = path_to_utf8(fpath.lexically_normal());
         p.grid_size = sz;
         p.loaded_mesh = std::move(mesh);
 
@@ -176,12 +176,6 @@ bool load_modular_kit_directory(const std::string& directory_path,
 bool save_modular_kit(const std::string& kit_json_path,
                       const ModularKit& kit,
                       std::string* error_out) {
-    std::error_code ec;
-    const std::filesystem::path p(kit_json_path);
-    if (p.has_parent_path()) {
-        std::filesystem::create_directories(p.parent_path(), ec);
-    }
-
     nlohmann::json pieces = nlohmann::json::array();
     for (const auto& piece : kit.pieces) {
         nlohmann::json sockets = nlohmann::json::array();
@@ -210,13 +204,7 @@ bool save_modular_kit(const std::string& kit_json_path,
         {"pieces", std::move(pieces)},
     };
 
-    std::ofstream out(kit_json_path);
-    if (!out) {
-        if (error_out) *error_out = "Cannot write modular kit manifest: " + kit_json_path;
-        return false;
-    }
-    out << j.dump(2) << '\n';
-    return static_cast<bool>(out);
+    return write_file(kit_json_path, j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n", error_out);
 }
 
 } // namespace sx::io

@@ -33,21 +33,28 @@ int32 USeedxelExtractAssetCommandlet::Main(const FString& Params)
 
     const FStaticMeshLODResources& LOD = Mesh->GetRenderData()->LODResources[0];
     const FPositionVertexBuffer& PosBuf = LOD.VertexBuffers.PositionVertexBuffer;
+    const FStaticMeshVertexBuffer& AttrBuf = LOD.VertexBuffers.StaticMeshVertexBuffer;
+    const bool bHasUv = AttrBuf.GetNumTexCoords() > 0;
     const FIndexArrayView Indices = LOD.IndexBuffer.GetArrayView();
 
     FString Obj;
-    Obj.Reserve(PosBuf.GetNumVertices() * 48);
+    Obj.Reserve(PosBuf.GetNumVertices() * 128);
     Obj += FString::Printf(TEXT("# Exported by SeedxelUE (MIT) from %s (cm Z-up -> m Y-up)\n"), *AssetPath);
 
     for (uint32 i = 0; i < PosBuf.GetNumVertices(); ++i)
     {
         const FVector3f P = PosBuf.VertexPosition(i);
-        // Convert Unreal (Z-up, cm) -> Seedxel (Y-up, m)
-        Obj += FString::Printf(TEXT("v %.6f %.6f %.6f\n"), P.X * 0.01f, P.Z * 0.01f, P.Y * 0.01f);
+        const FVector4f N = AttrBuf.VertexTangentZ(i);
+        const FVector2f Uv = bHasUv ? AttrBuf.GetVertexUV(i, 0) : FVector2f::ZeroVector;
+        // Convert Unreal (Z-up, cm) -> Seedxel (Y-up, m); OBJ puts the texture origin at the bottom
+        Obj += FString::Printf(TEXT("v %.9g %.9g %.9g\nvt %.9g %.9g\nvn %.6g %.6g %.6g\n"),
+            P.X * 0.01, P.Z * 0.01, P.Y * 0.01, Uv.X, 1.0 - Uv.Y, N.X, N.Z, N.Y);
     }
     for (int32 i = 0; i + 2 < Indices.Num(); i += 3)
     {
-        Obj += FString::Printf(TEXT("f %u %u %u\n"), Indices[i] + 1, Indices[i + 2] + 1, Indices[i + 1] + 1);
+        // Same order: the change of handedness turns the clockwise front faces of Unreal into counter-clockwise ones
+        const uint32 A = Indices[i] + 1, B = Indices[i + 1] + 1, C = Indices[i + 2] + 1;
+        Obj += FString::Printf(TEXT("f %u/%u/%u %u/%u/%u %u/%u/%u\n"), A, A, A, B, B, B, C, C, C);
     }
 
     if (!FFileHelper::SaveStringToFile(Obj, *OutPath))

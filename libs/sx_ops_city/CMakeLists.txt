@@ -1,5 +1,8 @@
 add_library(sx_ops_city STATIC
     src/building_ops.cpp
+    src/building_solver.cpp
+    src/city_layout.cpp
+    src/city_mesh_ops.cpp
     src/nav_ops.cpp
     src/micro_detail_ops.cpp
 )

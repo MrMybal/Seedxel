@@ -1,3 +1,5 @@
+#include "sx/core/paths.hpp"
+#include "sx/core/process.hpp"
 #include "sx/graph/graph.hpp"
 #include "sx/core/image_io.hpp"
 #include "sx/core/runtime.hpp"
@@ -1027,6 +1029,7 @@ OperatorRegistry OperatorRegistry::create_default() {
 
             res.output = inputs[0];
             res.output.metadata["exported_heightfield"] = path;
+            res.written_files.push_back(path);
             res.ok = true;
             return res;
         },
@@ -1072,6 +1075,7 @@ OperatorRegistry OperatorRegistry::create_default() {
         {
             {"path", "Output GLB Path", "Destination .glb path", std::string("seedxel_mesh.glb")},
             {"heightfield_stride", "HF Stride", "Stride if auto-triangulating a heightfield", int64_t{2}},
+            {"include_instances", "Include Instances", "Also write the trees, kit pieces and other instances: one shared glTF mesh per prototype, one node per instance", false},
         },
         [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
             OpResult res;
@@ -1087,12 +1091,15 @@ OperatorRegistry OperatorRegistry::create_default() {
                 const uint32_t stride = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "heightfield_stride", 2), 1, 32));
                 mesh = io::heightfield_to_polymesh(hf, *hcol, stride);
             }
-            if (!mesh || mesh->vertex_count() == 0) {
+            const auto instances = param_bool(node, "include_instances", false) ? inputs[0].instances : nullptr;
+            const bool with_instances = instances && !instances->empty();
+            if (!with_instances && (!mesh || mesh->vertex_count() == 0)) {
                 res.error = "No PolyMesh or Heightfield available to export as GLB";
                 return res;
             }
             const std::string path = param_str(node, "path", "seedxel_mesh.glb");
-            if (!io::write_mesh_glb(path, *mesh, &res.error)) {
+            res.written_files.push_back(path);
+            if (!(with_instances ? io::write_instanced_glb(path, mesh.get(), *instances, &res.error) : io::write_mesh_glb(path, *mesh, &res.error))) {
                 return res;
             }
             res.output = inputs[0];
@@ -1163,6 +1170,7 @@ OperatorRegistry OperatorRegistry::create_default() {
             }
             res.output = inputs[0];
             res.output.metadata["last_preview_png"] = out_path;
+            res.written_files.push_back(out_path);
             res.ok = true;
             return res;
         },
@@ -1194,6 +1202,7 @@ OperatorRegistry OperatorRegistry::create_default() {
                  "metadata['python_wrangle'] = 'ok'\n")},
             {"param0", "Param 0", "Float parameter passed to Python as param0", 1.0},
             {"param1", "Param 1", "Float parameter passed to Python as param1", 15.0},
+            {"timeout_s", "Timeout (s)", "The script is stopped after this time (1..3600)", 120.0},
         },
         [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext& ctx) -> OpResult {
             OpResult res;
@@ -1209,19 +1218,14 @@ OperatorRegistry OperatorRegistry::create_default() {
             const double p0 = param_f64(node, "param0", 1.0);
             const double p1 = param_f64(node, "param1", 0.0);
 
-            const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-            const auto work_dir = std::filesystem::temp_directory_path() /
-                                  ("seedxel_pyw_" + std::to_string(node.id) + "_" + std::to_string(stamp));
-            std::error_code ec;
-            std::filesystem::create_directories(work_dir, ec);
+            const sx::TemporaryDirectory temporary("seedxel_pyw");
+            const auto& work_dir = temporary.path();
 
             const auto h_bin = work_dir / "heights.f32";
             const auto meta_in = work_dir / "meta_in.json";
             const auto meta_out = work_dir / "meta_out.json";
             const auto user_py = work_dir / "user_code.py";
             const auto runner_py = work_dir / "runner.py";
-            const auto err_txt = work_dir / "stderr.txt";
-            const auto out_txt = work_dir / "stdout.txt";
 
             {
                 std::ofstream f(h_bin, std::ios::binary);
@@ -1286,22 +1290,13 @@ OperatorRegistry OperatorRegistry::create_default() {
             if (!std::filesystem::exists(sx::runtime_root() / "_cyinstall"))
                 py_exe = SEEDXEL_PYTHON_EXE;
 #endif
-#ifdef _WIN32
-            const std::string cmd = "cmd /c \"\"" + py_exe + "\" \"" + runner_py.string() + "\" \"" +
-                                    work_dir.string() + "\" > \"" + out_txt.string() + "\" 2> \"" +
-                                    err_txt.string() + "\"\"";
-#else
-            const std::string cmd = "\"" + py_exe + "\" \"" + runner_py.string() + "\" \"" +
-                                    work_dir.string() + "\" > \"" + out_txt.string() + "\" 2> \"" +
-                                    err_txt.string() + "\"";
-#endif
-            const int rc = std::system(cmd.c_str());
-            if (rc != 0) {
-                std::ifstream ef(err_txt);
-                std::ostringstream ess;
-                ess << ef.rdbuf();
-                res.error = "python.wrangle execution failed (exit " + std::to_string(rc) + "): " + ess.str();
-                std::filesystem::remove_all(work_dir, ec);
+            const double timeout_s = std::clamp(param_f64(node, "timeout_s", 120.0), 1.0, 3600.0);
+            const auto run = sx::run_process(py_exe, {"-X", "utf8", sx::path_to_utf8(runner_py), sx::path_to_utf8(work_dir)},
+                                             std::chrono::milliseconds(static_cast<int64_t>(timeout_s * 1000.0)));
+            if (!run.ok()) {
+                res.error = !run.started ? "python.wrangle: " + run.error
+                    : run.timed_out ? "python.wrangle stopped after timeout_s = " + std::to_string(timeout_s) + " s: " + run.output
+                                    : "python.wrangle execution failed (exit " + std::to_string(run.exit_code) + "): " + run.output;
                 return res;
             }
 
@@ -1312,7 +1307,6 @@ OperatorRegistry OperatorRegistry::create_default() {
                            static_cast<std::streamsize>(out_h.size() * sizeof(float)));
                 if (!hf_in) {
                     res.error = "python.wrangle output heightfield size mismatch";
-                    std::filesystem::remove_all(work_dir, ec);
                     return res;
                 }
             }
@@ -1333,14 +1327,7 @@ OperatorRegistry OperatorRegistry::create_default() {
                     }
                 } catch (...) {}
             }
-            if (std::ifstream of(out_txt); of) {
-                std::ostringstream oss;
-                oss << of.rdbuf();
-                const std::string sout = oss.str();
-                if (!sout.empty()) res.output.metadata["python_stdout"] = sout;
-            }
-
-            std::filesystem::remove_all(work_dir, ec);
+            if (!run.output.empty()) res.output.metadata["python_stdout"] = run.output;
             res.ok = true;
             return res;
         },
@@ -1404,6 +1391,7 @@ OperatorRegistry OperatorRegistry::create_default() {
             }
             const std::string path = param_str(node, "path", "seedxel_mesh.obj");
             if (!io::write_mesh_universal(path, *mesh, &res.error)) return res;
+            res.written_files.push_back(path);
             res.output = inputs[0];
             res.output.mesh = std::move(mesh);
             res.output.metadata["exported_mesh"] = path;

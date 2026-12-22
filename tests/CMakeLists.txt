@@ -128,6 +128,20 @@ add_dependencies(seedxel_phase11_14_tests seedxel_shaders)
 seedxel_apply_warnings(seedxel_phase11_14_tests)
 add_test(NAME seedxel_phase11_14_tests COMMAND seedxel_phase11_14_tests)
 
+# One executable per module.
+foreach(module IN ITEMS core viewport io city world sim destruction)
+    set(target seedxel_${module}_tests)
+    add_executable(${target} test_${module}.cpp)
+    target_link_libraries(${target} PRIVATE Seedxel::Mcp)
+    target_compile_definitions(${target} PRIVATE
+        SEEDXEL_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+        SEEDXEL_PYTHON_EXE="${Python_EXECUTABLE}"
+    )
+    add_dependencies(${target} seedxel_shaders)
+    seedxel_apply_warnings(${target})
+    add_test(NAME ${target} COMMAND ${target})
+endforeach()
+
 if(TARGET seedxel-cli)
     if(NOT Python_EXECUTABLE)
         find_package(Python 3.10 COMPONENTS Interpreter QUIET)

@@ -1,5 +1,6 @@
 add_library(sx_mcp STATIC
     src/session.cpp
+    src/scene_data_tools.cpp
     src/live_link.cpp
 )
 add_library(Seedxel::Mcp ALIAS sx_mcp)

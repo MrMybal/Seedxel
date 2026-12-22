@@ -2,8 +2,12 @@
 
 struct InstanceData
 {
-    float4 posScale;  // xyz = world position, w = uniform scale
-    float4 colorYaw;  // rgb = sRGB tint, w = yaw radians
+    float4 posYaw;   // xyz = world position, w = yaw radians
+    float3 scale;    // local, applied before the tilt
+    uint   prototype;
+    float3 color;    // multiplies the vertex colour
+    float  sway;     // 0 = rigid, 1 = bends fully in the wind
+    float4 tilt;     // x = lean about local X, y = lean about local Z (radians)
 };
 
 struct SceneUniforms
@@ -17,11 +21,53 @@ struct SceneUniforms
     float4   envParams;     // x = time_of_day (0=Day, 1=Sunset, 2=Night), y = rain_wetness (0..1), z = exposure
     float4x4 lightViewProj0; // CSM Cascade 0 (Close)
     float4x4 lightViewProj1; // CSM Cascade 1 (Mid)
+    float4   wind; // xy = direction in (x, z) times strength, z = time in seconds
 };
 
 [[vk::binding(0, 0)]] Sampler2D gShadowMap;
 [[vk::binding(1, 0)]] StructuredBuffer<InstanceData> gInstances;
 [[vk::binding(2, 0)]] ConstantBuffer<SceneUniforms> gScene;
+[[vk::binding(3, 0)]] StructuredBuffer<uint> gVisible;
+
+struct DrawPC
+{
+    uint cascadeIndex;
+    uint firstVisible; // start of this draw's range in gVisible
+};
+[[vk::push_constant]] ConstantBuffer<DrawPC> gDraw;
+
+float3 rotateInstance(InstanceData inst, float3 v)
+{
+    float cx = cos(inst.tilt.x), sx = sin(inst.tilt.x);
+    v = float3(v.x, v.y * cx - v.z * sx, v.y * sx + v.z * cx);
+    float cz = cos(inst.tilt.y), sz = sin(inst.tilt.y);
+    v = float3(v.x * cz - v.y * sz, v.x * sz + v.y * cz, v.z);
+    float cy = cos(inst.posYaw.w), sy = sin(inst.posYaw.w);
+    return float3(v.x * cy - v.z * sy, v.y, v.x * sy + v.z * cy);
+}
+
+// The trunk base stays still and the top moves the most; every plant has its own phase.
+float3 windOffset(InstanceData inst, float3 p)
+{
+    float strength = length(gScene.wind.xy) * inst.sway;
+    if (strength < 1e-4)
+        return float3(0.0, 0.0, 0.0);
+    float2 dir = normalize(gScene.wind.xy);
+    float t = gScene.wind.z;
+    float h = max(0.0, p.y);
+    float phase = dot(inst.posYaw.xz, float2(0.131, 0.173));
+    float bend = min(strength * (0.65 + 0.35 * sin(t * 1.3 + phase)) * 0.06 * h * h / (h + 4.0), 0.45 * h);
+    float flutter = strength * 0.05 * min(1.0, h * 0.25) * sin(t * 7.0 + phase * 3.0 + p.x * 2.1 + p.z * 2.7);
+    float2 side = float2(-dir.y, dir.x);
+    float2 xz = dir * bend + side * flutter;
+    return float3(xz.x, -0.5 * bend * bend / max(1.0, h), xz.y);
+}
+
+float3 instanceWorldPos(InstanceData inst, float3 local)
+{
+    float3 p = rotateInstance(inst, local * inst.scale);
+    return inst.posYaw.xyz + p + windOffset(inst, p);
+}
 
 struct VSInput
 {
@@ -56,25 +102,21 @@ VSOutput vertexMain(VSInput input)
 }
 
 [shader("vertex")]
-VSOutput vertexInstancedMain(VSInput input, uint instId : SV_InstanceID)
+VSOutput vertexInstancedMain(VSInput input)
 {
-    InstanceData inst = gInstances[instId];
-    float s = inst.posScale.w;
-    float c = cos(inst.colorYaw.w);
-    float sn = sin(inst.colorYaw.w);
-
-    float3 lp = input.pos * s;
-    float3 wp3 = inst.posScale.xyz + float3(lp.x * c - lp.z * sn, lp.y, lp.x * sn + lp.z * c);
-    float3 wn = normalize(float3(input.normal.x * c - input.normal.z * sn, input.normal.y, input.normal.x * sn + input.normal.z * c));
+    // Read directly: SV_InstanceID needs the DrawParameters capability and SV_VulkanInstanceID a recent slangc.
+    uint instId = spirv_asm { result:$$uint = OpLoad builtin(InstanceIndex:uint) };
+    InstanceData inst = gInstances[gVisible[gDraw.firstVisible + instId]];
+    float3 wp3 = instanceWorldPos(inst, input.pos);
+    float4 wp = float4(wp3, 1.0);
 
     VSOutput o;
-    float4 wp = float4(wp3, 1.0);
     o.clipPos = mul(gScene.viewProj, wp);
     o.worldPos = wp3;
-    o.normal = wn;
-    o.color = input.color * inst.colorYaw.rgb;
+    o.normal = normalize(rotateInstance(inst, input.normal / max(abs(inst.scale), float3(1e-6, 1e-6, 1e-6))));
+    o.color = input.color * inst.color;
     o.lightPos = mul(gScene.lightViewProj, wp);
-    o.uvMat = float3(input.uvMat.xy, 7.0);
+    o.uvMat = input.uvMat;
     return o;
 }
 
@@ -470,6 +512,19 @@ float4 fragmentMain(VSOutput input) : SV_Target0
         float boost = (isNight > 0.5) ? 2.6 : ((isSunset > 0.5) ? 1.6 : 1.0);
         emissive = albedo * (2.8 * boost);
         roughness = 0.25;
+    }
+    else if (matId == 13)
+    {
+        // INTERIOR SURFACES: uv.x = light received from the lamp of the room
+        float grain = fbm2(input.worldPos.xz * 2.3 + input.worldPos.y);
+        albedo *= 0.92 + 0.14 * grain;
+        roughness = 0.80;
+        float lampPower = (isNight > 0.5) ? 2.6 : ((isSunset > 0.5) ? 1.1 : 0.22);
+        emissive = albedo * float3(1.18, 0.86, 0.52) * (uv.x * lampPower);
+    }
+    else if (matId == 14)
+    {
+        roughness = 0.62;
     }
     else
     {

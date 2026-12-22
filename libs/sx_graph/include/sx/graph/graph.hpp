@@ -36,6 +36,9 @@ struct NodeInstance {
     float pos_x = 0.0f;
     float pos_y = 0.0f;
     std::map<std::string, ParamValue> params;
+    // Port counts of the operator, filled by Graph (not serialized). 0 inputs = source node.
+    uint32_t input_count = 0;
+    uint32_t output_count = 1;
 };
 
 struct Link {
@@ -71,6 +74,11 @@ struct OpResult {
     uint64_t pcie_upload_bytes = 0;
     uint64_t pcie_download_bytes = 0;
     std::string error;
+    // Files this execution wrote. The cached result is reused only while every one of them is still on disk
+    // unchanged, so an export whose output was deleted or overwritten runs again.
+    std::vector<std::string> written_files;
+    // false = never reuse this result (e.g. a fallback taken because a server or a tool was unavailable).
+    bool cacheable = true;
 };
 
 using OpExecuteFn = std::function<OpResult(const NodeInstance&,
@@ -122,6 +130,7 @@ public:
     bool remove_node(NodeId id);
     bool connect(NodeId from_node, uint32_t from_port, NodeId to_node, uint32_t to_port, std::string* error_out = nullptr);
     bool disconnect(NodeId to_node, uint32_t to_port);
+    // Returns false for an unknown node, or for a parameter its operator does not declare.
     bool set_param(NodeId id, const std::string& param_name, ParamValue value);
 
     NodeInstance* find_node(NodeId id);
@@ -129,9 +138,13 @@ public:
     const std::map<NodeId, NodeInstance>& nodes() const { return nodes_; }
     const std::vector<Link>& links() const { return links_; }
     NodeId output_node() const { return output_node_; }
-    void set_output_node(NodeId id) { output_node_ = id; }
+    // Returns false, changing nothing, when the node does not exist (0 = no output).
+    bool set_output_node(NodeId id);
 
     void clear_cache();
+    // Takes over the cooked results of `previous` for the nodes of this graph. Entries are only ever reused when
+    // their content hash matches, so this is safe between any two graphs (undo, redo, reload of an edited file).
+    void adopt_cache(Graph& previous);
     CookReport cook(NodeId target_node, const OperatorRegistry& registry, const EvalContext& ctx);
     CookReport cook_output(const OperatorRegistry& registry, const EvalContext& ctx);
 
@@ -147,7 +160,11 @@ private:
         Hash128 hash;
         GeometryContainer output;
         bool used_gpu = false;
+        std::vector<std::pair<std::string, std::string>> file_tokens; // Written file -> state after the write
     };
+
+    // Most recent first. The previous result is kept too (when small enough), which makes undo and A/B toggles free.
+    using CacheSlot = std::vector<CacheEntry>;
 
     bool topological_order(NodeId target, std::vector<NodeId>& out_order, std::string* error_out) const;
     Hash128 compute_node_hash(const NodeInstance& node,
@@ -158,7 +175,7 @@ private:
     NodeId output_node_ = 0;
     std::map<NodeId, NodeInstance> nodes_;
     std::vector<Link> links_;
-    std::unordered_map<NodeId, CacheEntry> cache_;
+    std::unordered_map<NodeId, CacheSlot> cache_;
 };
 
 // Non-destructive JSON-snapshot Undo/Redo stack for Graph edits (Studio & MCP).

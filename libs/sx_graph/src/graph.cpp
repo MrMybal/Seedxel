@@ -1,5 +1,7 @@
 #include "sx/graph/graph.hpp"
 
+#include "sx/io/exchange.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <exception>
@@ -45,8 +47,26 @@ ParamValue json_to_param(const nlohmann::json& j, const ParamValue* hint = nullp
     if (j.is_number_integer()) return j.get<int64_t>();
     if (j.is_number_float()) return j.get<double>();
     if (j.is_string()) return j.get<std::string>();
-    return std::string{};
+    // Structured values (brush strokes, zones, rules...) are stored as their JSON text.
+    if (j.is_array() || j.is_object()) return j.dump();
+    return hint ? *hint : ParamValue{std::string{}};
 }
+
+// Approximate memory held by a cooked result (shared columns are counted in full).
+std::size_t approx_bytes(const GeometryContainer& g) {
+    std::size_t bytes = 0;
+    if (g.heightfield) {
+        for (const auto& [_, layer] : g.heightfield->layers) bytes += layer.element_count * sizeof(float);
+    }
+    if (g.mesh) bytes += g.mesh->vertex_count() * 32u + g.mesh->triangle_count() * 12u;
+    if (g.points) bytes += g.points->count() * 32u;
+    if (g.instances) bytes += g.instances->count() * 40u;
+    if (g.city) bytes += g.city->buildings.size() * 32768u;
+    if (g.destruction) bytes += g.destruction->frame_transforms.size() * sizeof(SimFrameTransform);
+    return bytes;
+}
+
+constexpr std::size_t kMaxHistoryEntryBytes = 128u * 1024u * 1024u;
 
 } // namespace
 
@@ -137,6 +157,8 @@ NodeId Graph::add_node(const std::string& type,
     for (const auto& spec : def->params) {
         node.params[spec.name] = spec.default_value;
     }
+    node.input_count = def->input_count;
+    node.output_count = def->output_count;
 
     const NodeId id = node.id;
     nodes_[id] = std::move(node);
@@ -168,12 +190,25 @@ bool Graph::connect(NodeId from_node, uint32_t from_port, NodeId to_node, uint32
         return false;
     }
 
+    const NodeInstance& src = nodes_.at(from_node);
+    const NodeInstance& dst = nodes_.at(to_node);
+    if (from_port >= src.output_count) {
+        if (error_out) *error_out = src.type + " has no output port " + std::to_string(from_port);
+        return false;
+    }
+    if (to_port >= dst.input_count) {
+        if (error_out) *error_out = dst.type + " has no input port " + std::to_string(to_port);
+        return false;
+    }
+
+    // A rejected connection must leave the graph as it was, the link it would have replaced included.
+    const std::vector<Link> previous = links_;
     disconnect(to_node, to_port);
     links_.push_back({from_node, from_port, to_node, to_port});
 
     std::vector<NodeId> order;
     if (!topological_order(to_node, order, error_out)) {
-        links_.pop_back();
+        links_ = previous;
         return false;
     }
     return true;
@@ -194,7 +229,11 @@ bool Graph::set_param(NodeId id, const std::string& param_name, ParamValue value
     if (!node) {
         return false;
     }
-    node->params[param_name] = std::move(value);
+    const auto it = node->params.find(param_name);
+    if (it == node->params.end()) {
+        return false;
+    }
+    it->second = std::move(value);
     return true;
 }
 
@@ -208,8 +247,22 @@ const NodeInstance* Graph::find_node(NodeId id) const {
     return it == nodes_.end() ? nullptr : &it->second;
 }
 
+bool Graph::set_output_node(NodeId id) {
+    if (id != 0 && !nodes_.contains(id)) return false;
+    output_node_ = id;
+    return true;
+}
+
 void Graph::clear_cache() {
     cache_.clear();
+}
+
+void Graph::adopt_cache(Graph& previous) {
+    if (&previous == this) return;
+    for (auto& [id, slot] : previous.cache_) {
+        if (nodes_.contains(id) && !cache_.contains(id)) cache_[id] = std::move(slot);
+    }
+    previous.cache_.clear();
 }
 
 bool Graph::topological_order(NodeId target, std::vector<NodeId>& out_order, std::string* error_out) const {
@@ -322,11 +375,18 @@ CookReport Graph::cook(NodeId target_node, const OperatorRegistry& registry, con
         prof.node_type = node.type;
         prof.content_hash = content_hash;
 
-        const auto cache_it = cache_.find(id);
-        if (cache_it != cache_.end() && cache_it->second.hash == content_hash) {
-            outputs[id] = cache_it->second.output;
+        CacheSlot& slot = cache_[id];
+        const auto hit = std::find_if(slot.begin(), slot.end(), [&](const CacheEntry& e) {
+            return e.hash == content_hash &&
+                   std::all_of(e.file_tokens.begin(), e.file_tokens.end(), [](const auto& ft) {
+                       return io::file_mtime_token(ft.first) == ft.second;
+                   });
+        });
+        if (hit != slot.end()) {
+            std::rotate(slot.begin(), hit, hit + 1); // Most recent first
+            outputs[id] = slot.front().output;
             prof.cache_hit = true;
-            prof.used_gpu = cache_it->second.used_gpu;
+            prof.used_gpu = slot.front().used_gpu;
             report.profiles.push_back(prof);
             continue;
         }
@@ -355,10 +415,19 @@ CookReport Graph::cook(NodeId target_node, const OperatorRegistry& registry, con
 
         if (!res.ok) {
             report.error = "Node " + std::to_string(id) + " (" + node.type + ") failed: " + res.error;
+            report.profiles.push_back(prof);
+            report.total_ms = std::chrono::duration<double, std::milli>(t1 - cook_start).count();
             return report;
         }
 
-        cache_[id] = CacheEntry{content_hash, res.output, res.used_gpu};
+        std::erase_if(slot, [&](const CacheEntry& e) { return e.hash == content_hash; });
+        if (!slot.empty() && approx_bytes(slot.front().output) > kMaxHistoryEntryBytes) slot.clear();
+        if (res.cacheable) {
+            CacheEntry entry{content_hash, res.output, res.used_gpu, {}};
+            for (const auto& file : res.written_files) entry.file_tokens.emplace_back(file, io::file_mtime_token(file));
+            slot.insert(slot.begin(), std::move(entry));
+        }
+        if (slot.size() > 2) slot.resize(2);
         outputs[id] = std::move(res.output);
         report.profiles.push_back(prof);
     }
@@ -416,7 +485,7 @@ nlohmann::json Graph::to_json() const {
 bool Graph::from_json(const nlohmann::json& j,
                       const OperatorRegistry& registry,
                       Graph& out_graph,
-                      std::string* error_out) {
+                      std::string* error_out) try {
     Graph g;
     if (!j.is_object() || !j.contains("nodes") || !j["nodes"].is_array()) {
         if (error_out) *error_out = "Graph JSON must contain a 'nodes' array";
@@ -430,6 +499,10 @@ bool Graph::from_json(const nlohmann::json& j,
             return false;
         }
         const NodeId id = jn["id"].get<NodeId>();
+        if (id == 0 || id == std::numeric_limits<NodeId>::max() || g.nodes_.contains(id)) {
+            if (error_out) *error_out = "Invalid or duplicate node id: " + std::to_string(id);
+            return false;
+        }
         const std::string type = jn["type"].get<std::string>();
         const OperatorDef* def = registry.find(type);
         if (!def) {
@@ -441,6 +514,8 @@ bool Graph::from_json(const nlohmann::json& j,
         node.id = id;
         node.type = type;
         node.name = jn.value("name", type + "_" + std::to_string(id));
+        node.input_count = def->input_count;
+        node.output_count = def->output_count;
         if (jn.contains("pos") && jn["pos"].is_array() && jn["pos"].size() == 2) {
             node.pos_x = jn["pos"][0].get<float>();
             node.pos_y = jn["pos"][1].get<float>();
@@ -465,6 +540,13 @@ bool Graph::from_json(const nlohmann::json& j,
 
     if (j.contains("links") && j["links"].is_array()) {
         for (const auto& jl : j["links"]) {
+            // Older versions accepted links to ports that do not exist and ignored them when cooking.
+            const auto* dst = g.find_node(jl.at("to_node").get<NodeId>());
+            const auto* src = g.find_node(jl.at("from_node").get<NodeId>());
+            if (dst && src && (jl.value("to_port", 0u) >= dst->input_count ||
+                               jl.value("from_port", 0u) >= src->output_count)) {
+                continue;
+            }
             if (!g.connect(jl.at("from_node").get<NodeId>(),
                            jl.value("from_port", 0u),
                            jl.at("to_node").get<NodeId>(),
@@ -475,14 +557,20 @@ bool Graph::from_json(const nlohmann::json& j,
         }
     }
 
-    if (j.contains("output_node")) {
-        g.output_node_ = j["output_node"].get<NodeId>();
-    } else if (!g.nodes_.empty()) {
+    const NodeId wanted = j.contains("output_node") ? j["output_node"].get<NodeId>() : 0;
+    if (!g.set_output_node(wanted)) {
+        if (error_out) *error_out = "output_node " + std::to_string(wanted) + " does not exist";
+        return false;
+    }
+    if (wanted == 0 && !g.nodes_.empty()) {
         g.output_node_ = g.nodes_.rbegin()->first;
     }
 
     out_graph = std::move(g);
     return true;
+} catch (const nlohmann::json::exception& e) {
+    if (error_out) *error_out = std::string("Malformed graph JSON: ") + e.what();
+    return false;
 }
 
 void GraphHistory::reset(const Graph& initial_state) {
@@ -511,6 +599,7 @@ bool GraphHistory::undo(Graph& target, const OperatorRegistry& registry, std::st
     Graph restored;
     if (!Graph::from_json(states_[cursor_ - 1], registry, restored, error_out)) return false;
     --cursor_;
+    restored.adopt_cache(target);
     target = std::move(restored);
     return true;
 }
@@ -520,6 +609,7 @@ bool GraphHistory::redo(Graph& target, const OperatorRegistry& registry, std::st
     Graph restored;
     if (!Graph::from_json(states_[cursor_ + 1], registry, restored, error_out)) return false;
     ++cursor_;
+    restored.adopt_cache(target);
     target = std::move(restored);
     return true;
 }

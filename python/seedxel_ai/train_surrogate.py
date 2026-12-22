@@ -38,12 +38,17 @@ def load_patches_bin(path: str):
     return xs, ys_erode, ys_flow, feat_dim
 
 
-def train_pure_python(xs, ys, in_dim: int, hidden_dim: int, epochs: int, lr: float, metrics_path: str):
+def train_pure_python(xs, ys, in_dim: int, hidden_dim: int, epochs: int, lr: float, metrics_path: str, validation=None):
     rng = random.Random(42)
     n = len(xs)
-    split = max(1, int(n * 0.85))
-    x_tr, y_tr = xs[:split], ys[:split]
-    x_va, y_va = xs[split:] or xs[:1], ys[split:] or ys[:1]
+    if validation:
+        # Terrains never seen in training
+        x_tr, y_tr = xs, ys
+        x_va, y_va = validation
+    else:
+        split = max(1, int(n * 0.85))
+        x_tr, y_tr = xs[:split], ys[:split]
+        x_va, y_va = xs[split:] or xs[:1], ys[split:] or ys[:1]
 
     # Xavier init: Layer 1 (in_dim -> hidden_dim, relu), Layer 2 (hidden_dim -> 1, linear)
     s1 = math.sqrt(2.0 / in_dim)
@@ -142,11 +147,18 @@ def main():
     xs, ys_erode, ys_flow, in_dim = load_patches_bin(patches_path)
     ys = ys_erode if args.task == "erosion_surrogate" else ys_flow
 
+    validation = None
+    val_path = os.path.join(args.dataset, "val_patches.bin")
+    if os.path.exists(val_path):
+        val_xs, val_erode, val_flow, val_dim = load_patches_bin(val_path)
+        if val_xs and val_dim == in_dim:
+            validation = (val_xs, val_erode if args.task == "erosion_surrogate" else val_flow)
+
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     metrics_path = os.path.join(os.path.dirname(os.path.abspath(args.out)), "training_metrics.jsonl")
 
     layers, tr_loss, va_loss, init_val = train_pure_python(
-        xs, ys, in_dim, args.hidden, args.epochs, args.lr, metrics_path
+        xs, ys, in_dim, args.hidden, args.epochs, args.lr, metrics_path, validation
     )
 
     model = {

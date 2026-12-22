@@ -1,16 +1,19 @@
 #include "sx/ops/ai_ops.hpp"
+#include "python_worker.hpp"
 #include "sx/core/image_io.hpp"
-#include "sx/core/runtime.hpp"
+#include "sx/core/parallel.hpp"
+#include "sx/core/paths.hpp"
+#include "sx/core/process.hpp"
 #include "sx/io/exchange.hpp"
 
 #include <nlohmann/json.hpp>
-#include <cymcp/process.hpp>
 
 #ifdef SEEDXEL_HAS_CYNNL
 #include <cynnl/core/network.hpp>
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -18,42 +21,11 @@
 #include <fstream>
 #include <iomanip>
 #include <sstream>
-#include <random>
+#include <optional>
 
 namespace sx::ops {
 
 namespace {
-std::string bundled_script(const std::string& path, const std::string& name) {
-    const std::string bundled = "scripts/genai_bridge/" + name;
-    return path.empty() || path == bundled ? runtime_file(bundled, bundled).string() : path;
-}
-
-// Keep child output separate from the MCP stdio transport. Paths are literal arguments.
-bool run_python(const std::string& interpreter, std::vector<std::string> arguments, std::string& error) {
-    try {
-        cymcp::ProcessOptions opts;
-#ifdef _WIN32
-        opts.executable = interpreter.empty() ? "python" : interpreter;
-#else
-        opts.executable = interpreter.empty() ? "python3" : interpreter;
-#endif
-        opts.arguments = std::move(arguments);
-        cymcp::Process worker(opts);
-        worker.close_input();
-        cymcp::ProcessLine line;
-        std::string detail;
-        while (worker.next(line)) {
-            if (line.stderr_stream && !line.text.empty()) detail = line.text.substr(0, 512);
-        }
-        if (worker.wait() == 0) return true;
-        error = detail.empty() ? "Python worker failed" : detail;
-    } catch (const std::exception& e) {
-        error = e.what();
-    }
-    return false;
-}
-
-
 // Deterministic 8-channel spatial neighborhood feature extractor (shared identically between
 // Data Factory training export and native C++ / CyNNL runtime inference!).
 void extract_terrain_features(const std::vector<float>& h,
@@ -98,55 +70,229 @@ void extract_terrain_features(const std::vector<float>& h,
     out_feat[7] = std::clamp((hC - mean_h) * inv_span, -1.0f, 1.0f);
 }
 
+// Channels produced by extract_terrain_features: no model can read more.
+constexpr uint32_t kFeatureDim = 8;
+
+enum class NeuronActivation { Linear, Relu, Tanh };
+
+bool parse_activation(const std::string& name, NeuronActivation& out) {
+    if (name == "relu") out = NeuronActivation::Relu;
+    else if (name == "tanh") out = NeuronActivation::Tanh;
+    else if (name == "linear" || name == "none" || name == "identity") out = NeuronActivation::Linear;
+    else return false;
+    return true;
+}
+
+bool is_known_task(const std::string& task) { return task == "erosion_surrogate" || task == "flow_predictor"; }
+
+// Fails unless the layers form a chain that reads kFeatureDim channels at most: inference indexes the weights
+// without any further check.
+bool validate_model(const NeuralModelSpec& m, std::string& why) {
+    if (!is_known_task(m.task)) {
+        why = "unknown task '" + m.task + "' (erosion_surrogate, flow_predictor)";
+        return false;
+    }
+    if (m.layers.empty()) { why = "the model has no layer"; return false; }
+    if (m.input_dim == 0 || m.input_dim > kFeatureDim) {
+        why = "input_dim is " + std::to_string(m.input_dim) + ", but Seedxel provides 1 to " + std::to_string(kFeatureDim) + " features";
+        return false;
+    }
+    uint32_t dim = m.input_dim;
+    for (std::size_t i = 0; i < m.layers.size(); ++i) {
+        const NeuralLayerWeights& l = m.layers[i];
+        const std::string where = "layer " + std::to_string(i) + ": ";
+        if (l.in_dim != dim) {
+            why = where + "in_dim is " + std::to_string(l.in_dim) + ", but it receives " + std::to_string(dim) + " values";
+            return false;
+        }
+        if (l.out_dim == 0) { why = where + "out_dim is 0"; return false; }
+        if (l.weights.size() != static_cast<std::size_t>(l.in_dim) * l.out_dim || l.biases.size() != l.out_dim) {
+            why = where + "expected " + std::to_string(static_cast<std::size_t>(l.in_dim) * l.out_dim) + " weights and " +
+                  std::to_string(l.out_dim) + " biases, found " + std::to_string(l.weights.size()) + " and " + std::to_string(l.biases.size());
+            return false;
+        }
+        const auto finite = [](float v) { return std::isfinite(v); };
+        if (!std::all_of(l.weights.begin(), l.weights.end(), finite) || !std::all_of(l.biases.begin(), l.biases.end(), finite)) {
+            why = where + "weights must be finite numbers";
+            return false;
+        }
+        NeuronActivation a;
+        if (!parse_activation(l.activation, a)) {
+            why = where + "unknown activation '" + l.activation + "' (relu, tanh, linear)";
+            return false;
+        }
+        dim = l.out_dim;
+    }
+    if (m.output_dim != dim) {
+        why = "output_dim is " + std::to_string(m.output_dim) + ", but the last layer gives " + std::to_string(dim) + " values";
+        return false;
+    }
+    return true;
+}
+
 bool load_sxnn_model(const std::string& path, NeuralModelSpec& out_model, std::string* error_out) {
-    std::ifstream in(path);
+    std::ifstream in(path_from_utf8(path));
     if (!in) {
         if (error_out) *error_out = "Cannot open .sxnn.json model: " + path;
         return false;
     }
-    nlohmann::json j;
-    try {
-        in >> j;
-    } catch (const std::exception& e) {
-        if (error_out) *error_out = std::string("Invalid .sxnn.json model: ") + e.what();
-        return false;
-    }
-
     NeuralModelSpec m;
-    m.name = j.value("name", std::filesystem::path(path).stem().string());
-    m.task = j.value("task", std::string("erosion_surrogate"));
-    m.input_dim = j.value("input_dim", 8u);
-    m.output_dim = j.value("output_dim", 1u);
-    m.final_train_loss = j.value("final_train_loss", 0.0);
-    m.final_val_loss = j.value("final_val_loss", 0.0);
-    m.epochs = j.value("epochs", 0u);
-
-    if (!j.contains("layers") || !j["layers"].is_array() || j["layers"].empty()) {
-        if (error_out) *error_out = "Model missing 'layers' array";
+    std::string why;
+    try {
+        nlohmann::json j;
+        in >> j;
+        m.name = j.value("name", path_to_utf8(path_from_utf8(path).stem()));
+        m.task = j.value("task", std::string("erosion_surrogate"));
+        m.input_dim = j.value("input_dim", kFeatureDim);
+        m.final_train_loss = j.value("final_train_loss", 0.0);
+        m.final_val_loss = j.value("final_val_loss", 0.0);
+        m.epochs = j.value("epochs", 0u);
+        for (const auto& jl : j.at("layers")) {
+            NeuralLayerWeights lw;
+            lw.in_dim = jl.at("in_dim").get<uint32_t>();
+            lw.out_dim = jl.at("out_dim").get<uint32_t>();
+            lw.activation = jl.value("activation", std::string("relu"));
+            lw.weights = jl.at("weights").get<std::vector<float>>();
+            lw.biases = jl.at("biases").get<std::vector<float>>();
+            m.layers.push_back(std::move(lw));
+        }
+        m.output_dim = j.value("output_dim", m.layers.empty() ? 1u : m.layers.back().out_dim);
+    } catch (const std::exception& e) {
+        why = e.what();
+    }
+    if (!why.empty() || !validate_model(m, why)) {
+        if (error_out) *error_out = "Invalid .sxnn.json model " + path + ": " + why;
         return false;
     }
-    for (const auto& jl : j["layers"]) {
-        NeuralLayerWeights lw;
-        lw.in_dim = jl.at("in_dim").get<uint32_t>();
-        lw.out_dim = jl.at("out_dim").get<uint32_t>();
-        lw.activation = jl.value("activation", std::string("relu"));
-        lw.weights = jl.at("weights").get<std::vector<float>>();
-        lw.biases = jl.at("biases").get<std::vector<float>>();
-        if (lw.weights.size() != static_cast<std::size_t>(lw.in_dim) * lw.out_dim ||
-            lw.biases.size() != lw.out_dim) {
-            if (error_out) *error_out = "Neural layer weight/bias dimension mismatch";
-            return false;
-        }
-        m.layers.push_back(std::move(lw));
-    }
-
     out_model = std::move(m);
     return true;
+}
+
+// Evaluates a validated model on `count` pixels stored as channels (values[channel * count + pixel]).
+// Returns the first output channel in `values`.
+void evaluate_mlp(const NeuralModelSpec& model,
+                  const std::vector<NeuronActivation>& activations,
+                  std::size_t count,
+                  std::vector<float>& values,
+                  std::vector<float>& scratch) {
+    for (std::size_t l = 0; l < model.layers.size(); ++l) {
+        const NeuralLayerWeights& layer = model.layers[l];
+        // Only the first output of the last layer is read.
+        const uint32_t outs = l + 1u == model.layers.size() ? 1u : layer.out_dim;
+        scratch.resize(static_cast<std::size_t>(outs) * count);
+        for (uint32_t o = 0; o < outs; ++o) {
+            float* dst = scratch.data() + static_cast<std::size_t>(o) * count;
+            std::fill(dst, dst + count, layer.biases[o]);
+            const float* weights = layer.weights.data() + static_cast<std::size_t>(o) * layer.in_dim;
+            for (uint32_t i = 0; i < layer.in_dim; ++i) {
+                const float w = weights[i];
+                const float* src = values.data() + static_cast<std::size_t>(i) * count;
+                for (std::size_t p = 0; p < count; ++p) dst[p] += w * src[p];
+            }
+            if (activations[l] == NeuronActivation::Relu) {
+                for (std::size_t p = 0; p < count; ++p) dst[p] = std::max(0.0f, dst[p]);
+            } else if (activations[l] == NeuronActivation::Tanh) {
+                for (std::size_t p = 0; p < count; ++p) dst[p] = std::tanh(dst[p]);
+            }
+        }
+        values.swap(scratch);
+    }
 }
 
 std::string to_lower_copy(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return s;
+}
+
+std::string script_token(const std::string& requested, const std::string& name) {
+    std::filesystem::path script;
+    std::string error;
+    return resolve_script(requested, name, script, error) ? io::file_mtime_token(path_to_utf8(script)) : error;
+}
+
+bool read_bytes(const std::filesystem::path& path, std::string& out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    return !in.bad();
+}
+
+// Moves a generated file to <temp>/seedxel_genai/<content hash><extension>, where it outlives the job. The same
+// content always has the same name, so cooking again adds no file.
+bool keep_generated_file(const std::filesystem::path& file, std::filesystem::path& kept, std::string& error) {
+    std::string bytes;
+    if (!read_bytes(file, bytes)) { error = "Cannot read generated file: " + path_to_utf8(file); return false; }
+    uint64_t hash = 14695981039346656037ull;
+    for (const char c : bytes) hash = (hash ^ static_cast<unsigned char>(c)) * 1099511628211ull;
+    std::ostringstream name;
+    name << std::hex << std::setfill('0') << std::setw(16) << hash;
+
+    std::error_code ec;
+    const auto dir = std::filesystem::temp_directory_path(ec) / "seedxel_genai";
+    std::filesystem::create_directories(dir, ec);
+    kept = dir / (name.str() + path_to_utf8(file.extension()));
+    std::string existing;
+    if (read_bytes(kept, existing) && existing == bytes) return true;
+    std::filesystem::rename(file, kept, ec);
+    if (ec) std::filesystem::copy_file(file, kept, std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) { error = "Cannot store generated file " + path_to_utf8(kept) + ": " + ec.message(); return false; }
+    return true;
+}
+
+// Resamples a layer over the same extent, border samples staying on the border.
+enum class Resample { Nearest, Bilinear, CatmullRom };
+
+std::vector<float> resample_layer(const std::vector<float>& src, uint32_t sw, uint32_t sh, uint32_t ow, uint32_t oh, Resample mode) {
+    std::vector<float> out(static_cast<std::size_t>(ow) * oh);
+    const auto position = [](uint32_t i, uint32_t to, uint32_t from) {
+        return to > 1u ? static_cast<double>(i) * static_cast<double>(from - 1u) / static_cast<double>(to - 1u) : 0.0;
+    };
+    const auto cubic = [](float a, float b, float c, float d, float t) {
+        return b + 0.5f * t * (c - a + t * (2.0f * a - 5.0f * b + 4.0f * c - d + t * (3.0f * (b - c) + d - a)));
+    };
+    parallel_for(0, oh, 32, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t y = begin; y < end; ++y) {
+            const double fy = position(static_cast<uint32_t>(y), oh, sh);
+            const auto y0 = std::min<int64_t>(static_cast<int64_t>(fy), sh - 1);
+            const float ty = static_cast<float>(fy - static_cast<double>(y0));
+            for (uint32_t x = 0; x < ow; ++x) {
+                const double fx = position(x, ow, sw);
+                const auto x0 = std::min<int64_t>(static_cast<int64_t>(fx), sw - 1);
+                const float tx = static_cast<float>(fx - static_cast<double>(x0));
+                const auto at = [&](int64_t cx, int64_t cy) {
+                    return src[static_cast<std::size_t>(std::clamp<int64_t>(cy, 0, sh - 1)) * sw + static_cast<std::size_t>(std::clamp<int64_t>(cx, 0, sw - 1))];
+                };
+                float v;
+                if (mode == Resample::Nearest) {
+                    v = at(x0 + (tx >= 0.5f ? 1 : 0), y0 + (ty >= 0.5f ? 1 : 0));
+                } else if (mode == Resample::Bilinear) {
+                    const float top = at(x0, y0) + (at(x0 + 1, y0) - at(x0, y0)) * tx;
+                    const float bottom = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * tx;
+                    v = top + (bottom - top) * ty;
+                } else {
+                    float rows[4];
+                    for (int k = 0; k < 4; ++k) {
+                        rows[k] = cubic(at(x0 - 1, y0 + k - 1), at(x0, y0 + k - 1), at(x0 + 1, y0 + k - 1), at(x0 + 2, y0 + k - 1), tx);
+                    }
+                    v = cubic(rows[0], rows[1], rows[2], rows[3], ty);
+                }
+                out[y * ow + x] = v;
+            }
+        }
+    });
+    return out;
+}
+
+// Smooth random field in [-1, 1] on the integer lattice.
+float value_noise(float x, float y, uint32_t seed) {
+    const float fx = std::floor(x), fy = std::floor(y);
+    const auto ix = static_cast<uint32_t>(static_cast<int32_t>(fx)), iy = static_cast<uint32_t>(static_cast<int32_t>(fy));
+    float tx = x - fx, ty = y - fy;
+    tx = tx * tx * (3.0f - 2.0f * tx);
+    ty = ty * ty * (3.0f - 2.0f * ty);
+    const float a = hash_unit_f32(seed, ix, iy), b = hash_unit_f32(seed, ix + 1u, iy);
+    const float c = hash_unit_f32(seed, ix, iy + 1u), d = hash_unit_f32(seed, ix + 1u, iy + 1u);
+    return 2.0f * ((a + (b - a) * tx) * (1.0f - ty) + (c + (d - c) * tx) * ty) - 1.0f;
 }
 
 } // namespace
@@ -158,7 +304,7 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
     registry.register_op({
         "ai.generate_dataset",
         "AI",
-        "Synthetic Data Factory: runs randomized GPU terrain + erosion batches headlessly and exports paired 32-bit EXR ground truth, previews, dataset.jsonl, and training_patches.bin.",
+        "Synthetic Data Factory: runs randomized GPU terrain + erosion batches headlessly and exports paired 32-bit EXR ground truth, previews, dataset.jsonl, and one patch file per split: training_patches.bin, val_patches.bin and test_patches.bin never share a terrain.",
         0,
         1,
         {
@@ -173,7 +319,7 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
             OpResult res;
             const auto t0 = std::chrono::steady_clock::now();
 
-            const std::filesystem::path root(param_str(node, "output_dir", "seedxel_dataset"));
+            const std::filesystem::path root = path_from_utf8(param_str(node, "output_dir", "seedxel_dataset"));
             const uint32_t count = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "sample_count", 8), 1, 10000));
             const uint32_t res_n = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "resolution", 128), 32, 2048));
             const uint32_t base_seed = static_cast<uint32_t>(param_i64(node, "base_seed", 1000));
@@ -184,20 +330,30 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
             std::filesystem::create_directories(root / "samples", ec);
 
             auto report = std::make_shared<DatasetReport>();
-            report->output_dir = root.string();
+            report->output_dir = path_to_utf8(root);
             report->resolution = res_n;
-            report->patches_bin_path = (root / "training_patches.bin").string();
+            report->patches_bin_path = path_to_utf8(root / "training_patches.bin");
 
-            std::ofstream jsonl_out(root / "dataset.jsonl");
-            std::ofstream patch_out(report->patches_bin_path, std::ios::binary);
-            if (!jsonl_out || !patch_out) {
-                res.error = "Cannot open dataset output files in: " + root.string();
+            // One patch file per split: [uint32 magic 'SXDP', uint32 num_patches, uint32 feat_dim=8, uint32 target_dim=2] + rows
+            static constexpr const char* kSplits[3] = {"train", "val", "test"};
+            static constexpr const char* kPatchFiles[3] = {"training_patches.bin", "val_patches.bin", "test_patches.bin"};
+            const std::filesystem::path jsonl_path = root / "dataset.jsonl";
+            std::ofstream jsonl_out(jsonl_path);
+            std::ofstream patch_out[3];
+            using PatchRow = std::array<float, 10>;
+            std::vector<PatchRow> patch_rows[3];
+            uint32_t split_patches[3] = {0u, 0u, 0u};
+            for (int s = 0; s < 3; ++s) {
+                patch_out[s].open(root / kPatchFiles[s], std::ios::binary);
+                const uint32_t header_placeholder[4] = {0x50445853u, 0u, 8u, 2u};
+                patch_out[s].write(reinterpret_cast<const char*>(header_placeholder), sizeof(header_placeholder));
+                res.written_files.push_back(path_to_utf8(root / kPatchFiles[s]));
+            }
+            res.written_files.push_back(path_to_utf8(jsonl_path));
+            if (!jsonl_out || !patch_out[0] || !patch_out[1] || !patch_out[2]) {
+                res.error = "Cannot open dataset output files in: " + path_to_utf8(root);
                 return res;
             }
-
-            // Header for training_patches.bin: [uint32 magic 'SXDP', uint32 num_patches, uint32 feat_dim=8, uint32 target_dim=2]
-            const uint32_t header_placeholder[4] = {0x50445853u, 0u, 8u, 2u};
-            patch_out.write(reinterpret_cast<const char*>(header_placeholder), sizeof(header_placeholder));
 
             std::size_t total_patches = 0;
 
@@ -266,11 +422,13 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
                 info.target_flow_exr = pfx + "_target_flow.exr";
                 info.target_slope_exr = pfx + "_target_slope.exr";
 
-                if (!io::write_exr_f32((root / info.input_height_exr).string(), res_n, res_n, raw_h->data(), &res.error) ||
-                    !io::write_exr_f32((root / info.target_eroded_exr).string(), res_n, res_n, er_h->data(), &res.error) ||
-                    !io::write_exr_f32((root / info.target_flow_exr).string(), res_n, res_n, flow_h->data(), &res.error) ||
-                    !io::write_exr_f32((root / info.target_slope_exr).string(), res_n, res_n, slope_h->data(), &res.error)) {
-                    return res;
+                const std::pair<const std::string*, const std::vector<float>*> exrs[] = {
+                    {&info.input_height_exr, raw_h.get()}, {&info.target_eroded_exr, er_h.get()},
+                    {&info.target_flow_exr, flow_h.get()}, {&info.target_slope_exr, slope_h.get()}};
+                for (const auto& [name, data] : exrs) {
+                    const std::string file = path_to_utf8(root / *name);
+                    if (!io::write_exr_f32(file, res_n, res_n, data->data(), &res.error)) return res;
+                    res.written_files.push_back(file);
                 }
 
                 if (do_png) {
@@ -278,26 +436,31 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
                     uint32_t pw = 0, ph = 0;
                     std::vector<uint8_t> rgba;
                     if (render_geometry_preview_rgba8(eroded_rep.output, ctx, pw, ph, rgba)) {
-                        write_png_rgba8((root / info.preview_png).string(), pw, ph, rgba.data());
+                        const std::string file = path_to_utf8(root / info.preview_png);
+                        if (!write_png_rgba8(file, pw, ph, rgba.data(), &res.error)) return res;
+                        res.written_files.push_back(file);
+                    } else {
+                        info.preview_png.clear();
                     }
                 }
 
                 // Extract compact paired spatial training patches (8 features + [eroded_delta, flow])
                 const auto raw_stats = raw_hf.compute_stats("height");
                 const float cs = raw_hf.cell_size_x();
+                const std::size_t split = info.split == kSplits[0] ? 0u : (info.split == kSplits[1] ? 1u : 2u);
                 for (uint32_t p = 0; p < patches_per; ++p) {
                     const uint32_t px = 1u + static_cast<uint32_t>(hash_unit_f32(sample_seed, p, 11u) * static_cast<float>(res_n - 3u));
                     const uint32_t py = 1u + static_cast<uint32_t>(hash_unit_f32(sample_seed, p, 13u) * static_cast<float>(res_n - 3u));
                     const std::size_t idx = static_cast<std::size_t>(py) * res_n + px;
 
-                    float row[10];
+                    PatchRow row;
                     extract_terrain_features(*raw_h, res_n, res_n, cs,
                                              raw_stats.min_value, raw_stats.max_value,
                                              static_cast<float>(raw_stats.mean_value),
-                                             px, py, row);
+                                             px, py, row.data());
                     row[8] = (*er_h)[idx] - (*raw_h)[idx]; // target 0: erosion delta (m)
                     row[9] = (*flow_h)[idx];               // target 1: hydraulic flow
-                    patch_out.write(reinterpret_cast<const char*>(row), sizeof(row));
+                    patch_rows[split].push_back(row);
                     ++total_patches;
                 }
 
@@ -313,17 +476,31 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
                 res.output.heightfield = eroded_rep.output.heightfield;
             }
 
-            // Backfill total patch count in binary header
-            patch_out.seekp(sizeof(uint32_t), std::ios::beg);
-            const uint32_t n_patches_u32 = static_cast<uint32_t>(total_patches);
-            patch_out.write(reinterpret_cast<const char*>(&n_patches_u32), sizeof(n_patches_u32));
-            patch_out.flush();
+            // Rows are shuffled: a trainer that reads batches in order, or holds out the end of the file to watch its
+            // loss, then sees every terrain of the split instead of the last one.
+            for (std::size_t s = 0; s < 3; ++s) {
+                std::vector<PatchRow>& rows = patch_rows[s];
+                for (std::size_t i = rows.size(); i > 1; --i) {
+                    const float pick = hash_unit_f32(base_seed, static_cast<uint32_t>(i), 29u + static_cast<uint32_t>(s));
+                    std::swap(rows[i - 1u], rows[std::min(i - 1u, static_cast<std::size_t>(pick * static_cast<float>(i)))]);
+                }
+                patch_out[s].write(reinterpret_cast<const char*>(rows.data()), static_cast<std::streamsize>(rows.size() * sizeof(PatchRow)));
+                split_patches[s] = static_cast<uint32_t>(rows.size());
+                patch_out[s].seekp(sizeof(uint32_t), std::ios::beg);
+                patch_out[s].write(reinterpret_cast<const char*>(&split_patches[s]), sizeof(uint32_t));
+                patch_out[s].close();
+            }
+            jsonl_out.close();
+            if (!jsonl_out || !patch_out[0] || !patch_out[1] || !patch_out[2]) {
+                res.error = "Failed writing the dataset (disk full?): " + path_to_utf8(root);
+                return res;
+            }
 
             const auto t1 = std::chrono::steady_clock::now();
             report->total_samples = count;
             report->total_training_patches = total_patches;
             report->total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            report->manifest_path = (root / "dataset_manifest.json").string();
+            report->manifest_path = path_to_utf8(root / "dataset_manifest.json");
 
             nlohmann::json manifest{
                 {"schema", "seedxel.dataset.v1"},
@@ -335,11 +512,23 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
                 {"total_training_patches", report->total_training_patches},
                 {"feature_dim", 8},
                 {"target_dim", 2},
-                {"patches_bin", "training_patches.bin"},
+                {"patches_bin", kPatchFiles[0]},
+                {"val_patches_bin", kPatchFiles[1]},
+                {"test_patches_bin", kPatchFiles[2]},
+                {"train_patches", split_patches[0]},
+                {"val_patches", split_patches[1]},
+                {"test_patches", split_patches[2]},
                 {"records_jsonl", "dataset.jsonl"},
                 {"total_ms", report->total_ms},
             };
-            std::ofstream(report->manifest_path) << manifest.dump(2) << '\n';
+            std::ofstream manifest_out(root / "dataset_manifest.json");
+            manifest_out << manifest.dump(2) << '\n';
+            manifest_out.close();
+            if (!manifest_out) {
+                res.error = "Cannot write " + report->manifest_path;
+                return res;
+            }
+            res.written_files.push_back(report->manifest_path);
 
             res.output.dataset_report = std::move(report);
             res.used_gpu = (ctx.gpu && ctx.gpu->is_ready());
@@ -381,17 +570,22 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
             const float cs = in_hf.cell_size_x();
             const float strength = static_cast<float>(param_f64(node, "strength", 1.0));
             const std::size_t n = hcol->size();
-            const bool is_cynnl_file = (std::filesystem::path(mpath).extension() == ".cynnl");
+            const std::filesystem::path model_file = path_from_utf8(mpath);
+            const bool is_cynnl_file = (model_file.extension() == ".cynnl");
 
             const auto t0 = std::chrono::steady_clock::now();
             std::vector<float> out_buf(n, 0.0f);
-            std::string model_name = std::filesystem::path(mpath).stem().string();
+            std::string model_name = path_to_utf8(model_file.stem());
             std::string task = param_str(node, "task", "erosion_surrogate");
+            if (!is_known_task(task)) {
+                res.error = "ai.neural_infer: unknown task '" + task + "' (erosion_surrogate, flow_predictor)";
+                return res;
+            }
             bool used_cynnl = false;
 
             if (is_cynnl_file) {
 #ifdef SEEDXEL_HAS_CYNNL
-                auto loaded = cynnl::CpuNetwork::load(std::filesystem::path(mpath));
+                auto loaded = cynnl::CpuNetwork::load(model_file);
                 if (!loaded) {
                     res.error = "CyNNL load failed for " + mpath + ": " + loaded.status().message;
                     return res;
@@ -399,28 +593,37 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
                 const auto& net = loaded.value();
                 const uint32_t in_dim = net.inputDim();
                 const uint32_t out_dim = net.outputDim();
-                std::vector<float> batch_in(n * in_dim, 0.0f);
-                std::vector<float> batch_out(n * out_dim, 0.0f);
-
-                for (uint32_t y = 0; y < in_hf.height; ++y) {
-                    for (uint32_t x = 0; x < in_hf.width; ++x) {
-                        const std::size_t idx = static_cast<std::size_t>(y) * in_hf.width + x;
-                        float feat[8];
-                        extract_terrain_features(*hcol, in_hf.width, in_hf.height, cs,
-                                                 stats.min_value, stats.max_value,
-                                                 static_cast<float>(stats.mean_value), x, y, feat);
-                        const uint32_t copy_d = std::min<uint32_t>(8u, in_dim);
-                        for (uint32_t k = 0; k < copy_d; ++k) {
-                            batch_in[idx * in_dim + k] = feat[k];
-                        }
-                    }
+                if (in_dim == 0 || in_dim > kFeatureDim || out_dim == 0) {
+                    res.error = "CyNNL model " + mpath + " reads " + std::to_string(in_dim) + " values and gives " + std::to_string(out_dim) +
+                                ", but Seedxel provides 1 to " + std::to_string(kFeatureDim) + " features and needs one output";
+                    return res;
                 }
-
-                net.infer(batch_in, batch_out, static_cast<uint32_t>(n), true, cynnl::CpuPrecisionMode::Fp32, 0u);
                 const bool is_erosion = (task == "erosion_surrogate");
-                for (std::size_t idx = 0; idx < n; ++idx) {
-                    const float pred = batch_out[idx * out_dim];
-                    out_buf[idx] = is_erosion ? ((*hcol)[idx] + pred * strength) : std::max(0.0f, pred * strength);
+                // Blocks of rows: the feature batch of a large terrain would take gigabytes.
+                const uint32_t rows = std::max(1u, 262144u / in_hf.width);
+                std::vector<float> batch_in, batch_out;
+                for (uint32_t y0 = 0; y0 < in_hf.height; y0 += rows) {
+                    const uint32_t y1 = std::min(in_hf.height, y0 + rows);
+                    const std::size_t count = static_cast<std::size_t>(y1 - y0) * in_hf.width;
+                    batch_in.assign(count * in_dim, 0.0f);
+                    batch_out.assign(count * out_dim, 0.0f);
+                    parallel_for(y0, y1, 8, [&](std::size_t begin, std::size_t end) {
+                        for (std::size_t y = begin; y < end; ++y) {
+                            for (uint32_t x = 0; x < in_hf.width; ++x) {
+                                float feat[kFeatureDim];
+                                extract_terrain_features(*hcol, in_hf.width, in_hf.height, cs,
+                                                         stats.min_value, stats.max_value,
+                                                         static_cast<float>(stats.mean_value), x, static_cast<uint32_t>(y), feat);
+                                std::copy(feat, feat + in_dim, batch_in.begin() + static_cast<std::ptrdiff_t>(((y - y0) * in_hf.width + x) * in_dim));
+                            }
+                        }
+                    });
+                    net.infer(batch_in, batch_out, static_cast<uint32_t>(count), true, cynnl::CpuPrecisionMode::Fp32, 0u);
+                    for (std::size_t i = 0; i < count; ++i) {
+                        const std::size_t idx = static_cast<std::size_t>(y0) * in_hf.width + i;
+                        const float pred = batch_out[i * out_dim];
+                        out_buf[idx] = is_erosion ? ((*hcol)[idx] + pred * strength) : std::max(0.0f, pred * strength);
+                    }
                 }
                 used_cynnl = true;
 #else
@@ -434,41 +637,29 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
                 }
                 model_name = model.name;
                 task = model.task;
-                std::vector<float> a_buf(64, 0.0f);
-                std::vector<float> b_buf(64, 0.0f);
                 const bool is_erosion = (model.task == "erosion_surrogate");
+                std::vector<NeuronActivation> activations(model.layers.size());
+                for (std::size_t l = 0; l < activations.size(); ++l) parse_activation(model.layers[l].activation, activations[l]);
 
-                for (uint32_t y = 0; y < in_hf.height; ++y) {
-                    for (uint32_t x = 0; x < in_hf.width; ++x) {
-                        const std::size_t idx = static_cast<std::size_t>(y) * in_hf.width + x;
-                        float feat[8];
-                        extract_terrain_features(*hcol, in_hf.width, in_hf.height, cs,
-                                                 stats.min_value, stats.max_value,
-                                                 static_cast<float>(stats.mean_value), x, y, feat);
-
-                        std::size_t cur_dim = std::min<std::size_t>(8, model.input_dim);
-                        a_buf.resize(cur_dim);
-                        for (std::size_t k = 0; k < cur_dim; ++k) a_buf[k] = feat[k];
-
-                        for (const auto& layer : model.layers) {
-                            b_buf.resize(layer.out_dim);
-                            for (uint32_t o = 0; o < layer.out_dim; ++o) {
-                                float acc = layer.biases[o];
-                                const float* wrow = layer.weights.data() + static_cast<std::size_t>(o) * layer.in_dim;
-                                for (uint32_t i = 0; i < layer.in_dim; ++i) {
-                                    acc += wrow[i] * a_buf[i];
-                                }
-                                if (layer.activation == "relu") acc = std::max(0.0f, acc);
-                                else if (layer.activation == "tanh") acc = std::tanh(acc);
-                                b_buf[o] = acc;
-                            }
-                            a_buf.swap(b_buf);
+                parallel_for(0, in_hf.height, 4, [&](std::size_t begin, std::size_t end) {
+                    std::vector<float> values, scratch;
+                    for (std::size_t y = begin; y < end; ++y) {
+                        values.resize(static_cast<std::size_t>(model.input_dim) * in_hf.width);
+                        for (uint32_t x = 0; x < in_hf.width; ++x) {
+                            float feat[kFeatureDim];
+                            extract_terrain_features(*hcol, in_hf.width, in_hf.height, cs,
+                                                     stats.min_value, stats.max_value,
+                                                     static_cast<float>(stats.mean_value), x, static_cast<uint32_t>(y), feat);
+                            for (uint32_t k = 0; k < model.input_dim; ++k) values[static_cast<std::size_t>(k) * in_hf.width + x] = feat[k];
                         }
-
-                        const float pred = a_buf.empty() ? 0.0f : a_buf[0];
-                        out_buf[idx] = is_erosion ? ((*hcol)[idx] + pred * strength) : std::max(0.0f, pred * strength);
+                        evaluate_mlp(model, activations, in_hf.width, values, scratch);
+                        for (uint32_t x = 0; x < in_hf.width; ++x) {
+                            const std::size_t idx = y * in_hf.width + x;
+                            const float pred = values[x];
+                            out_buf[idx] = is_erosion ? ((*hcol)[idx] + pred * strength) : std::max(0.0f, pred * strength);
+                        }
                     }
-                }
+                });
             }
             const auto t1 = std::chrono::steady_clock::now();
 
@@ -645,15 +836,17 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
                 val_hist.push_back(v_mse / static_cast<double>(std::max(1u, val_n)));
             }
 
-            if (const auto parent = std::filesystem::path(out_path).parent_path(); !parent.empty()) {
+            const std::filesystem::path model_file = path_from_utf8(out_path);
+            if (const auto parent = model_file.parent_path(); !parent.empty()) {
                 std::error_code ec;
                 std::filesystem::create_directories(parent, ec);
             }
-            const auto save_st = net.save(std::filesystem::path(out_path));
+            const auto save_st = net.save(model_file);
             if (!save_st.ok()) {
                 res.error = "CyNNL save failed: " + save_st.message;
                 return res;
             }
+            res.written_files.push_back(out_path);
             const auto t_train1 = std::chrono::steady_clock::now();
 
             // 3. Run trained CyNNL surrogate on held-out validation terrain for instant preview
@@ -682,7 +875,7 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
             out_hf->set_layer("height", std::move(eroded_pred));
 
             auto nrep = std::make_shared<NeuralInferReport>();
-            nrep->model_name = std::filesystem::path(out_path).stem().string();
+            nrep->model_name = path_to_utf8(model_file.stem());
             nrep->model_path = out_path;
             nrep->task = "erosion_surrogate";
             nrep->output_layer = "height";
@@ -703,11 +896,11 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
         nullptr,
     });
 
-    // 3. ai.generative_prompt_terrain (Prompt-conditioned terrain synthesis + optional external AI worker hook)
+    // 3. ai.generative_prompt_terrain (Prompt-conditioned terrain synthesis)
     registry.register_op({
         "ai.generative_prompt_terrain",
         "AI",
-        "Prompt-conditioned generative terrain node: synthesizes geological terrains from natural language prompts on Vulkan GPU (or delegates to an external PyTorch/Diffusers worker).",
+        "Prompt-conditioned terrain node: picks generation and erosion settings from a fixed table of keywords (alpine, volcanic, canyon, plateau, plain, dune...), on the Vulkan GPU when one is ready.",
         0,
         1,
         {
@@ -793,7 +986,7 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
     registry.register_op({
         "ai.generative_bridge",
         "AI",
-        "Local Python, Diffusers, ONNX or HTTP worker supporting heightfield_superres, mesh_asset_gen (.glb), and texture_pbr_gen, with deterministic offline fallback.",
+        "Local Python, Diffusers, ONNX or HTTP worker supporting heightfield_superres, mesh_asset_gen (.glb), and texture_pbr_gen, with deterministic offline fallback. Super-resolution keeps the extent, the origin and every other layer of the input heightfield. The worker runs with an interpreter and a script allowed on this machine only, and is killed after timeout_s.",
         1,
         1,
         {
@@ -802,8 +995,9 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
             {"prompt", "Prompt", "Text prompt conditioning the external generative model", std::string("haussmann limestone facade with ornate wrought-iron balcony")},
             {"model_path", "Model / Checkpoint Path", "Optional local .onnx, .safetensors, or HuggingFace model ID", std::string{}},
             {"endpoint_url", "HTTP Endpoint URL", "Local HTTP base URL serving /sdapi/v1/txt2img or /generate_glb", std::string("http://127.0.0.1:8188")},
-            {"worker_script", "Python Worker Script", "Path to seedxel_genai_worker.py (auto-resolved if empty)", std::string("scripts/genai_bridge/seedxel_genai_worker.py")},
-            {"python_exe", "Python Executable", "Python interpreter path (empty = auto)", std::string{}},
+            {"worker_script", "Python Worker Script", "Empty or default = the worker shipped with Seedxel. Otherwise a .py file inside a directory listed in SEEDXEL_SCRIPT_DIRS", std::string("scripts/genai_bridge/seedxel_genai_worker.py")},
+            {"python_exe", "Python Executable", "Empty = auto. Otherwise a Python found in PATH, registered on this machine, or named by SEEDXEL_PYTHON", std::string{}},
+            {"timeout_s", "Timeout (s)", "The worker and its child processes are killed after this delay", 300.0},
             {"scale_factor", "Super-Res Scale", "Upscaling factor for heightfield_superres (2 or 4)", int64_t{2}},
             {"seed", "Seed", "Deterministic RNG seed", int64_t{2026}},
         },
@@ -829,16 +1023,35 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
                 return res;
             }
 
-            // Jobs may share a seed, but must never read another job's files.
-            std::error_code ec;
-            const auto temp = std::filesystem::temp_directory_path(ec);
-            if (ec) { res.error = ec.message(); return res; }
-            const auto job_dir = temp / ("seedxel_genai_" + std::to_string(seed) + "_" +
-                                         std::to_string(std::random_device{}()));
-            if (!std::filesystem::create_directory(job_dir, ec)) {
-                res.error = "Cannot create isolated worker directory: " + job_dir.string();
+            if (task != "heightfield_superres" && task != "mesh_asset_gen" && task != "texture_pbr_gen") {
+                res.error = "Unsupported ai.generative_bridge task: " + task + " (heightfield_superres, mesh_asset_gen, texture_pbr_gen)";
                 return res;
             }
+            if (backend == "http_local" && !endpoint_url.starts_with("http://") && !endpoint_url.starts_with("https://")) {
+                res.error = "ai.generative_bridge: endpoint_url must start with http:// or https://";
+                return res;
+            }
+            const bool wants_worker = backend != "procedural_fallback";
+            std::string worker_notes;
+            std::filesystem::path script_p, interpreter;
+            bool can_run = false;
+            if (wants_worker) {
+                if (!resolve_script(worker_script, "seedxel_genai_worker.py", script_p, res.error)) return res;
+                can_run = resolve_python(python_exe, interpreter, worker_notes);
+                if (!can_run && !python_exe.empty()) { res.error = worker_notes; return res; }
+            }
+
+            std::error_code ec;
+            std::optional<TemporaryDirectory> job; // Removed with everything in it when this call ends
+            if (wants_worker || task != "heightfield_superres") {
+                try {
+                    job.emplace("seedxel_genai_job");
+                } catch (const std::exception& e) {
+                    res.error = std::string("Cannot create a worker directory: ") + e.what();
+                    return res;
+                }
+            }
+            const std::filesystem::path job_dir = job ? job->path() : std::filesystem::path();
 
             const std::filesystem::path req_path = job_dir / "request.json";
             const std::filesystem::path resp_path = job_dir / "response.json";
@@ -853,19 +1066,17 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
             if (has_input_hf) {
                 in_hcol = resolve_heightfield_cpu(*inputs[0].heightfield, "height", ctx, &res.pcie_download_bytes, &res.error);
                 if (!in_hcol) return res;
-                if (backend != "procedural_fallback" &&
-                    !io::write_exr_f32(in_hf_path.string(), inputs[0].heightfield->width,
+                if (can_run &&
+                    !io::write_exr_f32(path_to_utf8(in_hf_path), inputs[0].heightfield->width,
                                        inputs[0].heightfield->height, in_hcol->data(), &res.error)) return res;
             }
 
             bool worker_succeeded = false;
             std::string worker_backend_used = "procedural_fallback";
-            std::string worker_notes;
 
-            if (backend == "python_worker" || backend == "onnx_external" || backend == "http_local") {
-                const std::filesystem::path script_p = bundled_script(worker_script, "seedxel_genai_worker.py");
+            if (can_run) {
                 if (!std::filesystem::is_regular_file(script_p, ec)) {
-                    worker_notes = "Worker script not found: " + script_p.string();
+                    worker_notes = "Worker script not found: " + path_to_utf8(script_p);
                 } else {
                     nlohmann::json req{
                         {"schema", "seedxel.genai_bridge.v1"},
@@ -876,20 +1087,20 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
                         {"endpoint_url", endpoint_url},
                         {"scale_factor", scale_f},
                         {"seed", seed},
-                        {"input_height_exr", has_input_hf ? in_hf_path.string() : ""},
-                        {"output_height_exr", out_hf_path.string()},
-                        {"output_mesh_glb", out_glb_path.string()},
-                        {"output_texture_png", out_tex_path.string()},
-                        {"response_json", resp_path.string()},
+                        {"input_height_exr", has_input_hf ? path_to_utf8(in_hf_path) : ""},
+                        {"output_height_exr", path_to_utf8(out_hf_path)},
+                        {"output_mesh_glb", path_to_utf8(out_glb_path)},
+                        {"output_texture_png", path_to_utf8(out_tex_path)},
+                        {"response_json", path_to_utf8(resp_path)},
                     };
                     {
                         std::ofstream ro(req_path);
-                        ro << req.dump(2) << '\n';
+                        ro << req.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
                         ro.close();
                         if (!ro) { res.error = "Failed writing worker request"; return res; }
                     }
 
-                    if (run_python(python_exe, {script_p.string(), "--request", req_path.string()}, worker_notes)
+                    if (run_python(interpreter, script_p, {"--request", path_to_utf8(req_path)}, param_f64(node, "timeout_s", 300.0), worker_notes)
                         && std::filesystem::exists(resp_path, ec)) {
                         try {
                             std::ifstream ri(resp_path);
@@ -910,71 +1121,81 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
 
             // Consume external worker outputs OR run built-in deterministic fallback so DAG always produces valid geometry!
             if (task == "heightfield_superres") {
+                const uint32_t sw = has_input_hf ? inputs[0].heightfield->width : 64u;
+                const uint32_t sh = has_input_hf ? inputs[0].heightfield->height : 64u;
+                uint32_t ow = 0, oh = 0;
+                std::vector<float> out_h;
                 bool loaded = false;
                 if (worker_succeeded && std::filesystem::exists(out_hf_path, ec)) {
-                    uint32_t ow = 0, oh = 0;
-                    std::vector<float> odata;
                     std::string herr;
-                    if (io::read_heightfield_file(out_hf_path.string(), ow, oh, odata, &herr) && ow > 0 && oh > 0) {
-                        auto hf = std::make_shared<Heightfield>();
-                        hf->width = ow;
-                        hf->height = oh;
-                        hf->world_size_x = has_input_hf ? inputs[0].heightfield->world_size_x : 1000.0f;
-                        hf->world_size_z = has_input_hf ? inputs[0].heightfield->world_size_z : 1000.0f;
-                        hf->set_layer("height", std::move(odata));
-                        res.output.heightfield = std::move(hf);
-                        loaded = true;
-                    }
+                    loaded = io::read_heightfield_file(path_to_utf8(out_hf_path), ow, oh, out_h, &herr) && ow > 0 && oh > 0 &&
+                             std::all_of(out_h.begin(), out_h.end(), [](float v) { return std::isfinite(v); });
+                    if (!loaded) worker_notes = "Worker returned an unusable heightfield" + (herr.empty() ? std::string{} : ": " + herr);
                 }
                 if (!loaded) {
                     worker_backend_used = "procedural_fallback";
-                    // Built-in bicubic + spectral detail neural-surrogate super-resolution fallback
-                    const uint32_t sw = has_input_hf ? inputs[0].heightfield->width : 64u;
-                    const uint32_t sh = has_input_hf ? inputs[0].heightfield->height : 64u;
-                    const uint32_t ow = std::min<uint32_t>(2048u, sw * scale_f);
-                    const uint32_t oh = std::min<uint32_t>(2048u, sh * scale_f);
-                    std::vector<float> out_h(static_cast<std::size_t>(ow) * oh, 0.0f);
-                    for (uint32_t y = 0; y < oh; ++y) {
-                        const float fy = static_cast<float>(y) / static_cast<float>(std::max(1u, oh - 1u)) * static_cast<float>(sh - 1u);
-                        const uint32_t y0 = static_cast<uint32_t>(fy);
-                        const uint32_t y1 = std::min(sh - 1u, y0 + 1u);
-                        const float ty = fy - static_cast<float>(y0);
-                        for (uint32_t x = 0; x < ow; ++x) {
-                            const float fx = static_cast<float>(x) / static_cast<float>(std::max(1u, ow - 1u)) * static_cast<float>(sw - 1u);
-                            const uint32_t x0 = static_cast<uint32_t>(fx);
-                            const uint32_t x1 = std::min(sw - 1u, x0 + 1u);
-                            const float tx = fx - static_cast<float>(x0);
-                            float base_v = 0.0f;
-                            if (in_hcol) {
-                                const float v00 = (*in_hcol)[static_cast<std::size_t>(y0) * sw + x0];
-                                const float v10 = (*in_hcol)[static_cast<std::size_t>(y0) * sw + x1];
-                                const float v01 = (*in_hcol)[static_cast<std::size_t>(y1) * sw + x0];
-                                const float v11 = (*in_hcol)[static_cast<std::size_t>(y1) * sw + x1];
-                                base_v = (v00 * (1.0f - tx) + v10 * tx) * (1.0f - ty) +
-                                         (v01 * (1.0f - tx) + v11 * tx) * ty;
-                            }
-                            // Multi-octave high-frequency rock micro-relief synthesized from prompt seed
-                            const float wx = static_cast<float>(x) * 0.17f;
-                            const float wz = static_cast<float>(y) * 0.17f;
-                            const float detail = (std::sin(wx * 1.9f + wz * 1.3f) * std::cos(wx * 0.8f - wz * 2.1f) +
-                                                  0.5f * std::sin(wx * 4.3f - wz * 3.7f)) * 0.65f;
-                            out_h[static_cast<std::size_t>(y) * ow + x] = base_v + detail;
-                        }
+                    // Catmull-Rom upsampling plus relief below the input cell size, drawn from the seed and the prompt.
+                    // The result is never smaller than the input; beyond 4096 samples the scale is reduced.
+                    const double scale = std::min<double>(scale_f, std::max(1.0, 4096.0 / std::max(sw, sh)));
+                    ow = static_cast<uint32_t>(std::lround(sw * scale));
+                    oh = static_cast<uint32_t>(std::lround(sh * scale));
+                    if (scale < scale_f) {
+                        worker_notes += (worker_notes.empty() ? "" : "; ") + ("scale reduced to stay within 4096 samples: " + std::to_string(ow) + "x" + std::to_string(oh));
                     }
-                    auto hf = std::make_shared<Heightfield>();
-                    hf->width = ow;
-                    hf->height = oh;
-                    hf->world_size_x = has_input_hf ? inputs[0].heightfield->world_size_x : 1000.0f;
-                    hf->world_size_z = has_input_hf ? inputs[0].heightfield->world_size_z : 1000.0f;
-                    hf->set_layer("height", std::move(out_h));
-                    res.output.heightfield = std::move(hf);
+                    out_h = in_hcol ? resample_layer(*in_hcol, sw, sh, ow, oh, Resample::CatmullRom)
+                                    : std::vector<float>(static_cast<std::size_t>(ow) * oh, 0.0f);
+                    uint32_t noise_seed = hash_u32(seed ^ 0x5eedu);
+                    for (const char c : prompt) noise_seed = hash_u32(noise_seed ^ static_cast<unsigned char>(c));
+                    const float cell = has_input_hf ? inputs[0].heightfield->cell_size_x() : 1.0f;
+                    const std::vector<float> base = out_h;
+                    const float to_input_x = ow > 1u ? static_cast<float>(sw - 1u) / static_cast<float>(ow - 1u) : 0.0f;
+                    const float to_input_y = oh > 1u ? static_cast<float>(sh - 1u) / static_cast<float>(oh - 1u) : 0.0f;
+                    parallel_for(0, oh, 32, [&](std::size_t begin, std::size_t end) {
+                        for (std::size_t y = begin; y < end; ++y) {
+                            for (uint32_t x = 0; x < ow; ++x) {
+                                // Steep ground is rough, flat ground stays usable.
+                                const std::size_t xa = x > 0 ? x - 1u : 0u, xb = std::min<std::size_t>(ow - 1u, x + 1u);
+                                const std::size_t ya = y > 0 ? y - 1u : 0u, yb = std::min<std::size_t>(oh - 1u, y + 1u);
+                                const float gx = (base[y * ow + xb] - base[y * ow + xa]) / std::max(1e-3f, static_cast<float>(xb - xa) * to_input_x * cell);
+                                const float gy = (base[yb * ow + x] - base[ya * ow + x]) / std::max(1e-3f, static_cast<float>(yb - ya) * to_input_y * cell);
+                                const float rough = 0.02f + 0.12f * std::min(1.5f, std::sqrt(gx * gx + gy * gy));
+                                const float u = static_cast<float>(x) * to_input_x, v = static_cast<float>(y) * to_input_y;
+                                const float relief = value_noise(u * 0.9f, v * 0.9f, noise_seed) +
+                                                     0.5f * value_noise(u * 1.9f, v * 1.9f, noise_seed + 1u) +
+                                                     0.25f * value_noise(u * 3.9f, v * 3.9f, noise_seed + 2u);
+                                out_h[y * ow + x] = base[y * ow + x] + relief * rough * cell;
+                            }
+                        }
+                    });
                 }
+                auto hf = std::make_shared<Heightfield>();
+                if (has_input_hf) {
+                    const Heightfield& src = *inputs[0].heightfield;
+                    hf->world_size_x = src.world_size_x;
+                    hf->world_size_z = src.world_size_z;
+                    hf->origin = src.origin;
+                    for (const std::string& name : src.layer_names()) {
+                        if (name == "height") continue;
+                        auto col = resolve_heightfield_cpu(src, name, ctx, &res.pcie_download_bytes, &res.error);
+                        if (!col) return res;
+                        // Painted zones and densities hold codes that must not be blended.
+                        const bool painted = name == "zone_paint" || name == "density_paint";
+                        hf->set_layer(name, resample_layer(*col, sw, sh, ow, oh, painted ? Resample::Nearest : Resample::Bilinear));
+                    }
+                } else {
+                    hf->world_size_x = 1000.0f;
+                    hf->world_size_z = 1000.0f;
+                }
+                hf->width = ow;
+                hf->height = oh;
+                hf->set_layer("height", std::move(out_h));
+                res.output.heightfield = std::move(hf);
             } else if (task == "mesh_asset_gen") {
                 auto mesh = std::make_shared<PolyMesh>();
                 bool loaded = false;
                 if (worker_succeeded && std::filesystem::exists(out_glb_path, ec)) {
                     std::string merr;
-                    loaded = io::read_mesh_universal(out_glb_path.string(), *mesh, &merr);
+                    loaded = io::read_mesh_universal(path_to_utf8(out_glb_path), *mesh, &merr);
                 }
                 if (!loaded) {
                     worker_backend_used = "procedural_fallback";
@@ -1014,21 +1235,30 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
                     mesh->positions = p; mesh->normals = n; mesh->uvs = uv; mesh->indices = idx;
                     mesh->material_name = "GenAI_FacadeBay";
                     mesh->residency = BufferResidency::CpuOnly;
-                    if (!io::write_mesh_glb(out_glb_path.string(), *mesh, &res.error)) return res;
+                    if (!io::write_mesh_glb(path_to_utf8(out_glb_path), *mesh, &res.error)) return res;
                 }
+                std::filesystem::path kept;
+                if (!keep_generated_file(out_glb_path, kept, res.error)) return res;
+                res.written_files.push_back(path_to_utf8(kept));
                 res.output.mesh = std::move(mesh);
-                res.output.metadata["genai_output_glb"] = out_glb_path.string();
-            } else if (task == "texture_pbr_gen") {
+                res.output.metadata["genai_output_glb"] = path_to_utf8(kept);
+            } else {
                 if (!worker_succeeded || !std::filesystem::exists(out_tex_path, ec)) {
                     worker_backend_used = "procedural_fallback";
                     // Synthesize deterministic 256x256 stone/facade PBR albedo texture PNG
+                    // Stone courses whose tone varies block by block with the seed and the prompt.
+                    uint32_t tone_seed = hash_u32(seed ^ 0x7e47u);
+                    for (const char c : prompt) tone_seed = hash_u32(tone_seed ^ static_cast<unsigned char>(c));
                     const uint32_t tw = 256, th = 256;
                     std::vector<uint8_t> rgba(static_cast<std::size_t>(tw) * th * 4u, 255u);
                     for (uint32_t y = 0; y < th; ++y) {
                         for (uint32_t x = 0; x < tw; ++x) {
                             const float n1 = 0.5f + 0.5f * std::sin(static_cast<float>(x) * 0.09f) * std::cos(static_cast<float>(y) * 0.09f);
                             const bool mortar = ((y % 32) < 2) || (((x + (y / 32) * 32) % 64) < 2);
-                            const float v = mortar ? 0.55f : (0.76f + 0.18f * n1);
+                            const uint32_t row = y / 32u;
+                            const uint32_t block = ((x + row * 32u) % 256u) / 64u;
+                            const float tone = 0.14f * (hash_unit_f32(tone_seed, row, block) - 0.5f) + 0.05f * (hash_unit_f32(tone_seed, x, y) - 0.5f);
+                            const float v = mortar ? 0.55f : (0.78f + 0.12f * n1 + tone);
                             const std::size_t o = (static_cast<std::size_t>(y) * tw + x) * 4u;
                             rgba[o + 0] = static_cast<uint8_t>(std::clamp(v * 232.0f, 0.0f, 255.0f));
                             rgba[o + 1] = static_cast<uint8_t>(std::clamp(v * 222.0f, 0.0f, 255.0f));
@@ -1036,17 +1266,20 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
                             rgba[o + 3] = 255u;
                         }
                     }
-                    if (!sx::write_png_rgba8(out_tex_path.string(), tw, th, rgba.data(), &res.error)) return res;
+                    if (!sx::write_png_rgba8(path_to_utf8(out_tex_path), tw, th, rgba.data(), &res.error)) return res;
                 }
-                res.output.metadata["genai_output_texture"] = out_tex_path.string();
-            } else {
-                res.error = "Unsupported ai.generative_bridge task: " + task;
-                return res;
+                std::filesystem::path kept;
+                if (!keep_generated_file(out_tex_path, kept, res.error)) return res;
+                res.written_files.push_back(path_to_utf8(kept));
+                res.output.metadata["genai_output_texture"] = path_to_utf8(kept);
             }
+            // The requested backend may work next time: a substitute is not kept in the cache.
+            res.cacheable = !wants_worker || (worker_backend_used != "procedural_fallback" &&
+                                              (backend == "python_worker" || worker_backend_used != "python_worker_glb_synth"));
 
             const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             auto report = std::make_shared<NeuralInferReport>();
-            report->model_name = model_path.empty() ? ("genai_" + task) : std::filesystem::path(model_path).filename().string();
+            report->model_name = model_path.empty() ? ("genai_" + task) : path_to_utf8(path_from_utf8(model_path).filename());
             report->model_path = model_path;
             report->task = task;
             report->output_layer = worker_backend_used;
@@ -1063,8 +1296,8 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
             return res;
         },
         [](const NodeInstance& node) {
-            return io::file_mtime_token(param_str(node, "model_path")) + "|" +
-                   io::file_mtime_token(param_str(node, "worker_script"));
+            return io::file_mtime_token(param_str(node, "model_path")) + "|" + python_settings_token() + "|" +
+                   script_token(param_str(node, "worker_script"), "seedxel_genai_worker.py");
         },
     });
 
@@ -1072,7 +1305,8 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
         "ai.train_external",
         "AI",
         "Train a terrain surrogate on ai.generate_dataset patches using the supplied Python trainer. "
-        "Exports a .sxnn.json for ai.neural_infer and optionally an ONNX file with PyTorch.",
+        "Exports a .sxnn.json for ai.neural_infer and optionally an ONNX file with PyTorch. The trainer runs with an "
+        "interpreter and a script allowed on this machine only, and is killed after timeout_s.",
         1, 1,
         {
             {"patches_bin", "Training patches", "training_patches.bin, or connect ai.generate_dataset", std::string{}},
@@ -1080,9 +1314,10 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
             {"onnx_out", "ONNX", "Optional ONNX path (requires PyTorch)", std::string{}},
             {"epochs", "Epochs", "Number of training passes", int64_t{80}},
             {"hidden", "Hidden units", "Width of the PyTorch network", int64_t{32}},
-            {"python_exe", "Python executable", "Python interpreter path (empty = auto)", std::string{}},
-            {"trainer_script", "Trainer", "Path to the Seedxel trainer",
+            {"python_exe", "Python executable", "Empty = auto. Otherwise a Python found in PATH, registered on this machine, or named by SEEDXEL_PYTHON", std::string{}},
+            {"trainer_script", "Trainer", "Empty or default = the trainer shipped with Seedxel. Otherwise a .py file inside a directory listed in SEEDXEL_SCRIPT_DIRS",
                 std::string("scripts/genai_bridge/train_seedxel_model.py")},
+            {"timeout_s", "Timeout (s)", "The trainer and its child processes are killed after this delay", 3600.0},
         },
         [](const NodeInstance& node, const std::vector<GeometryContainer>& inputs, const EvalContext&) -> OpResult {
             OpResult res;
@@ -1095,24 +1330,39 @@ void register_ai_operators(graph::OperatorRegistry& registry) {
                 res.error = "Provide training patches and a destination model path";
                 return res;
             }
+            std::filesystem::path script, interpreter;
+            if (!resolve_script(param_str(node, "trainer_script"), "train_seedxel_model.py", script, res.error) ||
+                !resolve_python(param_str(node, "python_exe"), interpreter, res.error)) return res;
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(path_from_utf8(patches), ec)) {
+                res.error = "Training patches not found: " + patches;
+                return res;
+            }
             std::vector<std::string> args{
-                bundled_script(param_str(node, "trainer_script"), "train_seedxel_model.py"),
                 "--patches", patches, "--out-sxnn", model,
                 "--epochs", std::to_string(param_i64(node, "epochs", 80)),
                 "--hidden", std::to_string(param_i64(node, "hidden", 32)),
             };
             if (!onnx.empty()) args.insert(args.end(), {"--out-onnx", onnx});
-            if (!run_python(param_str(node, "python_exe"), std::move(args), res.error)) return res;
+            if (!run_python(interpreter, script, args, param_f64(node, "timeout_s", 3600.0), res.error)) return res;
             NeuralModelSpec spec;
             if (!load_sxnn_model(model, spec, &res.error)) return res;
+            res.written_files.push_back(model);
+            if (!onnx.empty()) {
+                if (!std::filesystem::is_regular_file(path_from_utf8(onnx), ec)) {
+                    res.error = "The trainer did not write the ONNX file: " + onnx;
+                    return res;
+                }
+                res.written_files.push_back(onnx);
+            }
             res.output.metadata["trained_model"] = model;
             if (!onnx.empty()) res.output.metadata["trained_onnx"] = onnx;
             res.ok = true;
             return res;
         },
         [](const NodeInstance& node) {
-            return io::file_mtime_token(param_str(node, "patches_bin")) + "|" +
-                   io::file_mtime_token(param_str(node, "trainer_script"));
+            return io::file_mtime_token(param_str(node, "patches_bin")) + "|" + python_settings_token() + "|" +
+                   script_token(param_str(node, "trainer_script"), "train_seedxel_model.py");
         },
     });
 }

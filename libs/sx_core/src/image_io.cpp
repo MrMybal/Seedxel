@@ -1,10 +1,9 @@
 #include "sx/core/image_io.hpp"
 
+#include "sx/core/file.hpp"
+
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
-
-#include <filesystem>
-#include <fstream>
 
 namespace sx {
 
@@ -18,19 +17,12 @@ bool write_png_rgba8(const std::string& path,
         return false;
     }
 
-    std::error_code ec;
-    const std::filesystem::path p(path);
-    if (p.has_parent_path()) {
-        std::filesystem::create_directories(p.parent_path(), ec);
-    }
-
-    const int stride = static_cast<int>(width * 4u);
-    const int ok = stbi_write_png(path.c_str(), static_cast<int>(width), static_cast<int>(height), 4, rgba, stride);
-    if (!ok) {
-        if (error_out) *error_out = "stbi_write_png failed for: " + path;
+    std::vector<uint8_t> png;
+    if (!encode_png_rgba8(width, height, rgba, png)) {
+        if (error_out) *error_out = "Cannot encode PNG image: " + path;
         return false;
     }
-    return true;
+    return write_file(path, {reinterpret_cast<const char*>(png.data()), png.size()}, error_out);
 }
 
 bool encode_png_rgba8(uint32_t width,
@@ -58,25 +50,12 @@ bool write_pfm_f32(const std::string& path,
         return false;
     }
 
-    std::error_code ec;
-    const std::filesystem::path p(path);
-    if (p.has_parent_path()) {
-        std::filesystem::create_directories(p.parent_path(), ec);
-    }
-
-    std::ofstream out(path, std::ios::binary);
-    if (!out) {
-        if (error_out) *error_out = "Cannot open PFM output file: " + path;
-        return false;
-    }
-    out << "Pf\n" << width << " " << height << "\n-1.0\n";
+    AtomicFile file;
+    if (!file.open(path, error_out)) return false;
+    file.write("Pf\n" + std::to_string(width) + " " + std::to_string(height) + "\n-1.0\n");
     // PFM rows are stored bottom-to-top.
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint32_t src_row = height - 1u - y;
-        out.write(reinterpret_cast<const char*>(data + static_cast<std::size_t>(src_row) * width),
-                  static_cast<std::streamsize>(width * sizeof(float)));
-    }
-    return static_cast<bool>(out);
+    for (uint32_t y = height; y-- > 0;) file.write(data + static_cast<std::size_t>(y) * width, width * sizeof(float));
+    return file.commit(error_out);
 }
 
 } // namespace sx

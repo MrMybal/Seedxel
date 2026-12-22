@@ -5,7 +5,7 @@ description: Écrivez un aperçu du terrain et entraînez un petit modèle d’�
 section: Guide d’utilisation
 parent: automation
 order: 6
-sourceRevision: 2
+sourceRevision: 3
 ---
 
 ## Créer un aperçu {#preview}
@@ -63,7 +63,7 @@ Vérifiez la présence de `samples/training_patches.bin` avant l’entraînement
 
 ## Utiliser un script local {#workers}
 
-Partez de la racine du projet ou du paquet, ou indiquez des chemins absolus pour `worker_script`, `trainer_script` et `python_exe`. Utilisez uniquement des scripts et des modèles de confiance. Reliez `ai.generate_dataset` à `ai.train_external` et indiquez dans `model_out` un chemin accessible en écriture pour le fichier `.sxnn.json`. Passez ce chemin dans `model_path` sur un nœud `ai.neural_infer` relié à un terrain. L’entraînement utilise PyTorch si disponible et une régression linéaire sinon. L’option `onnx_out` nécessite l’exporteur ONNX de PyTorch.
+Gardez les valeurs par défaut de `worker_script`, `trainer_script` et `python_exe` pour utiliser les scripts livrés et le Python trouvé sur la machine. Un graphe ne peut choisir qu’un Python du PATH ou enregistré sur la machine, et un script livré avec Seedxel. Pour en autoriser d’autres, indiquez un interpréteur dans `SEEDXEL_PYTHON` et une liste de dossiers, séparés comme dans PATH, dans `SEEDXEL_SCRIPT_DIRS`. `timeout_s` arrête un script trop long. Utilisez uniquement des scripts et des modèles de confiance. Reliez `ai.generate_dataset` à `ai.train_external` et indiquez dans `model_out` un chemin accessible en écriture pour le fichier `.sxnn.json`. Passez ce chemin dans `model_path` sur un nœud `ai.neural_infer` relié à un terrain. L’entraînement utilise PyTorch si disponible et une régression linéaire sinon. L’option `onnx_out` nécessite l’exporteur ONNX de PyTorch.
 
 Le nœud `ai.generative_bridge` indique le moteur utilisé dans `metadata.genai_backend` et les détails dans `genai_notes`. Pour `heightfield_superres`, choisissez `onnx_external`, reliez un champ de hauteur et installez NumPy, ONNX Runtime et OpenEXR 3.3 ou ultérieur. Le modèle doit accepter un seul tenseur float32 de forme `[1, 1, H, W]` et produire une carte agrandie selon `scale_factor`. Le modèle issu de l’entraînement sur les échantillons de terrain utilise un autre format d’entrée.
 

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Containers/Ticker.h"
 #include "UObject/Object.h"
 #include "SeedxelLiveLinkClient.generated.h"
 
@@ -54,11 +55,21 @@ public:
     UFUNCTION(BlueprintCallable, Category = "Seedxel|LiveLink")
     bool SendCookRequest();
 
-    // Polls incoming JSON-line messages; returns true when a new scene_update arrived and auto-syncs TargetActor.
+    // Reads the messages received so far and returns true when a scene_update was among them. The latest one is imported on
+    // TargetActor: its world package if it names one, otherwise its .glb. OutSummary tells how the import went, or why the
+    // connection ended.
     UFUNCTION(BlueprintCallable, Category = "Seedxel|LiveLink")
     bool PollUpdates(ASeedxelWorldActor* TargetActor, FSeedxelLiveUpdateInfo& OutUpdate, FString& OutSummary);
 
+    // Polls by itself in the editor until Disconnect, the end of the connection or the removal of TargetActor, and logs each import.
+    UFUNCTION(BlueprintCallable, Category = "Seedxel|LiveLink")
+    void StartAutoSync(ASeedxelWorldActor* TargetActor, float IntervalSeconds = 0.25f);
+
 private:
+    bool SendLine(const FString& Json);
+    bool ReceivePending(FString& OutError);
+
     FSocket* Socket = nullptr;
-    FString RxBuffer;
+    TArray<uint8> RxBuffer; // UTF-8, as a character can be split between two packets
+    FTSTicker::FDelegateHandle AutoSync;
 };

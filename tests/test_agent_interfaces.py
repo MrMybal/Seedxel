@@ -145,6 +145,22 @@ def exercise(invoke, work, bundled=False):
     assert float(cook(add("sim.neural_fluid", root))["metadata"]["fluid_max_speed_ms"]) > 0
     assert cook(add("city.to_mesh", root, pierce_openings=True))["mesh"]["triangles"] > 0
 
+    junctions = add("roads.generate_intersections", root)
+    assert cook(junctions)["curves"]["intersections"] > 0
+    assert cook(add("foliage.forest", junctions, years=40))["instances"]["count"] > 0
+
+    call("graph.set_output", node_id=root)
+    city = call("city.summary")
+    page = call("city.list_buildings", limit=5)
+    assert page["total"] == city["buildings"] and len(page["items"]) == 5 and page["next_offset"] == 5
+    building = call("city.get_building", index=page["items"][0]["index"], limit=3)
+    assert building["rooms_page"]["total"] == page["items"][0]["rooms"]
+    before = len(call("graph.get")["nodes"])
+    extra = add("roads.to_mesh", root)
+    call("graph.disconnect", to_node=extra)
+    call("graph.remove_node", node_id=extra)
+    assert call("graph.undo")["nodes"] == before + 1 and call("graph.redo")["nodes"] == before
+
     print("Testing Python bridge, modular kit, trees, PBR maps and animation files")
     worker = dict(python_exe=sys.executable)
     if not bundled:
@@ -175,6 +191,10 @@ def exercise(invoke, work, bundled=False):
     animated = add("physics.fracture_and_destroy", building_index=-1, sim_frames=12)
     exported = cook(add("physics.export_destruction_anim", animated,
                         output_prefix=str(work / "scene")))["metadata"]
+    pieces = call("destruction.list_pieces", target_node=animated, limit=2)
+    assert pieces["total"] == call("destruction.summary", target_node=animated)["pieces"]
+    track = call("destruction.get_frames", target_node=animated, pieces=[0], max_frames=5)["pieces"][0]["track"]
+    assert len(track) == 5 and len(track[0]) == 6
     for key in ("exported_anim_usda", "exported_vat_pos", "exported_vat_rot",
                 "exported_vat_meta", "exported_vat_rest_glb"):
         assert Path(exported[key]).stat().st_size > 0
@@ -260,6 +280,7 @@ def exercise(invoke, work, bundled=False):
         "city.apply_cga_grammar", "world.generate_countryside", "city.assemble_modular_kit",
         "edit.paint_zone_mask", "edit.draw_road_spline", "mat.generate_pbr_textures",
         "foliage.generate_tree_mesh", "physics.material_fracture", "physics.export_destruction_anim",
+        "roads.generate_intersections", "foliage.forest",
         "sim.fluid_3d_eulerian", "sim.crowd_and_traffic", "ai.generative_bridge", "ai.train_external",
     }
     assert expected <= seen, expected - seen

@@ -1,6 +1,10 @@
 add_executable(seedxel-cli
     src/main.cpp
 )
+if(MSVC)
+    # Command-line arguments and file names in UTF-8.
+    target_sources(seedxel-cli PRIVATE src/seedxel-cli.manifest)
+endif()
 target_link_libraries(seedxel-cli PRIVATE
     Seedxel::Mcp
 )

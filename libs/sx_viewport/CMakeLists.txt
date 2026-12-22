@@ -1,5 +1,11 @@
 add_library(sx_viewport STATIC
     src/renderer_3d.cpp
+    src/native_renderer.cpp
+    src/scene_builder.cpp
+    src/scene_buildings.cpp
+    src/scene_glb.cpp
+    src/scene_instances.cpp
+    src/scene_section.cpp
     src/cyveyl_backend.cpp
 )
 add_library(Seedxel::Viewport ALIAS sx_viewport)

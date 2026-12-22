@@ -1,4 +1,5 @@
 add_library(sx_gpu STATIC
+    src/gpu_device.cpp
     src/slang_compiler.cpp
     src/vulkan_context.cpp
 )
@@ -26,3 +27,6 @@ else()
 endif()
 
 seedxel_apply_warnings(sx_gpu)
+
+# The SPIR-V files are loaded at run time: everything linking this library needs them up to date.
+add_dependencies(sx_gpu seedxel_shaders)
