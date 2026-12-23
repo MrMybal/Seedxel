@@ -5,7 +5,7 @@ description: Tracez les rues, aménagez les bâtiments et faites pousser une for
 section: Guide d’utilisation
 parent: studio
 order: 3
-sourceRevision: 1
+sourceRevision: 2
 ---
 
 ## Tracer les rues {#streets}
@@ -36,4 +36,4 @@ Chaque bâtiment a des pièces, des portes, des escaliers et des meubles. Les gr
 
 Ajoutez **foliage.forest** après les routes ou les bâtiments. **Years** fixe l’âge de la forêt : les bouleaux et les pins pionniers arrivent d’abord, les chênes et les érables ensuite. Le mélange dépend de l’altitude, de la pente et de l’humidité. **Storms** et **Dead Wood** laissent des arbres morts, des troncs au sol et des souches. **Walking Trails** trace des sentiers depuis les routes.
 
-Pour un couvert plus léger, sans cette évolution, utilisez **foliage.ecosystem**. Le nombre de plantes suit désormais la taille de la carte. Désactivez **scale_with_area** pour retrouver l’ancienne densité au-delà de 1024 m.
+Pour un couvert plus léger, sans cette évolution, utilisez **foliage.ecosystem**. Si la surface de la carte dépasse celle d’un carré de 1 024 m de côté, **Scale With Area** augmente le nombre de points candidats. Désactivez cette option pour conserver le même nombre de candidats quand vous agrandissez la carte.

@@ -12,7 +12,7 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Licence de l’application</sub><br><a href="LICENSE"><strong>GPL-3.0-or-later</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>0.1.0</strong></a><br><strong>À compiler</strong></p>
+      <p><sub>Version publiée</sub><br><a href="VERSION.fr.md"><strong>0.1.0</strong></a><br><a href="https://github.com/MrMybal/Seedxel/releases/tag/v0.1.0">Télécharger</a></p>
       <sub>Windows · Linux</sub>
     </td>
   </tr>
@@ -22,13 +22,17 @@
 
 Seedxel est un éditeur et un moteur en ligne de commande écrits en C++20 pour les artistes et les développeurs de mondes procéduraux. Partez d’un champ de hauteur, tracez des routes sur les versants, puis peuplez le quartier de bâtiments et d’arbres. Enregistrez le graphe pour revenir sur un choix ou calculer une autre vue par script.
 
-> **Seedxel 0.1.0** · [Télécharger les installeurs et les ZIP portables pour Windows et Linux x64](https://github.com/MrMybal/Seedxel/releases/tag/v0.1.0). Consultez les [notes de version et limites](VERSION.fr.md) et le [suivi des problèmes](https://github.com/MrMybal/Seedxel/issues).
+> **Développement sur `main`** · Compilez les sources pour essayer les [nouveautés](CHANGELOG.md), dont les intérieurs visitables, la croissance des forêts et les destructions programmées. Les [installeurs et ZIP portables 0.1.0](https://github.com/MrMybal/Seedxel/releases/tag/v0.1.0) sont antérieurs à ces ajouts. Consultez les [notes de version et limites](VERSION.fr.md) et le [suivi des problèmes](https://github.com/MrMybal/Seedxel/issues).
 
 [![Rendu Seedxel d’un quartier avec des rues en pente, des arbres et un lac](Documentation/DocData/assets/unified.png)](Documentation/DocData/assets/unified.png)
 
+*Démo Unified World Showcase de la version 0.1.0. Sur `main`, la même graine peut produire un paysage différent.*
+
 ## Du terrain au quartier
 
-Dans Studio, choisissez **Graph → Load Unified World Showcase** pour explorer la scène ci-dessus. Alternez entre la perspective et les vues par couche pour repérer les endroits où une route coupe un versant. Sélectionnez un nœud antérieur comme sortie pour examiner le relief avant la création des routes. Enregistrez le graphe au format `.sxg` pour poursuivre vos modifications.
+Dans Studio, choisissez **Graph → Load Unified World Showcase**. Alternez entre la perspective et les vues par couche pour repérer les endroits où une route coupe un versant. Sélectionnez un nœud antérieur comme sortie pour examiner le relief avant la création des routes. Enregistrez le graphe au format `.sxg` pour poursuivre vos modifications.
+
+Activez **3D Perspective** et augmentez **Section (m)** pour voir l’intérieur des bâtiments. Essayez de [faire pousser une forêt](Documentation/Documentation.html#/fr/city/forest) le long des routes ou de [déclencher une explosion](Documentation/Documentation.html#/fr/destruction/blast). Le panneau [Destruction Timeline](Documentation/Documentation.html#/fr/studio/timeline) permet de suivre l’effondrement image par image.
 
 Les mêmes outils permettent de créer un paysage hivernal. La démo d’hydrologie fait circuler l’eau dans les vallées et ajoute une couverture neigeuse selon la saison.
 
@@ -95,10 +99,12 @@ La [configuration des dépendances](cmake/SeedxelDeps.cmake) détecte les biblio
 Ajoutez le dossier `bin` de la compilation au PATH ou utilisez le chemin complet de l’exécutable.
 
 ```sh
-seedxel-cli render-3d unified --out town.png --width 1024 --height 768
+seedxel-cli render-3d unified --out town.png --width 1024 --height 768 --export-glb town.glb
 seedxel-cli demo --graph valley.sxg --out terrain.png --exr height.exr --glb ground.glb
 seedxel-cli cook valley.sxg --preview slope.png --viz 2
 ```
+
+La première commande exporte la [scène complète](Documentation/Documentation.html#/fr/exports/scene). La deuxième enregistre le terrain modifiable et son maillage. Si vous rouvrez un ancien graphe, [vérifiez les réglages de génération et d’import](Documentation/Documentation.html#/fr/troubleshooting/upgrade) avant de remplacer vos exports.
 
 Ouvrez uniquement des graphes de confiance. Un nœud `python.wrangle` peut exécuter du code Python local.
 

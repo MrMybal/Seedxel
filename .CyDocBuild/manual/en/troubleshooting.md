@@ -4,7 +4,7 @@ title: Troubleshooting
 description: Identify GPU, shader, graph and export problems.
 section: User guide
 order: 7
-revision: 1
+revision: 2
 ---
 
 ## The preview is blank {#gpu}
@@ -20,6 +20,15 @@ Set `SEEDXEL_SHADER_DIR` to the directory containing the compiled `.spv` files, 
 - **Unknown operator** — Check `ops` in the Studio console. Confirm that the graph’s operator types are available in this build. A preset wrapper and a graph have [different layouts](doc:cli#cook).
 - **Missing heightfield** — Select a node that still provides a height layer, choose **Set As Output** and recook before exporting EXR.
 - **Unexpected PNG** — The Studio preview export writes a layer image. Save the graph, then run [render-3d](doc:cli#camera) for a perspective view.
+
+## Reopen an older graph {#upgrade}
+
+Keep the original exports and cook a copy of the graph in a separate directory. Changes to erosion, river routing and object placement can give different results for the same seed.
+
+- **Unknown parameter or port** — Call `graph.list_operators` in an [MCP session](doc:automation#discover). Check the names under `params` and the port counts in `inputs` and `outputs`. Port numbering starts at zero.
+- **Denser vegetation** — On maps larger than 1,024 × 1,024 m, `foliage.ecosystem` increases the number of candidate points in proportion to the area. Turn off **Scale With Area** to keep the configured count.
+- **glTF import refused** — Export the model again as binary glTF (`.glb`). Renaming a text `.gltf` file will not convert it.
+- **Script refused** — For training or generation nodes, check the [script directories and Python path](doc:python#workers).
 
 ## Help opens without navigation {#help}
 

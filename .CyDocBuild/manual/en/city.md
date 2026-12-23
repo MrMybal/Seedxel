@@ -5,7 +5,7 @@ description: Lay out streets, furnish buildings and grow a forest around them.
 section: User guide
 parent: studio
 order: 3
-revision: 1
+revision: 2
 ---
 
 ## Lay out the streets {#streets}
@@ -36,4 +36,4 @@ Every building has rooms, doors, stairs and furniture. Large plans are split int
 
 Add **foliage.forest** after the roads or the buildings. **Years** sets the age of the forest: pioneer birches and pines come first, oaks and maples later. The mix depends on altitude, slope and moisture. **Storms** and **Dead Wood** leave snags, fallen logs and stumps. **Walking Trails** draws paths from the roads.
 
-For a lighter cover without this history, use **foliage.ecosystem**. The number of plants now follows the size of the map. Turn off **scale_with_area** to get the previous density above 1024 m.
+For a lighter cover without this history, use **foliage.ecosystem**. On maps larger in area than a 1,024 m square, **Scale With Area** increases the number of candidate points. Turn it off to keep the same candidate budget as the map grows.

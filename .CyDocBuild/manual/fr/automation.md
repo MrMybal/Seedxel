@@ -4,7 +4,7 @@ title: Automatiser une session
 description: Découvrez les paramètres des opérateurs et conservez un graphe en mémoire avec MCP.
 section: Guide d’utilisation
 order: 5
-sourceRevision: 3
+sourceRevision: 4
 ---
 
 ## Explorer les opérations {#discover}
@@ -39,6 +39,10 @@ Conservez l’objet renvoyé par `graph.get` avant de remplacer un graphe. Pour 
 4. Appelez `graph.render_3d_view` avec `{"path":"night.png","time_of_day":2,"rain_wetness":0.5}`. Examinez `backend`, `cyveyl_mode` et `used_camera`. Vérifiez les moteurs disponibles avec `gpu.info`. Pour régler la cible et la distance à la main, passez `auto_frame` à `false`.
 5. Appelez `graph.set_output` avec `{"node_id":18}` pour revenir à la branche précédente. Passez `target_node` au calcul ou au rendu pour évaluer une autre branche ponctuellement.
 
+Pour débrancher le nœud ajouté à l’étape 2, appelez `graph.disconnect` avec `{"to_node":19,"to_port":0}`. Pour supprimer ce nœud et ses liaisons, appelez `graph.remove_node` avec `{"node_id":19}`. Vérifiez la nouvelle sortie dans `output_node`.
+
+Pour afficher les pièces, ajoutez `"section_height_m":2` aux arguments de rendu de l’étape 4. Remettez la valeur à zéro pour retrouver les toits. Avec le moteur natif, réglez `wind_strength` de 0 à 2 et faites varier `wind_time_s` entre les rendus pour animer la végétation.
+
 Consultez `graph.list_operators` pour retrouver les paramètres de `city.assemble_modular_kit`, `foliage.generate_tree_mesh`, `mat.generate_pbr_textures`, `sim.fluid_3d_eulerian`, `sim.crowd_and_traffic` et `physics.material_fracture`. Reliez `physics.export_destruction_anim` à une scène de destruction simulée pour produire un fichier USD et des textures d’animation de sommets. Les métadonnées du calcul indiquent les chemins des fichiers.
 
 Pour examiner une grande ville sans tout lire, appelez `city.summary`, puis `city.list_buildings` page par page et `city.get_building` pour un bâtiment. Après une destruction, utilisez de la même façon `destruction.summary`, `destruction.list_pieces` et `destruction.get_frames`. Annulez une modification avec `graph.undo` et rétablissez-la avec `graph.redo`.
@@ -46,3 +50,5 @@ Pour examiner une grande ville sans tout lire, appelez `city.summary`, puis `cit
 ## Publier une scène en local {#live}
 
 Appelez `io.export_scene_glb` avec `{"path":"town.glb"}` pour exporter la scène complète. Passez le même chemin à `io.inspect_scene_glb` pour vérifier les noms des matériaux et le nombre d’images intégrées avant l’import. Pour avertir Unreal, lancez `live_link.control` avec `{"action":"start"}`, connectez le plugin à `127.0.0.1:47821` puis appelez le même outil avec `{"action":"poll"}`. Ajoutez `"publish":true` aux arguments de l’export. Vérifiez `delivered` et `revision`. La session traite les demandes entrantes lors de la consultation ou de la publication. Fermez la connexion avec `{"action":"stop"}`.
+
+Avant de publier une nouvelle scène, [mettez de côté les ressources Unreal à conserver](doc:exports#live).

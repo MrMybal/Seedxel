@@ -5,7 +5,7 @@ description: Comparez altitude et pente avant de modifier un versant.
 section: Guide d’utilisation
 parent: studio
 order: 2
-sourceRevision: 1
+sourceRevision: 2
 ---
 
 ## Lire les couches {#layers}
@@ -25,6 +25,25 @@ Utilisez **Flow** pour suivre les écoulements et **Curvature** pour distinguer 
 3. Examinez **Height** ou revenez en **3D Perspective**. Une hauteur négative creuse le terrain. Annulez avec **Ctrl+Z**.
 
 Une retouche en sortie conserve les calculs des étapes précédentes. Pour que les cours d’eau suivent la nouvelle crête, placez la retouche avant l’étape d’hydrologie et relancez le calcul.
+
+## Simuler une crue {#flood}
+
+Reliez `sim.neural_fluid` à un champ de hauteur. Réglez **Fluid Scenario** sur `dam_break` pour simuler une rupture de barrage. Calculez la scène deux fois en ne changeant que **Domain Boundary**.
+
+- Avec `closed`, les bords retiennent l’eau. Comparez les volumes initial et final dans `fluid_initial_volume_m3` et `fluid_total_volume_m3`.
+- Avec `open`, l’eau peut quitter la carte. La métadonnée `fluid_boundary_outflow_m3` indique le volume écoulé hors de la carte, en mètres cubes.
+
+## Exporter deux tuiles voisines {#tiles}
+
+Enregistrez le texte suivant dans `tiles.json` dans un dossier accessible en écriture.
+
+```json
+{"tiles_x":2,"tiles_y":1,"tile_resolution":128,"output_dir":"tiles"}
+```
+
+Dans ce même dossier, lancez `seedxel-cli invoke world.tiled_cook tiles.json`. La commande utilise le terrain de démonstration et écrit deux fichiers EXR et le manifeste `tiles/world_tiles.json`. Vérifiez `max_border_seam_error`. La valeur zéro indique que les altitudes coïncident sur le bord commun. Le calcul peut élargir la marge des tuiles pour l’érosion. `effective_halo_cells` donne sa largeur réelle en cellules.
+
+Pour votre propre terrain, appelez `world.tiled_cook` dans la [session qui contient le graphe](doc:automation#session). Il faut une source `terrain.generate_gpu`. Pour chaque nœud `terrain.remap`, fixez la même plage sur toutes les tuiles avec `input_max` supérieur à `input_min`.
 
 ## Observer l’eau en hiver {#winter}
 

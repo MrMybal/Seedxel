@@ -4,7 +4,7 @@ title: Automate a session
 description: Discover operator parameters and keep a graph alive with MCP.
 section: User guide
 order: 5
-revision: 3
+revision: 4
 ---
 
 ## Discover operations {#discover}
@@ -39,6 +39,10 @@ Save the object returned by `graph.get` before replacing a graph. To restore it,
 4. Call `graph.render_3d_view` with `{"path":"night.png","time_of_day":2,"rain_wetness":0.5}`. Inspect `backend`, `cyveyl_mode` and `used_camera`. Use `gpu.info` to check availability. Manual camera targets and distance require `auto_frame` set to `false`.
 5. Use `graph.set_output` with `{"node_id":18}` to return to the original branch. Pass `target_node` to cook or render another branch once.
 
+To disconnect the node added in step 2, call `graph.disconnect` with `{"to_node":19,"to_port":0}`. To remove the node and its links, call `graph.remove_node` with `{"node_id":19}`. Check the resulting output in `output_node`.
+
+To see inside rooms, add `"section_height_m":2` to the render arguments in step 4. Set it back to zero to restore the roofs. With the native renderer, set `wind_strength` between 0 and 2 and vary `wind_time_s` between renders to animate vegetation.
+
 Use `graph.list_operators` for current parameters, including `city.assemble_modular_kit`, `foliage.generate_tree_mesh`, `mat.generate_pbr_textures`, `sim.fluid_3d_eulerian`, `sim.crowd_and_traffic` and `physics.material_fracture`. Connect `physics.export_destruction_anim` to a simulated destruction scene for USD and vertex animation textures. File paths appear in the cook metadata.
 
 To examine a large city without reading all of it, call `city.summary`, then `city.list_buildings` page by page and `city.get_building` for one of them. After a destruction, use `destruction.summary`, `destruction.list_pieces` and `destruction.get_frames` in the same way. Take back an edit with `graph.undo` and restore it with `graph.redo`.
@@ -46,3 +50,5 @@ To examine a large city without reading all of it, call `city.summary`, then `ci
 ## Publish a scene locally {#live}
 
 Call `io.export_scene_glb` with `{"path":"town.glb"}` for a complete scene. Pass the same path to `io.inspect_scene_glb` to check the named material slots and embedded image count before import. To notify Unreal, start `live_link.control` with `{"action":"start"}`, connect the plugin to `127.0.0.1:47821` and poll with `{"action":"poll"}`. Add `"publish":true` to the export arguments. Check `delivered` and `revision`. The agent session processes incoming requests when polling or publishing. Use `{"action":"stop"}` to close the listener.
+
+Before publishing again, [move any Unreal assets you want to keep](doc:exports#live).

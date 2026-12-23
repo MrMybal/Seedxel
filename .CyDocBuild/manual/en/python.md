@@ -5,7 +5,7 @@ description: Write a terrain preview and train a small erosion model.
 section: User guide
 parent: automation
 order: 6
-revision: 3
+revision: 4
 ---
 
 ## Create a preview {#preview}
@@ -63,7 +63,14 @@ Check for `samples/training_patches.bin` before training. Read `training_metrics
 
 ## Use a local worker {#workers}
 
-Leave `worker_script`, `trainer_script` and `python_exe` at their defaults to use the shipped scripts and the Python found on the machine. A graph can only choose a Python found in PATH or registered on the machine, and a script shipped with Seedxel. To allow others, set `SEEDXEL_PYTHON` to an interpreter and `SEEDXEL_SCRIPT_DIRS` to a list of folders separated like PATH. `timeout_s` stops a worker that takes too long. Only run trusted scripts and models. Connect `ai.generate_dataset` to `ai.train_external` and set `model_out` to a writable `.sxnn.json` path. Use the resulting path as `model_path` on `ai.neural_infer` connected to a terrain. Training uses PyTorch when available and linear regression otherwise. Optional `onnx_out` needs the PyTorch ONNX exporter.
+The `ai.train_external` and `ai.generative_bridge` nodes default to the bundled scripts and an interpreter detected on your machine. If you see `python_exe is not an allowed interpreter` or `Script not allowed`, close Seedxel and check your environment before restarting it.
+
+- To use a different interpreter, set `SEEDXEL_PYTHON` to the absolute path of its executable. If the graph sets `python_exe`, clear that field to use the configured interpreter.
+- To use your own script, add the absolute path of the directory containing the `.py` file to `SEEDXEL_SCRIPT_DIRS`. Separate directories as you would in PATH. Enter the filename in `worker_script` or `trainer_script`.
+
+The `timeout_s` parameter limits the running time. These settings apply to external workers. A `python.wrangle` node executes code embedded in the graph. Use only trusted graphs, scripts and models.
+
+Connect `ai.generate_dataset` to `ai.train_external` and set `model_out` to a writable `.sxnn.json` path. Use the resulting path as `model_path` on `ai.neural_infer` connected to a terrain. Training uses PyTorch when available and linear regression otherwise. Optional `onnx_out` needs the PyTorch ONNX exporter.
 
 The `ai.generative_bridge` node reports the actual backend in `metadata.genai_backend` and details in `genai_notes`. For `heightfield_superres`, use `onnx_external` with a connected heightfield, NumPy, ONNX Runtime and OpenEXR 3.3+. The model must accept a single float32 tensor of shape `[1, 1, H, W]` and return a height map scaled by `scale_factor`. The terrain trainer exports a feature predictor with a different input shape.
 

@@ -12,7 +12,7 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Application license</sub><br><a href="LICENSE"><strong>GPL-3.0-or-later</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.1.0</strong></a><br><strong>Source build</strong></p>
+      <p><sub>Release</sub><br><a href="VERSION.md"><strong>0.1.0</strong></a><br><a href="https://github.com/MrMybal/Seedxel/releases/tag/v0.1.0">Download</a></p>
       <sub>Windows · Linux</sub>
     </td>
   </tr>
@@ -22,13 +22,17 @@
 
 Seedxel is a C++20 editor and command-line engine for artists and developers building procedural environments. Start with a heightfield, trace roads over the slopes, then populate the district with buildings and trees. Save the graph to revisit a decision or render another view from a script.
 
-> **Seedxel 0.1.0** · [Download the installers and portable ZIPs for Windows and Linux x64](https://github.com/MrMybal/Seedxel/releases/tag/v0.1.0). See the [version notes and limitations](VERSION.md) and [issue tracker](https://github.com/MrMybal/Seedxel/issues).
+> **Development on `main`** · Build from source to try the [latest changes](CHANGELOG.md), including walkable interiors, forest growth and timed destruction. The [0.1.0 installers and portable ZIPs](https://github.com/MrMybal/Seedxel/releases/tag/v0.1.0) predate these features. See [version notes and limitations](VERSION.md) and the [issue tracker](https://github.com/MrMybal/Seedxel/issues).
 
 [![Seedxel render of a district with terraced streets, trees and a lake](Documentation/DocData/assets/unified.png)](Documentation/DocData/assets/unified.png)
 
+*Unified World Showcase from the 0.1.0 release. The same seed can produce a different landscape on `main`.*
+
 ## From terrain to district
 
-In Studio, choose **Graph → Load Unified World Showcase** to explore the scene above. Switch between perspective and layer views to find where a road crosses a slope. Select an earlier node as the output to inspect the land before the roads were added. Save the graph as a `.sxg` file to keep editing it.
+In Studio, choose **Graph → Load Unified World Showcase**. Switch between perspective and layer views to find where a road crosses a slope. Select an earlier node as the output to inspect the land before the roads were added. Save the graph as a `.sxg` file to keep editing it.
+
+Enable **3D Perspective** and raise **Section (m)** to look inside the buildings. Try [growing a forest](Documentation/Documentation.html#/en/city/forest) along the roads or [setting off a blast](Documentation/Documentation.html#/en/destruction/blast). Use the [Destruction Timeline](Documentation/Documentation.html#/en/studio/timeline) to step through the collapse.
 
 The same terrain tools can produce a winter landscape. The hydrology demo routes water through the valleys and adds seasonal snow.
 
@@ -95,10 +99,12 @@ The [dependency configuration](cmake/SeedxelDeps.cmake) detects optional engine 
 Add the selected build’s `bin` directory to PATH or use the full executable path.
 
 ```sh
-seedxel-cli render-3d unified --out town.png --width 1024 --height 768
+seedxel-cli render-3d unified --out town.png --width 1024 --height 768 --export-glb town.glb
 seedxel-cli demo --graph valley.sxg --out terrain.png --exr height.exr --glb ground.glb
 seedxel-cli cook valley.sxg --preview slope.png --viz 2
 ```
+
+The first command exports the [whole scene](Documentation/Documentation.html#/en/exports/scene). The second saves the editable terrain and its mesh. When reopening an older graph, [check the generation and import settings](Documentation/Documentation.html#/en/troubleshooting/upgrade) before replacing any exports.
 
 Only open trusted graphs. A `python.wrangle` node can execute local Python code.
 
