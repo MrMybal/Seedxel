@@ -1,5 +1,6 @@
 #include "sx/ops/geo_ops.hpp"
 #include "sx/core/building_geometry.hpp"
+#include "sx/core/file.hpp"
 #include "sx/core/paths.hpp"
 #include "sx/core/tree_mesh.hpp"
 #include "sx/io/exchange.hpp"
@@ -9,9 +10,9 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <unordered_map>
 #include <vector>
@@ -196,9 +197,9 @@ void register_geo_operators(graph::OperatorRegistry& reg) {
         [](const NodeInstance& node, const std::vector<GeometryContainer>&, const EvalContext&) -> OpResult {
             OpResult res;
             const std::string shape = param_str(node, "shape", "box");
-            const float sx = static_cast<float>(std::max(0.01, param_f64(node, "size_x", 2.0)));
-            const float sy = static_cast<float>(std::max(0.01, param_f64(node, "size_y", 2.0)));
-            const float sz = static_cast<float>(std::max(0.01, param_f64(node, "size_z", 2.0)));
+            const float sx = static_cast<float>(std::clamp(param_f64(node, "size_x", 2.0), 0.01, 1e6));
+            const float sy = static_cast<float>(std::clamp(param_f64(node, "size_y", 2.0), 0.01, 1e6));
+            const float sz = static_cast<float>(std::clamp(param_f64(node, "size_z", 2.0), 0.01, 1e6));
             const uint32_t segs = static_cast<uint32_t>(std::clamp<int64_t>(param_i64(node, "segments", 16), 4, 64));
 
             if (shape == "cylinder") {
@@ -523,7 +524,7 @@ void register_geo_operators(graph::OperatorRegistry& reg) {
     reg.register_op({
         "mesh.decimate_lod",
         "Geometry",
-        "Decimates a PolyMesh by spatial vertex clustering to generate game LODs (LOD1/LOD2/LOD3). Triangles that become identical are kept once, normals are rebuilt from the simplified surface (hard edges above 60 degrees stay hard), and lod_output_tris is 0 when the whole mesh fits in one cell.",
+        "Decimates a PolyMesh by spatial vertex clustering to generate game LODs (LOD1/LOD2/LOD3). Triangles that become identical are kept once, normals are rebuilt from the simplified surface (hard edges above 60 degrees stay hard), and a mesh smaller than a cell is passed through unchanged (decimate_kept_input).",
         1,
         1,
         {
@@ -1281,21 +1282,13 @@ void register_geo_operators(graph::OperatorRegistry& reg) {
             }
             const auto alb_p = dir / (preset + "_albedo.png");
             const auto nrm_p = dir / (preset + "_normal.png");
-            auto write_png = [](const std::filesystem::path& path, const std::vector<uint8_t>& bytes) -> bool {
-                std::ofstream f(path, std::ios::binary | std::ios::trunc);
-                if (!f) return false;
-                f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-                f.flush();
-                return f.good();
+            const auto write_png = [&res](const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
+                std::string error;
+                if (write_file(path_to_utf8(path), std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()), &error)) return true;
+                res.error = "mat.generate_pbr_textures: " + error;
+                return false;
             };
-            if (!write_png(alb_p, alb_png)) {
-                res.error = "mat.generate_pbr_textures: cannot write '" + path_to_utf8(alb_p) + "'";
-                return res;
-            }
-            if (!write_png(nrm_p, nrm_png)) {
-                res.error = "mat.generate_pbr_textures: cannot write '" + path_to_utf8(nrm_p) + "'";
-                return res;
-            }
+            if (!write_png(alb_p, alb_png) || !write_png(nrm_p, nrm_png)) return res;
             res.written_files = {path_to_utf8(alb_p), path_to_utf8(nrm_p)};
             if (!inputs.empty()) res.output = inputs[0];
             res.output.metadata["pbr_preset"] = preset;

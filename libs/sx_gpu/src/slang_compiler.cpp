@@ -1,18 +1,17 @@
 #include "sx/gpu/slang_compiler.hpp"
+#include "sx/core/file.hpp"
 #include "sx/core/hash.hpp"
 #include "sx/core/paths.hpp"
+#include "sx/core/process.hpp"
 #include "sx/core/runtime.hpp"
 
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
-#include <sstream>
 
 #ifdef _WIN32
 #include <windows.h>
-#else
-#include <cstdio>
 #endif
 
 namespace sx::gpu {
@@ -34,96 +33,52 @@ std::string environment_utf8(const char* name) {
 }
 #endif
 
-std::string quote_arg(const std::string& arg) {
-    std::string out = "\"";
-    for (char c : arg) {
-        if (c == '"') {
-            out += "\\\"";
-        } else {
-            out += c;
-        }
+// Walks the instructions. The functions come last in a module, so one cut short by a full disk or a killed compiler
+// stops in the middle of an instruction or on something else than the end of a function.
+bool is_spirv_module(const std::vector<uint32_t>& words) {
+    constexpr std::size_t kHeaderWords = 5;
+    constexpr uint32_t kOpFunctionEnd = 56;
+    if (words.size() <= kHeaderWords || words[0] != 0x07230203u) return false;
+    uint32_t last_opcode = 0;
+    for (std::size_t at = kHeaderWords; at < words.size();) {
+        const std::size_t length = words[at] >> 16u;
+        if (length == 0 || length > words.size() - at) return false;
+        last_opcode = words[at] & 0xFFFFu;
+        at += length;
     }
-    out += '"';
-    return out;
+    return last_opcode == kOpFunctionEnd;
 }
 
-bool run_process_capture(const std::string& exe,
-                         const std::vector<std::string>& args,
-                         int& exit_code,
-                         std::string& output) {
-#ifdef _WIN32
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
+// Compiles `source` in a folder of its own, so concurrent compilations never share a file, and returns the output file.
+bool run_slangc(const std::string& slangc, const std::string& source, const std::string& target, const std::string& profile,
+                const std::string& entry_point, bool keep_entry_point_name, std::string& out, std::string& diagnostics) {
+    const TemporaryDirectory folder("seedxel_slang");
+    const std::string input = path_to_utf8(folder.path() / "shader.slang");
+    const std::string output = path_to_utf8(folder.path() / "shader.out");
+    if (!write_file(input, source, &diagnostics)) return false;
+    std::vector<std::string> args = {input, "-target", target, "-profile", profile, "-entry", entry_point};
+    if (keep_entry_point_name) args.push_back("-fvk-use-entrypoint-name");
+    args.insert(args.end(), {"-o", output});
 
-    HANDLE read_pipe = nullptr;
-    HANDLE write_pipe = nullptr;
-    if (!CreatePipe(&read_pipe, &write_pipe, &sa, 0)) {
-        output = "Failed to create stdout pipe";
-        return false;
-    }
-    SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+    constexpr std::chrono::seconds kTimeout{300};
+    const ProcessResult run = run_process(slangc, args, kTimeout);
+    diagnostics = run.output;
+    if (!run.started) diagnostics = "Failed to spawn slangc: " + slangc + ": " + run.error;
+    else if (run.timed_out) diagnostics += "\nslangc stopped after " + std::to_string(kTimeout.count()) + " s";
+    if (!run.ok()) return false;
+    std::string error;
+    if (read_file(output, out, &error)) return true;
+    diagnostics += "\nslangc did not write its output: " + error;
+    return false;
+}
 
-    std::string cmdline = quote_arg(exe);
-    for (const auto& a : args) {
-        cmdline += ' ';
-        cmdline += quote_arg(a);
-    }
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = write_pipe;
-    si.hStdError = write_pipe;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-
-    PROCESS_INFORMATION pi{};
-    std::wstring wide_cmd(static_cast<std::size_t>(MultiByteToWideChar(CP_UTF8, 0, cmdline.c_str(), -1, nullptr, 0)), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, cmdline.c_str(), -1, wide_cmd.data(), static_cast<int>(wide_cmd.size()));
-
-    const BOOL created = CreateProcessW(
-        nullptr, wide_cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    CloseHandle(write_pipe);
-
-    if (!created) {
-        CloseHandle(read_pipe);
-        output = "Failed to spawn slangc: " + exe;
-        return false;
-    }
-
-    char buf[1024];
-    DWORD bytes_read = 0;
-    while (ReadFile(read_pipe, buf, sizeof(buf), &bytes_read, nullptr) && bytes_read > 0) {
-        output.append(buf, bytes_read);
-    }
-    CloseHandle(read_pipe);
-
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    exit_code = static_cast<int>(code);
-    return true;
-#else
-    std::string cmd = quote_arg(exe);
-    for (const auto& a : args) {
-        cmd += ' ';
-        cmd += quote_arg(a);
-    }
-    cmd += " 2>&1";
-    FILE* pipe = popen(cmd.c_str(), "r");
-    if (!pipe) {
-        output = "Failed to spawn slangc: " + exe;
-        return false;
-    }
-    char buf[1024];
-    while (std::fgets(buf, sizeof(buf), pipe)) {
-        output += buf;
-    }
-    exit_code = pclose(pipe);
-    return true;
-#endif
+bool spirv_from_bytes(const std::string& bytes, std::vector<uint32_t>& out) {
+    if (bytes.empty() || bytes.size() % sizeof(uint32_t) != 0) return false;
+    out.resize(bytes.size() / sizeof(uint32_t));
+    std::memcpy(out.data(), bytes.data(), bytes.size());
+    if (is_spirv_module(out)) return true;
+    out.clear();
+    return false;
 }
 
 } // namespace
@@ -151,20 +106,13 @@ std::string SlangCompiler::default_shader_dir() {
 bool SlangCompiler::load_spirv_file(const std::string& path,
                                     std::vector<uint32_t>& out_spirv,
                                     std::string* error_out) {
-    std::ifstream in(path_from_utf8(path), std::ios::binary | std::ios::ate);
-    if (!in) {
-        if (error_out) *error_out = "Cannot open SPIR-V file: " + path;
+    std::string bytes, error;
+    if (!read_file(path, bytes, &error)) {
+        if (error_out) *error_out = "Cannot read SPIR-V file: " + error;
         return false;
     }
-    const auto sz = in.tellg();
-    if (sz <= 0 || (sz % 4) != 0) {
-        if (error_out) *error_out = "Invalid SPIR-V byte size in: " + path;
-        return false;
-    }
-    in.seekg(0, std::ios::beg);
-    out_spirv.resize(static_cast<std::size_t>(sz) / 4u);
-    if (!in.read(reinterpret_cast<char*>(out_spirv.data()), sz)) {
-        if (error_out) *error_out = "Failed reading SPIR-V file: " + path;
+    if (!spirv_from_bytes(bytes, out_spirv)) {
+        if (error_out) *error_out = "Not a complete SPIR-V module: " + path;
         return false;
     }
     return true;
@@ -179,61 +127,29 @@ SlangCompileResult SlangCompiler::compile_source_to_spirv(const std::string& sou
     hasher.update(source);
     hasher.update(entry_point);
     hasher.update(profile);
-    const std::string key = hasher.finalize().to_hex();
-
+    // Another compiler gives another module.
     std::error_code ec;
-    const auto cache_root = path_from_utf8(cache_dir_);
-    std::filesystem::create_directories(cache_root, ec);
+    const auto compiler = path_from_utf8(slangc_path_);
+    const auto compiler_size = std::filesystem::file_size(compiler, ec);
+    if (!ec) hasher.update_u64(compiler_size);
+    const auto compiler_time = std::filesystem::last_write_time(compiler, ec);
+    if (!ec) hasher.update_u64(static_cast<uint64_t>(compiler_time.time_since_epoch().count()));
+    const std::string cached = path_to_utf8(path_from_utf8(cache_dir_) / (hasher.finalize().to_hex() + ".spv"));
 
-    const std::filesystem::path src_path = cache_root / (key + ".slang");
-    const std::filesystem::path spv_path = cache_root / (key + ".spv");
-
-    if (std::filesystem::exists(spv_path, ec)) {
-        if (load_spirv_file(path_to_utf8(spv_path), res.spirv)) {
-            res.ok = true;
-            res.from_cache = true;
-            return res;
-        }
-    }
-
-    {
-        std::ofstream out(src_path, std::ios::binary);
-        if (!out) {
-            res.diagnostics = "Failed to write temporary Slang file: " + path_to_utf8(src_path);
-            return res;
-        }
-        out.write(source.data(), static_cast<std::streamsize>(source.size()));
-    }
-
-    int exit_code = 1;
-    std::string diag;
-    const std::vector<std::string> args = {
-        path_to_utf8(src_path),
-        "-target", "spirv",
-        "-profile", profile,
-        "-entry", entry_point,
-        "-fvk-use-entrypoint-name",
-        "-o", path_to_utf8(spv_path),
-    };
-
-    if (!run_process_capture(slangc_path_, args, exit_code, diag)) {
-        res.diagnostics = diag;
+    if (load_spirv_file(cached, res.spirv)) {
+        res.ok = true;
+        res.from_cache = true;
         return res;
     }
 
-    res.diagnostics = diag;
-    if (exit_code != 0) {
+    std::string bytes;
+    if (!run_slangc(slangc_path_, source, "spirv", profile, entry_point, true, bytes, res.diagnostics)) return res;
+    if (!spirv_from_bytes(bytes, res.spirv)) {
+        res.diagnostics += "\nslangc wrote an incomplete SPIR-V module";
         return res;
     }
-
-    std::string load_err;
-    if (!load_spirv_file(path_to_utf8(spv_path), res.spirv, &load_err)) {
-        res.diagnostics += "\n" + load_err;
-        return res;
-    }
-
+    write_file(cached, bytes); // Without the cache the shader is only compiled again next time
     res.ok = true;
-    res.from_cache = false;
     return res;
 }
 
@@ -241,55 +157,7 @@ SlangHlslResult SlangCompiler::compile_source_to_hlsl(const std::string& source,
                                                       const std::string& entry_point,
                                                       const std::string& profile) const {
     SlangHlslResult res;
-    Hasher hasher;
-    hasher.update("hlsl");
-    hasher.update(source);
-    hasher.update(entry_point);
-    hasher.update(profile);
-    const std::string key = hasher.finalize().to_hex();
-
-    std::error_code ec;
-    const auto cache_root = path_from_utf8(cache_dir_);
-    std::filesystem::create_directories(cache_root, ec);
-
-    const std::filesystem::path src_path = cache_root / (key + ".slang");
-    const std::filesystem::path hlsl_path = cache_root / (key + ".hlsl");
-
-    {
-        std::ofstream out(src_path, std::ios::binary);
-        if (!out) {
-            res.diagnostics = "Failed to write temporary Slang file: " + path_to_utf8(src_path);
-            return res;
-        }
-        out.write(source.data(), static_cast<std::streamsize>(source.size()));
-    }
-
-    int exit_code = 1;
-    std::string diag;
-    const std::vector<std::string> args = {
-        path_to_utf8(src_path),
-        "-target", "hlsl",
-        "-profile", profile,
-        "-entry", entry_point,
-        "-o", path_to_utf8(hlsl_path),
-    };
-    if (!run_process_capture(slangc_path_, args, exit_code, diag)) {
-        res.diagnostics = diag;
-        return res;
-    }
-    res.diagnostics = diag;
-    if (exit_code != 0) {
-        return res;
-    }
-
-    std::ifstream in(hlsl_path);
-    if (!in) {
-        res.diagnostics += "\nFailed to read generated HLSL: " + path_to_utf8(hlsl_path);
-        return res;
-    }
-    std::ostringstream oss;
-    oss << in.rdbuf();
-    res.hlsl = oss.str();
+    if (!run_slangc(slangc_path_, source, "hlsl", profile, entry_point, false, res.hlsl, res.diagnostics)) return res;
     res.ok = !res.hlsl.empty();
     return res;
 }

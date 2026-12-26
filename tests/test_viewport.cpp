@@ -255,6 +255,20 @@ void both_backends_show_the_same_side() {
     require(std::abs(blue[0].x - blue[1].x) < 8.0 && std::abs(blue[0].y - blue[1].y) < 8.0, "blue box: the backends disagree");
 }
 
+// A driver reset takes the device away from every program: the next image must come from a new one.
+void a_lost_device_is_replaced() {
+    if (!available(RenderBackend::Cyveyl)) return;
+    GeometryContainer geo;
+    geo.mesh = MeshBuilder{}.box({-20, 5, 0}, {5, 5, 5}, {0.9f, 0.03f, 0.03f}).box({0, -1, 0}, {40, 1, 40}, {0.4f, 0.4f, 0.4f}).build();
+    const auto opts = view(RenderBackend::Cyveyl, {0, 2, 0}, 90, 0.35f, 0.5f);
+    const Image before = render(geo, opts, "before_the_loss");
+    detail::lose_cyveyl_device_for_testing();
+    const auto other = view(RenderBackend::Cyveyl, {0, 2, 0}, 90, 0.36f, 0.5f);
+    require(find_pixels(render(geo, other, "after_the_loss"), is_red).count > 100, "the image after the loss is empty");
+    const Image after = render(geo, opts);
+    require(changed_pixels(before, after) < before.px.size() / 4u / 100u, "the new device draws another image");
+}
+
 void any_vertex_change_refreshes_the_view() {
     MeshBuilder mb;
     mb.box({0, -1, 0}, {40, 1, 40}, {0.4f, 0.4f, 0.4f});
@@ -1022,6 +1036,7 @@ int main(int argc, char** argv) {
         {"shutdown_without_a_device_is_harmless", shutdown_without_a_device_is_harmless},
         {"double_init_keeps_the_device", double_init_keeps_the_device},
         {"both_backends_show_the_same_side", both_backends_show_the_same_side},
+        {"a_lost_device_is_replaced", a_lost_device_is_replaced},
         {"any_vertex_change_refreshes_the_view", any_vertex_change_refreshes_the_view},
         {"tiny_images_are_not_sheared", tiny_images_are_not_sheared},
         {"destroyed_buildings_vanish_everywhere", destroyed_buildings_vanish_everywhere},

@@ -25,6 +25,9 @@
 - `city.to_mesh` draws interiors and leaves out details above `max_triangles`.
 - `ai.train_external` and `ai.generative_bridge` restrict which worker scripts and interpreters a graph can select. Use `SEEDXEL_SCRIPT_DIRS` and `SEEDXEL_PYTHON` to allow custom paths. The `python.wrangle` node still executes code embedded in a graph.
 - Mesh import reads `.glb` but no longer `.gltf`.
+- The preview draws every kind of tree, shrub, rock and dead wood of a forest, in the color of its species.
+- Terrain generation and previews without a GPU, and Cyveyl scenes, use every processor core.
+- `python.wrangle` refuses a script that leaves a wrong number of heights.
 
 ### Fixed
 
@@ -36,6 +39,13 @@
 - Hand-drawn roads bridge water and join the network. Vegetation stays off roads, buildings and water.
 - Ruins keep the wall, roof and floor colors of the intact building.
 - Seedxel no longer crashes on exit when it is used from a global object on Linux.
+- Roads drawn with `override.spline_edit` are continuous in the mask at any map size.
+- `world.tiled_cook` writes its manifest in the requested folder when the path has accents, and reports a folder that it cannot create.
+- Nodes that read a fallback result run again with it, instead of keeping the previous result.
+- Digital assets run again when a file that they read changes, write deleted exports again, and give an error when they contain themselves.
+- Damaged `.sxa` files give an error instead of crashing, and a shader left incomplete in the cache is compiled again.
+- The Cyveyl renderer recovers after a graphics driver reset.
+- Extreme sizes, offsets and wind no longer produce infinite coordinates.
 - Shaders compile with the Slang version that the build downloads.
 - Windows builds with a non-English compiler track header changes again.
 

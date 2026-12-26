@@ -12,12 +12,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 
 #ifdef SEEDXEL_HAS_CYVEYL
 #include <volk.h>
+#include <cyprisme/cook/CookJobs.h>
 #include <cyprisme/cook/Cooker.h>
 #include <cyveyl/Cyveyl.h>
 #include <cyveyl/interop/VulkanInterop.h>
@@ -511,7 +514,8 @@ struct CyveylRuntime {
         cached_scene = std::make_unique<cyveyl::scene::GpuScene>(*device);
 
         initialized = true;
-        std::atexit([]() { shutdown_cyveyl_runtime(); });
+        static const bool registered = std::atexit([]() { shutdown_cyveyl_runtime(); }) == 0;
+        (void)registered;
         return true;
     }
 
@@ -547,6 +551,11 @@ struct CyveylRuntime {
 
     void shutdown() {
         std::lock_guard<std::mutex> lock(mtx);
+        release();
+    }
+
+    // Destroys everything; the next render starts again with a new device. Needs the lock on `mtx`.
+    void release() {
         if (!device) return; // the Vulkan loader itself may be missing
         const VolkScope volk;
         bind_volk();
@@ -710,29 +719,46 @@ cyveyl::scene::GpuMaterial make_openpbr_material(const CyveylRuntime& rt,
     return mb.build();
 }
 
+struct Bucket;
+
+// The bucket each vertex of the source was first copied to, and its index there. Nearly every vertex belongs to one
+// bucket: this flat table saves a hash map lookup per triangle corner.
+struct VertexHome {
+    const Bucket* bucket = nullptr;
+    uint32_t id = 0;
+};
+
 // Triangles that share a material, ready to be cooked.
 struct Bucket {
     int mat_id = 0;
     double r = 0.0, g = 0.0, b = 0.0, extra = 0.0;
     std::size_t triangles = 0;
     cyprisme::RawMesh mesh;
-    std::unordered_map<uint32_t, uint32_t> remap;
+    std::unordered_map<uint32_t, uint32_t> shared; // Vertices first copied to another bucket
 
     float mean(double sum) const { return static_cast<float>(sum / static_cast<double>(std::max<std::size_t>(1, triangles))); }
 
     // Adds a triangle whose winding agrees with the vertex normals once in Cyveyl axes.
     template <typename Uv>
-    void add_triangle(const std::vector<Vertex3D>& verts, const uint32_t (&tri)[3], const Uv& uv) {
+    void add_triangle(const std::vector<Vertex3D>& verts, std::vector<VertexHome>& homes, const uint32_t (&tri)[3], const Uv& uv) {
         uint32_t id[3];
         for (int k = 0; k < 3; ++k) {
-            const auto [it, inserted] = remap.emplace(tri[k], static_cast<uint32_t>(mesh.positions.size()));
+            const auto next = static_cast<uint32_t>(mesh.positions.size());
+            VertexHome& home = homes[tri[k]];
+            bool inserted = home.bucket == nullptr;
+            if (inserted) home = {this, next};
+            id[k] = home.id;
+            if (home.bucket != this) {
+                const auto entry = shared.emplace(tri[k], next);
+                id[k] = entry.first->second;
+                inserted = entry.second;
+            }
             if (inserted) {
                 const Vertex3D& v = verts[tri[k]];
                 mesh.positions.push_back(to_cy_pos_f32(v.px, v.py, v.pz));
                 mesh.normals.push_back(to_cy_dir(v.nx, v.ny, v.nz));
                 mesh.uv0.push_back(uv(v));
             }
-            id[k] = it->second;
         }
         const auto &a = mesh.positions[id[0]], &p = mesh.positions[id[1]], &q = mesh.positions[id[2]];
         const float e1[3] = {p.x - a.x, p.y - a.y, p.z - a.z}, e2[3] = {q.x - a.x, q.y - a.y, q.z - a.z};
@@ -817,28 +843,30 @@ void build_continuous_terrain_textures(const std::vector<Vertex3D>& verts,
     out_albedo.resize(N * 4u);
     out_normal.resize(N * 4u);
     std::vector<float> micro_h(N, 0.5f);
-    for (uint32_t y = 0; y < tex_sz; ++y) {
-        const float v = static_cast<float>(y) / static_cast<float>(tex_sz);
-        for (uint32_t x = 0; x < tex_sz; ++x) {
-            const float u = static_cast<float>(x) / static_cast<float>(tex_sz);
-            const std::size_t id = static_cast<std::size_t>(y) * tex_sz + x;
-            const float iw = (w_acc[id] > 0.0f) ? (1.0f / w_acc[id]) : 0.0f;
-            float r = (iw > 0.0f) ? (r_acc[id] * iw) : 0.28f;
-            float g = (iw > 0.0f) ? (g_acc[id] * iw) : 0.42f;
-            float b = (iw > 0.0f) ? (b_acc[id] * iw) : 0.22f;
-            // Subtle organic micro-detail grain so the 1 km terrain has crisp visual bite up close!
-            const float detail = 0.88f + 0.24f * tile_fbm(u, v, 32, 777u);
-            r = std::clamp(r * detail, 0.0f, 1.0f);
-            g = std::clamp(g * detail, 0.0f, 1.0f);
-            b = std::clamp(b * detail, 0.0f, 1.0f);
-            const std::size_t o = id * 4u;
-            out_albedo[o + 0] = to_u8(r);
-            out_albedo[o + 1] = to_u8(g);
-            out_albedo[o + 2] = to_u8(b);
-            out_albedo[o + 3] = 255u;
-            micro_h[id] = detail;
+    parallel_for(0, tex_sz, 32, [&](std::size_t first, std::size_t last) {
+        for (std::size_t y = first; y < last; ++y) {
+            const float v = static_cast<float>(y) / static_cast<float>(tex_sz);
+            for (uint32_t x = 0; x < tex_sz; ++x) {
+                const float u = static_cast<float>(x) / static_cast<float>(tex_sz);
+                const std::size_t id = static_cast<std::size_t>(y) * tex_sz + x;
+                const float iw = (w_acc[id] > 0.0f) ? (1.0f / w_acc[id]) : 0.0f;
+                float r = (iw > 0.0f) ? (r_acc[id] * iw) : 0.28f;
+                float g = (iw > 0.0f) ? (g_acc[id] * iw) : 0.42f;
+                float b = (iw > 0.0f) ? (b_acc[id] * iw) : 0.22f;
+                // Subtle organic micro-detail grain so the 1 km terrain has crisp visual bite up close!
+                const float detail = 0.88f + 0.24f * tile_fbm(u, v, 32, 777u);
+                r = std::clamp(r * detail, 0.0f, 1.0f);
+                g = std::clamp(g * detail, 0.0f, 1.0f);
+                b = std::clamp(b * detail, 0.0f, 1.0f);
+                const std::size_t o = id * 4u;
+                out_albedo[o + 0] = to_u8(r);
+                out_albedo[o + 1] = to_u8(g);
+                out_albedo[o + 2] = to_u8(b);
+                out_albedo[o + 3] = 255u;
+                micro_h[id] = detail;
+            }
         }
-    }
+    });
     for (uint32_t y = 0; y < tex_sz; ++y) {
         const uint32_t ym = (y > 0) ? (y - 1u) : 0u, yp = std::min(tex_sz - 1u, y + 1u);
         for (uint32_t x = 0; x < tex_sz; ++x) {
@@ -912,10 +940,23 @@ cyskalyr::Vec2 material_uv(int mat_id, const Vertex3D& v) {
     }
 }
 
+// Runs the loops of the mesh cooker on the shared threads, instead of starting new ones for every mesh. Those of a
+// mesh cooked inside a parallel_for stay on its thread. The cooked bytes do not depend on it.
+class CookJobs final : public cyprisme::ICookJobs {
+public:
+    uint32_t laneCount() const noexcept override { return static_cast<uint32_t>(parallel_thread_count()); }
+    void run(uint32_t slots, const std::function<void(uint32_t)>& body) override {
+        parallel_for(0, slots, 1, [&](std::size_t first, std::size_t last) {
+            for (std::size_t slot = first; slot < last; ++slot) body(static_cast<uint32_t>(slot));
+        });
+    }
+};
+
 CookedScene cook_scene(const SceneMesh& scene, bool rt_metadata) {
+    CookJobs jobs;
     cyprisme::CookSettings settings{};
     settings.buildRtMetadata = rt_metadata;
-    settings.workerThreadCount = 0;
+    settings.jobs = &jobs;
 
     CookedScene out;
     const auto material_of = [](const Vertex3D& v) { return std::clamp(static_cast<int>(std::lround(v.mat_id)), 0, 15); };
@@ -928,13 +969,14 @@ CookedScene cook_scene(const SceneMesh& scene, bool rt_metadata) {
     const float inv_x = 1.0f / std::max(1.0f, max_x - min_x), inv_z = 1.0f / std::max(1.0f, max_z - min_z);
 
     Bucket terrain;
+    std::vector<VertexHome> homes(scene.verts.size());
     std::map<uint32_t, Bucket> buckets; // ordered: the materials keep the same indices from one run to the next
     for (std::size_t t = 0; t + 2 < scene.inds.size(); t += 3) {
         const uint32_t tri[3] = {scene.inds[t], scene.inds[t + 1], scene.inds[t + 2]};
         const auto &v0 = scene.verts[tri[0]], &v1 = scene.verts[tri[1]], &v2 = scene.verts[tri[2]];
         const int mat = material_of(v0);
         if (mat == 0) {
-            terrain.add_triangle(scene.verts, tri, [&](const Vertex3D& v) {
+            terrain.add_triangle(scene.verts, homes, tri, [&](const Vertex3D& v) {
                 return cyskalyr::Vec2{std::clamp((v.px - min_x) * inv_x, 0.0f, 1.0f), std::clamp((v.pz - min_z) * inv_z, 0.0f, 1.0f)};
             });
             continue;
@@ -950,7 +992,7 @@ CookedScene cook_scene(const SceneMesh& scene, bool rt_metadata) {
         Bucket& bucket = buckets[key];
         bucket.mat_id = mat;
         bucket.r += r; bucket.g += g; bucket.b += b; bucket.extra += extra;
-        bucket.add_triangle(scene.verts, tri, [mat](const Vertex3D& v) { return material_uv(mat, v); });
+        bucket.add_triangle(scene.verts, homes, tri, [mat](const Vertex3D& v) { return material_uv(mat, v); });
     }
 
     if (terrain.triangles > 0) {
@@ -960,19 +1002,35 @@ CookedScene cook_scene(const SceneMesh& scene, bool rt_metadata) {
         out.has_terrain = out.statics.back().ok;
         if (!out.has_terrain) out.statics.pop_back();
     }
-    uint32_t index = 0;
-    for (auto& [key, bucket] : buckets) {
-        CookedMesh mesh = cook_bucket(bucket, "SeedxelBucket_" + std::to_string(index++), settings);
-        bucket = {};
+    // A large mesh keeps every thread busy on its own; the others are cooked side by side.
+    constexpr std::size_t kLargeMesh = 50000;
+    std::vector<Bucket*> pending;
+    for (auto& [key, bucket] : buckets) pending.push_back(&bucket);
+    std::vector<CookedMesh> meshes(pending.size());
+    const auto cook = [&](std::size_t i) {
+        meshes[i] = cook_bucket(*pending[i], "SeedxelBucket_" + std::to_string(i), settings);
+        *pending[i] = {};
+    };
+    std::vector<std::size_t> small;
+    for (std::size_t i = 0; i < pending.size(); ++i) {
+        if (pending[i]->triangles < kLargeMesh) small.push_back(i);
+        else cook(i);
+    }
+    parallel_for(0, small.size(), 1, [&](std::size_t first, std::size_t last) {
+        for (std::size_t i = first; i < last; ++i) cook(small[i]);
+    });
+    for (auto& mesh : meshes) {
         if (mesh.ok) out.statics.push_back(std::move(mesh));
     }
 
-    for (uint32_t p = 0; p < scene.prototypes.size(); ++p) {
+    std::vector<CookedPrototype> prototypes(scene.prototypes.size());
+    const auto cook_prototype = [&](std::size_t p) {
         const auto& proto = scene.prototypes[p];
-        if (proto.instance_count == 0) continue;
+        if (proto.instance_count == 0) return;
         // Cyveyl shows a limited number of instanced parts, so plants are split in wood and leaves, nothing more.
         Bucket parts[2];
         const auto& range = proto.lods.front();
+        std::vector<VertexHome> proto_homes(proto.verts.size());
         for (uint32_t t = 0; t + 2 < range.index_count; t += 3) {
             const uint32_t* at = proto.inds.data() + range.first_index + t;
             const uint32_t tri[3] = {at[0], at[1], at[2]};
@@ -981,15 +1039,20 @@ CookedScene cook_scene(const SceneMesh& scene, bool rt_metadata) {
             Bucket& bucket = parts[mat == 7 && v.r > v.g * 1.15f ? 0 : 1];
             bucket.mat_id = mat;
             bucket.r += v.r; bucket.g += v.g; bucket.b += v.b;
-            bucket.add_triangle(proto.verts, tri, [mat](const Vertex3D& q) { return material_uv(mat, q); });
+            bucket.add_triangle(proto.verts, proto_homes, tri, [mat](const Vertex3D& q) { return material_uv(mat, q); });
         }
-        CookedPrototype cooked;
-        cooked.index = p;
+        CookedPrototype& cooked = prototypes[p];
+        cooked.index = static_cast<uint32_t>(p);
         for (int k = 0; k < 2; ++k) {
             CookedMesh mesh = cook_bucket(parts[k], proto.name + (k == 0 ? "_wood" : "_body"), settings);
             mesh.woody = k == 0;
             if (mesh.ok) cooked.parts.push_back(std::move(mesh));
         }
+    };
+    parallel_for(0, prototypes.size(), 1, [&](std::size_t first, std::size_t last) {
+        for (std::size_t p = first; p < last; ++p) cook_prototype(p);
+    });
+    for (auto& cooked : prototypes) {
         if (!cooked.parts.empty()) out.prototypes.push_back(std::move(cooked));
     }
     return out;
@@ -1166,16 +1229,14 @@ std::size_t count_visible_instances(const SceneMesh& scene, const Camera3D& cam,
     return visible;
 }
 
-} // namespace
-
-bool cyveyl_compiled_in() { return true; }
-
-void shutdown_cyveyl_runtime() {
-    get_runtime().shutdown();
+std::string describe(const char* what, const cyveyl::Status& status) {
+    return std::string("Cyveyl ") + what + " failed: " + cyveyl::statusCodeName(status.code) +
+           (status.message.empty() ? "" : " (" + status.message + ")");
 }
 
-Render3DStats render_scene_cyveyl_rgba8(const SceneMesh& source, const Camera3D& cam, const Render3DOptions& opts,
-                                        std::vector<uint8_t>& out_rgba8) {
+// Needs the lock on rt.mtx.
+Render3DStats render_scene(CyveylRuntime& rt, const SceneMesh& source, const Camera3D& cam, const Render3DOptions& opts,
+                           std::vector<uint8_t>& out_rgba8) {
     Render3DStats stats;
     stats.width = opts.width;
     stats.height = opts.height;
@@ -1185,9 +1246,6 @@ Render3DStats render_scene_cyveyl_rgba8(const SceneMesh& source, const Camera3D&
         stats.error = "Image size " + std::to_string(opts.width) + "x" + std::to_string(opts.height) + " is not supported";
         return stats;
     }
-
-    auto& rt = get_runtime();
-    std::lock_guard<std::mutex> lock(rt.mtx);
 
     using cyveyl::renderer::RenderMode;
     RenderMode mode = RenderMode::RasterPure;
@@ -1272,8 +1330,8 @@ Render3DStats render_scene_cyveyl_rgba8(const SceneMesh& source, const Camera3D&
     rt.renderer->resetTemporalHistory();
     for (uint32_t i = 0; i < frames; ++i) {
         rs.resetAccumulation = i == 0u;
-        if (!rt.renderer->renderFrame(scene, cy_cam, rtd, rs).isOk()) {
-            stats.error = "Cyveyl renderFrame failed";
+        if (const auto status = rt.renderer->renderFrame(scene, cy_cam, rtd, rs); !status.isOk()) {
+            stats.error = describe("renderFrame", status);
             return stats;
         }
         rtd.initialLayout = cyveyl::rhi::TextureLayout::TransferSrc;
@@ -1288,8 +1346,8 @@ Render3DStats render_scene_cyveyl_rgba8(const SceneMesh& source, const Camera3D&
     cyveyl::rhi::BufferTextureCopyRegion region{};
     region.textureExtent = {W, H, 1u};
     cmd->copyTextureToBuffer(rt.target_tex, cyveyl::rhi::TextureLayout::TransferSrc, rt.readback_buf, region);
-    if (!device.submitAndWait(std::move(cmd)).isOk()) {
-        stats.error = "Cyveyl failed to read the image back";
+    if (const auto status = device.submitAndWait(std::move(cmd)); !status.isOk()) {
+        stats.error = describe("image readback", status);
         return stats;
     }
     const auto info = device.bufferInfo(rt.readback_buf);
@@ -1333,10 +1391,44 @@ Render3DStats render_scene_cyveyl_rgba8(const SceneMesh& source, const Camera3D&
     return stats;
 }
 
+} // namespace
+
+bool cyveyl_compiled_in() { return true; }
+
+void shutdown_cyveyl_runtime() {
+    get_runtime().shutdown();
+}
+
+void lose_cyveyl_device_for_testing() {
+    auto& rt = get_runtime();
+    std::lock_guard<std::mutex> lock(rt.mtx);
+    if (rt.device) rt.device->simulateDeviceLostForTesting("Seedxel test");
+}
+
+Render3DStats render_scene_cyveyl_rgba8(const SceneMesh& source, const Camera3D& cam, const Render3DOptions& opts,
+                                        std::vector<uint8_t>& out_rgba8) {
+    auto& rt = get_runtime();
+    std::lock_guard<std::mutex> lock(rt.mtx);
+    Render3DStats stats = render_scene(rt, source, cam, opts, out_rgba8);
+    // A driver reset, whichever program caused it, takes the device and everything on it away for good: only a new
+    // device can render again, for this image and for all the following ones.
+    if (stats.ok || !rt.device || !rt.device->isDeviceLost()) return stats;
+    const std::string first_error = stats.error;
+    rt.release();
+    stats = render_scene(rt, source, cam, opts, out_rgba8);
+    if (stats.ok) return stats;
+    stats.error += "; the GPU was lost just before: " + first_error;
+    // The driver may still be restarting: let the next image try again.
+    if (rt.device && rt.device->isDeviceLost()) rt.release();
+    rt.failed = false;
+    return stats;
+}
+
 #else
 
 bool cyveyl_compiled_in() { return false; }
 void shutdown_cyveyl_runtime() {}
+void lose_cyveyl_device_for_testing() {}
 
 Render3DStats render_scene_cyveyl_rgba8(const SceneMesh&, const Camera3D& cam, const Render3DOptions& opts,
                                         std::vector<uint8_t>&) {

@@ -1183,7 +1183,7 @@ void register_sim_operators(graph::OperatorRegistry& reg) {
                 return res;
             }
             const float stiff = static_cast<float>(std::clamp(param_f64(node, "stiffness", 2.0), 0.1, 10.0));
-            const float push = static_cast<float>(param_f64(node, "wind_push_m", 0.45));
+            const float push = static_cast<float>(std::clamp(param_f64(node, "wind_push_m", 0.45), -100.0, 100.0));
             const float drop_h = static_cast<float>(std::clamp(param_f64(node, "drop_height_m", 1.8), 0.0, 25.0));
             const int sim_steps = static_cast<int>(std::clamp<int64_t>(param_i64(node, "sim_steps", 150), 1, 600));
 

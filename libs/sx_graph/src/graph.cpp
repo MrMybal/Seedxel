@@ -52,17 +52,40 @@ ParamValue json_to_param(const nlohmann::json& j, const ParamValue* hint = nullp
     return hint ? *hint : ParamValue{std::string{}};
 }
 
+std::size_t approx_bytes(const PolyMesh& m) {
+    return m.vertex_count() * (m.colors ? 44u : 32u) + m.triangle_count() * 12u;
+}
+
 // Approximate memory held by a cooked result (shared columns are counted in full).
 std::size_t approx_bytes(const GeometryContainer& g) {
     std::size_t bytes = 0;
     if (g.heightfield) {
         for (const auto& [_, layer] : g.heightfield->layers) bytes += layer.element_count * sizeof(float);
     }
-    if (g.mesh) bytes += g.mesh->vertex_count() * 32u + g.mesh->triangle_count() * 12u;
-    if (g.points) bytes += g.points->count() * 32u;
-    if (g.instances) bytes += g.instances->count() * 40u;
+    if (g.mesh) bytes += approx_bytes(*g.mesh);
+    if (g.points) bytes += g.points->count() * (32u + g.points->float_attrs.size() * sizeof(float));
+    if (g.instances) {
+        bytes += g.instances->count() * 72u;
+        for (const auto& p : g.instances->prototypes) {
+            if (p.mesh) bytes += approx_bytes(*p.mesh);
+        }
+    }
+    if (g.curves) {
+        for (const auto& e : g.curves->edges) bytes += sizeof(e) + e.samples.size() * sizeof(Vec3f);
+    }
     if (g.city) bytes += g.city->buildings.size() * 32768u;
-    if (g.destruction) bytes += g.destruction->frame_transforms.size() * sizeof(SimFrameTransform);
+    if (g.navigation) bytes += g.navigation->waypoints.size() * sizeof(NavWaypoint) + g.navigation->links.size() * sizeof(NavLink);
+    if (g.micro_details) bytes += g.micro_details->count() * 40u;
+    if (g.sdf) bytes += g.sdf->values.size() * sizeof(float);
+    if (g.destruction) {
+        const auto& d = *g.destruction;
+        bytes += d.frame_transforms.size() * sizeof(SimFrameTransform) + d.debris_positions.size() * sizeof(Vec3f);
+        for (const auto& p : d.pieces) {
+            bytes += sizeof(p) + p.local_positions.size() * 44u + p.local_indices.size() * sizeof(uint32_t) +
+                     p.convex_hull_points.size() * sizeof(Vec3f);
+        }
+        if (d.baked_ruins_mesh) bytes += approx_bytes(*d.baked_ruins_mesh);
+    }
     return bytes;
 }
 
@@ -349,6 +372,9 @@ CookReport Graph::cook(NodeId target_node, const OperatorRegistry& registry, con
 
     std::unordered_map<NodeId, Hash128> node_hashes;
     std::unordered_map<NodeId, GeometryContainer> outputs;
+    // Nodes whose result must not be reused. Their content hash does not tell two executions apart, so the
+    // nodes that read them, directly or not, always run again too.
+    std::unordered_set<NodeId> transient;
 
     for (NodeId id : order) {
         const NodeInstance& node = nodes_.at(id);
@@ -360,14 +386,23 @@ CookReport Graph::cook(NodeId target_node, const OperatorRegistry& registry, con
 
         std::vector<GeometryContainer> inputs(def->input_count);
         std::vector<Hash128> input_hashes(def->input_count);
+        bool reusable = true;
         for (const auto& l : links_) {
             if (l.to_node == id && l.to_port < def->input_count) {
                 inputs[l.to_port] = outputs[l.from_node];
                 input_hashes[l.to_port] = node_hashes[l.from_node];
+                if (transient.contains(l.from_node)) reusable = false;
             }
         }
 
-        const Hash128 content_hash = compute_node_hash(node, *def, input_hashes);
+        Hash128 content_hash;
+        try {
+            content_hash = compute_node_hash(node, *def, input_hashes);
+        } catch (const std::exception& e) {
+            // The external state of a node (file dates...) depends on its untrusted parameters.
+            report.error = "Node " + std::to_string(id) + " (" + node.type + ") failed: " + e.what();
+            return report;
+        }
         node_hashes[id] = content_hash;
 
         NodeExecProfile prof;
@@ -377,7 +412,7 @@ CookReport Graph::cook(NodeId target_node, const OperatorRegistry& registry, con
 
         CacheSlot& slot = cache_[id];
         const auto hit = std::find_if(slot.begin(), slot.end(), [&](const CacheEntry& e) {
-            return e.hash == content_hash &&
+            return reusable && e.hash == content_hash &&
                    std::all_of(e.file_tokens.begin(), e.file_tokens.end(), [](const auto& ft) {
                        return io::file_mtime_token(ft.first) == ft.second;
                    });
@@ -387,6 +422,7 @@ CookReport Graph::cook(NodeId target_node, const OperatorRegistry& registry, con
             outputs[id] = slot.front().output;
             prof.cache_hit = true;
             prof.used_gpu = slot.front().used_gpu;
+            for (const auto& ft : slot.front().file_tokens) report.written_files.push_back(ft.first);
             report.profiles.push_back(prof);
             continue;
         }
@@ -422,7 +458,11 @@ CookReport Graph::cook(NodeId target_node, const OperatorRegistry& registry, con
 
         std::erase_if(slot, [&](const CacheEntry& e) { return e.hash == content_hash; });
         if (!slot.empty() && approx_bytes(slot.front().output) > kMaxHistoryEntryBytes) slot.clear();
-        if (res.cacheable) {
+        report.written_files.insert(report.written_files.end(), res.written_files.begin(), res.written_files.end());
+        if (!res.cacheable || !reusable) {
+            transient.insert(id);
+            report.cacheable = false;
+        } else {
             CacheEntry entry{content_hash, res.output, res.used_gpu, {}};
             for (const auto& file : res.written_files) entry.file_tokens.emplace_back(file, io::file_mtime_token(file));
             slot.insert(slot.begin(), std::move(entry));

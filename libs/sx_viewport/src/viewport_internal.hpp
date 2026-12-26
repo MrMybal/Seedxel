@@ -125,6 +125,8 @@ Render3DStats render_scene_native(const std::shared_ptr<const SceneMesh>& scene,
 // cyveyl_backend.cpp
 bool cyveyl_compiled_in();
 void shutdown_cyveyl_runtime();
+// Puts the running Cyveyl device, if any, in the state a driver reset leaves it in.
+void lose_cyveyl_device_for_testing();
 Render3DStats render_scene_cyveyl_rgba8(const SceneMesh& scene, const Camera3D& cam, const Render3DOptions& opts,
                                         std::vector<uint8_t>& out_rgba8);
 

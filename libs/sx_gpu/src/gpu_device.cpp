@@ -1,9 +1,13 @@
 #include "sx/gpu/gpu_device.hpp"
 
+#include "sx/core/file.hpp"
+#include "sx/core/paths.hpp"
+
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -221,22 +225,7 @@ void GpuDevice::save_pipeline_cache() {
     const auto path = pipeline_cache_path(props);
     if (path.empty()) return;
 
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    auto temporary = path;
-    temporary += "." + std::to_string(reinterpret_cast<std::uintptr_t>(this)) + ".tmp";
-    {
-        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
-        out.write(bytes.data(), static_cast<std::streamsize>(size));
-        if (!out.flush()) {
-            out.close();
-            std::filesystem::remove(temporary, ec);
-            return;
-        }
-    }
-    std::filesystem::rename(temporary, path, ec);
-    if (ec) std::filesystem::remove(temporary, ec);
-    else saved_cache_bytes_ = size;
+    if (write_file(path_to_utf8(path), std::string_view(bytes.data(), size))) saved_cache_bytes_ = size;
 }
 
 std::shared_ptr<void> GpuDevice::attachment(const std::string& key) const {

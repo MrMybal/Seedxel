@@ -1,11 +1,12 @@
 #include "sx/graph/tiled_world.hpp"
+#include "sx/core/file.hpp"
+#include "sx/core/paths.hpp"
 #include "sx/io/exchange.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 
 namespace sx::graph {
@@ -82,9 +83,15 @@ TiledWorldReport execute_tiled_world(const Graph& template_graph,
         return report;
     }
 
-    if (cfg.export_exr && !cfg.output_dir.empty()) {
-        std::error_code ec;
-        std::filesystem::create_directories(cfg.output_dir, ec);
+    const auto output_dir = path_from_utf8(cfg.output_dir);
+    if (cfg.export_exr && !output_dir.empty()) {
+        // Found out now rather than after cooking the first tile.
+        std::error_code ec, ec_check;
+        std::filesystem::create_directories(output_dir, ec);
+        if (ec && !std::filesystem::is_directory(output_dir, ec_check)) {
+            report.error = "Cannot create the tile folder '" + cfg.output_dir + "': " + ec.message();
+            return report;
+        }
     }
 
     // Widen the halo to the erosion reach (plus a small margin), as far as the padded tile still fits.
@@ -170,9 +177,7 @@ TiledWorldReport execute_tiled_world(const Graph& template_graph,
             tr.max_height = max_h;
 
             if (cfg.export_exr && !cfg.output_dir.empty()) {
-                const auto p = std::filesystem::path(cfg.output_dir) /
-                               ("tile_" + std::to_string(tx) + "_" + std::to_string(ty) + ".exr");
-                tr.exr_path = p.string();
+                tr.exr_path = path_to_utf8(output_dir / ("tile_" + std::to_string(tx) + "_" + std::to_string(ty) + ".exr"));
                 if (!io::write_exr_f32(tr.exr_path, cfg.tile_resolution, cfg.tile_resolution,
                                        tr.cropped_heights.data(), &report.error)) {
                     return report;
@@ -234,15 +239,13 @@ TiledWorldReport execute_tiled_world(const Graph& template_graph,
             {"max_border_seam_error", report.max_border_seam_error},
             {"tiles", std::move(jtiles)},
         };
-        const auto mpath = std::filesystem::path(cfg.output_dir) / "world_tiles.json";
-        std::ofstream mout(mpath);
-        mout << manifest.dump(2) << '\n';
-        mout.flush();
-        if (!mout) {
-            report.error = "Could not write tiled world manifest: " + mpath.string();
+        const std::string manifest_path = path_to_utf8(output_dir / "world_tiles.json");
+        std::string error;
+        if (!write_file(manifest_path, manifest.dump(2) + '\n', &error)) {
+            report.error = "Could not write tiled world manifest: " + error;
             return report;
         }
-        report.manifest_path = mpath.string();
+        report.manifest_path = manifest_path;
     }
 
     report.ok = true;

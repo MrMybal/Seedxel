@@ -2,14 +2,17 @@
 
 #include "sx/core/city.hpp"
 #include "sx/core/geometry.hpp"
+#include "sx/core/parallel.hpp"
 #include "sx/core/paths.hpp"
 #include "sx/core/process.hpp"
 #include "sx/core/world.hpp"
 #include "sx/mcp/session.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <tuple>
@@ -300,6 +303,46 @@ void same_seed_same_result() {
     for (std::size_t i = 0; i < fa.size(); ++i) require(fa[i].pos.x == fb[i].pos.x && fa[i].pos.y == fb[i].pos.y && fa[i].rot_rad.z == fb[i].rot_rad.z, "different frames");
 }
 
+std::string g_self;
+
+// Bits of every pose of a destruction and of a drop of props that pile up on each other.
+std::string physics_fingerprint() {
+    uint64_t h = 14695981039346656037ull;
+    const auto mix = [&h](const Vec3f& v) {
+        for (const float f : {v.x, v.y, v.z}) h = (h ^ std::bit_cast<uint32_t>(f)) * 1099511628211ull;
+    };
+    Bench b(make_world(5, 0.05f, 3));
+    const auto broken = b.run("physics.fracture_and_destroy", {{"blast_force", 900000.0}, {"neighbour_radius_m", 40.0}, {"sim_frames", int64_t{60}}});
+    for (const auto& t : scene_of(broken).frame_transforms) { mix(t.pos); mix(t.rot_rad); }
+    GeometryContainer g = make_world(1, 0.02f);
+    g.city = nullptr;
+    auto points = std::make_shared<PointCloud>();
+    auto positions = std::make_shared<std::vector<Vec3f>>();
+    for (int i = 0; i < 600; ++i) positions->push_back({100.0f + 0.6f * static_cast<float>(i % 25), 0.0f, 100.0f + 0.6f * static_cast<float>(i / 25)});
+    points->positions = positions;
+    g.points = points;
+    const auto dropped = Bench(g).run("physics.drop_to_ground", {{"max_sim_bodies", int64_t{600}}});
+    for (const auto& p : *dropped.points->positions) mix(p);
+    return std::to_string(h);
+}
+
+void physics_does_not_depend_on_the_thread_count() {
+    const std::string here = physics_fingerprint(), other = parallel_thread_count() == 1 ? "4" : "1";
+#ifdef _WIN32
+    _putenv_s("SEEDXEL_THREADS", other.c_str());
+#else
+    setenv("SEEDXEL_THREADS", other.c_str(), 1);
+#endif
+    const auto child = run_process(g_self, {"--fingerprint"}, std::chrono::seconds(120));
+#ifdef _WIN32
+    _putenv_s("SEEDXEL_THREADS", "");
+#else
+    unsetenv("SEEDXEL_THREADS");
+#endif
+    require(child.ok(), "the child process failed: " + child.error + child.output);
+    require(child.output.find(here) != std::string::npos, here + " here, with " + other + " threads: " + child.output);
+}
+
 void storm_topples_trees_downwind() {
     GeometryContainer g;
     auto set = std::make_shared<InstanceSet>();
@@ -355,6 +398,11 @@ void dust_rises_from_shocks_only() {
 } // namespace
 
 int main(int argc, char** argv) {
+    g_self = path_to_utf8(std::filesystem::absolute(argv[0]));
+    if (argc > 1 && std::string(argv[1]) == "--fingerprint") {
+        std::printf("%s\n", physics_fingerprint().c_str());
+        return 0;
+    }
     return sx::test::run_cases({
         {"undamaged_building_stands", undamaged_building_stands},
         {"building_is_replaced_and_destructions_add_up", building_is_replaced_and_destructions_add_up},
@@ -366,6 +414,7 @@ int main(int argc, char** argv) {
         {"invalid_requests_are_explained", invalid_requests_are_explained},
         {"closed_mesh_is_cut_exactly", closed_mesh_is_cut_exactly},
         {"same_seed_same_result", same_seed_same_result},
+        {"physics_does_not_depend_on_the_thread_count", physics_does_not_depend_on_the_thread_count},
         {"storm_topples_trees_downwind", storm_topples_trees_downwind},
         {"dust_rises_from_shocks_only", dust_rises_from_shocks_only},
     }, argc, argv);

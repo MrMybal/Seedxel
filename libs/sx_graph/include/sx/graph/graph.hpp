@@ -77,7 +77,8 @@ struct OpResult {
     // Files this execution wrote. The cached result is reused only while every one of them is still on disk
     // unchanged, so an export whose output was deleted or overwritten runs again.
     std::vector<std::string> written_files;
-    // false = never reuse this result (e.g. a fallback taken because a server or a tool was unavailable).
+    // false = never reuse this result (e.g. a fallback taken because a server or a tool was unavailable), nor
+    // anything computed from it.
     bool cacheable = true;
 };
 
@@ -118,6 +119,8 @@ struct CookReport {
     uint64_t total_pcie_upload_bytes = 0;
     uint64_t total_pcie_download_bytes = 0;
     std::string error;
+    std::vector<std::string> written_files; // By every node of this cook, those reused from the cache included
+    bool cacheable = true;                  // false when a node of this cook asked not to be reused
 };
 
 class Graph {

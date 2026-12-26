@@ -1,3 +1,4 @@
+#include "sx/core/parallel.hpp"
 #include "sx/core/paths.hpp"
 #include "sx/core/process.hpp"
 #include "sx/graph/graph.hpp"
@@ -12,12 +13,22 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <cstdint>
+#include <unordered_map>
 
 namespace sx::graph {
 
 namespace {
+
+// Runs fn(first_row, end_row) over the rows of an image or of a heightfield, about 16k cells at a time.
+template <class Fn>
+void parallel_rows(uint32_t width, uint32_t height, const Fn& fn) {
+    parallel_for(0, height, std::max<std::size_t>(1u, 16384u / std::max(1u, width)), [&](std::size_t begin, std::size_t end) {
+        fn(static_cast<uint32_t>(begin), static_cast<uint32_t>(end));
+    });
+}
 
 // ---------------------------------------------------------------------------------------------
 // CPU reference of shaders/terrain_height.slang. It must stay a line-by-line port of the shader
@@ -94,43 +105,45 @@ void generate_terrain_cpu(const gpu::TerrainGpuParams& p, std::vector<float>& ou
     // World lattice: (integer cell index) * cell size, see the shader.
     const float cell_x = p.world_size / std::max(1.0f, static_cast<float>(p.width - 1));
     const float cell_z = p.world_size / std::max(1.0f, static_cast<float>(p.height - 1));
-    for (uint32_t y = 0; y < p.height; ++y) {
-        const float world_z = p.origin_z + static_cast<float>(static_cast<int32_t>(y) + p.origin_cell_z) * cell_z;
-        for (uint32_t x = 0; x < p.width; ++x) {
-            const float world_x = p.origin_x + static_cast<float>(static_cast<int32_t>(x) + p.origin_cell_x) * cell_x;
-            float px = (world_x / ref_span) * p.frequency;
-            float py = (world_z / ref_span) * p.frequency;
+    parallel_rows(p.width, p.height, [&](uint32_t row_begin, uint32_t row_end) {
+        for (uint32_t y = row_begin; y < row_end; ++y) {
+            const float world_z = p.origin_z + static_cast<float>(static_cast<int32_t>(y) + p.origin_cell_z) * cell_z;
+            for (uint32_t x = 0; x < p.width; ++x) {
+                const float world_x = p.origin_x + static_cast<float>(static_cast<int32_t>(x) + p.origin_cell_x) * cell_x;
+                float px = (world_x / ref_span) * p.frequency;
+                float py = (world_z / ref_span) * p.frequency;
 
-            // Domain warping (same offsets and seeds as the shader).
-            if (p.warp_strength > 1e-4f) {
-                const float wx = cpu_fbm_simple(px * 0.75f + 5.2f, py * 0.75f + 1.3f, p.seed + 31337u, 3u) * 2.0f - 1.0f;
-                const float wy = cpu_fbm_simple(px * 0.75f + 9.7f, py * 0.75f + 8.4f, p.seed + 65521u, 3u) * 2.0f - 1.0f;
-                px += wx * p.warp_strength;
-                py += wy * p.warp_strength;
+                // Domain warping (same offsets and seeds as the shader).
+                if (p.warp_strength > 1e-4f) {
+                    const float wx = cpu_fbm_simple(px * 0.75f + 5.2f, py * 0.75f + 1.3f, p.seed + 31337u, 3u) * 2.0f - 1.0f;
+                    const float wy = cpu_fbm_simple(px * 0.75f + 9.7f, py * 0.75f + 8.4f, p.seed + 65521u, 3u) * 2.0f - 1.0f;
+                    px += wx * p.warp_strength;
+                    py += wy * p.warp_strength;
+                }
+
+                float sum = 0.0f;
+                float amp = 1.0f;
+                float norm = 0.0f;
+                float weight = 1.0f;
+                for (uint32_t o = 0; o < octs; ++o) {
+                    const float n = cpu_gradient_noise(px, py, p.seed + o * 1013u);
+                    float ridge = 1.0f - std::abs(n * 2.0f - 1.0f);
+                    ridge = ridge * ridge * weight;
+                    weight = std::clamp(ridge * 1.4f, 0.25f, 1.0f);
+
+                    const float s = n + (ridge - n) * rw;
+                    sum += s * amp;
+                    norm += amp;
+
+                    const CpuVec2 r = cpu_rot_octave(px * p.lacunarity, py * p.lacunarity);
+                    px = r.x + 13.1f;
+                    py = r.y + 7.9f;
+                    amp *= p.gain;
+                }
+                out[static_cast<std::size_t>(y) * p.width + x] = (norm > 0.0f ? (sum / norm) : 0.0f) * p.amplitude;
             }
-
-            float sum = 0.0f;
-            float amp = 1.0f;
-            float norm = 0.0f;
-            float weight = 1.0f;
-            for (uint32_t o = 0; o < octs; ++o) {
-                const float n = cpu_gradient_noise(px, py, p.seed + o * 1013u);
-                float ridge = 1.0f - std::abs(n * 2.0f - 1.0f);
-                ridge = ridge * ridge * weight;
-                weight = std::clamp(ridge * 1.4f, 0.25f, 1.0f);
-
-                const float s = n + (ridge - n) * rw;
-                sum += s * amp;
-                norm += amp;
-
-                const CpuVec2 r = cpu_rot_octave(px * p.lacunarity, py * p.lacunarity);
-                px = r.x + 13.1f;
-                py = r.y + 7.9f;
-                amp *= p.gain;
-            }
-            out[static_cast<std::size_t>(y) * p.width + x] = (norm > 0.0f ? (sum / norm) : 0.0f) * p.amplitude;
         }
-    }
+    });
 }
 
 // Reads a finite number from a JSON object field; anything else (missing, string, null, NaN) -> fallback.
@@ -205,28 +218,30 @@ void render_preview_cpu(const gpu::PreviewGpuParams& p,
     });
     const float range = std::max(1e-4f, p.max_height - p.min_height);
 
-    for (uint32_t y = 0; y < p.height; ++y) {
-        for (uint32_t x = 0; x < p.width; ++x) {
-            const int32_t ix = static_cast<int32_t>(x);
-            const int32_t iy = static_cast<int32_t>(y);
-            const float vc = sample(ix, iy);
-            const float norm_v = std::clamp((vc - p.min_height) / range, 0.0f, 1.0f);
-            Vec3f col{norm_v, norm_v, norm_v};
-            if (p.viz_mode == 0u) {
-                const float dx = (sample(ix + 1, iy) - sample(ix - 1, iy)) / std::max(1e-4f, 2.0f * p.cell_size);
-                const float dy = (sample(ix, iy + 1) - sample(ix, iy - 1)) / std::max(1e-4f, 2.0f * p.cell_size);
-                const Vec3f n = normalize({-dx, 1.0f, -dy});
-                const float ndl = std::clamp(n.x * sun_dir.x + n.y * sun_dir.y + n.z * sun_dir.z, 0.0f, 1.0f);
-                const float light = 0.22f + 0.78f * ndl;
-                col = elevation_palette_cpu(norm_v) * light;
+    parallel_rows(p.width, p.height, [&](uint32_t row_begin, uint32_t row_end) {
+        for (uint32_t y = row_begin; y < row_end; ++y) {
+            for (uint32_t x = 0; x < p.width; ++x) {
+                const int32_t ix = static_cast<int32_t>(x);
+                const int32_t iy = static_cast<int32_t>(y);
+                const float vc = sample(ix, iy);
+                const float norm_v = std::clamp((vc - p.min_height) / range, 0.0f, 1.0f);
+                Vec3f col{norm_v, norm_v, norm_v};
+                if (p.viz_mode == 0u) {
+                    const float dx = (sample(ix + 1, iy) - sample(ix - 1, iy)) / std::max(1e-4f, 2.0f * p.cell_size);
+                    const float dy = (sample(ix, iy + 1) - sample(ix, iy - 1)) / std::max(1e-4f, 2.0f * p.cell_size);
+                    const Vec3f n = normalize({-dx, 1.0f, -dy});
+                    const float ndl = std::clamp(n.x * sun_dir.x + n.y * sun_dir.y + n.z * sun_dir.z, 0.0f, 1.0f);
+                    const float light = 0.22f + 0.78f * ndl;
+                    col = elevation_palette_cpu(norm_v) * light;
+                }
+                const std::size_t idx = (static_cast<std::size_t>(y) * p.width + x) * 4u;
+                out_rgba[idx + 0] = static_cast<uint8_t>(std::clamp(col.x, 0.0f, 1.0f) * 255.0f + 0.5f);
+                out_rgba[idx + 1] = static_cast<uint8_t>(std::clamp(col.y, 0.0f, 1.0f) * 255.0f + 0.5f);
+                out_rgba[idx + 2] = static_cast<uint8_t>(std::clamp(col.z, 0.0f, 1.0f) * 255.0f + 0.5f);
+                out_rgba[idx + 3] = 255u;
             }
-            const std::size_t idx = (static_cast<std::size_t>(y) * p.width + x) * 4u;
-            out_rgba[idx + 0] = static_cast<uint8_t>(std::clamp(col.x, 0.0f, 1.0f) * 255.0f + 0.5f);
-            out_rgba[idx + 1] = static_cast<uint8_t>(std::clamp(col.y, 0.0f, 1.0f) * 255.0f + 0.5f);
-            out_rgba[idx + 2] = static_cast<uint8_t>(std::clamp(col.z, 0.0f, 1.0f) * 255.0f + 0.5f);
-            out_rgba[idx + 3] = 255u;
         }
-    }
+    });
 }
 
 void draw_disk_rgba8(std::vector<uint8_t>& rgba,
@@ -276,6 +291,30 @@ void draw_line_rgba8(std::vector<uint8_t>& rgba,
     }
 }
 
+struct DotStyle {
+    int32_t radius = -1; // Negative: not drawn
+    uint8_t r = 0, g = 0, b = 0;
+};
+
+// How the instances of a prototype appear in the preview. Grass is too dense to be readable, buildings are drawn
+// from their footprint and street furniture is smaller than a pixel.
+DotStyle preview_style(const InstancePrototype& p) {
+    const auto named = [&](const char* text) { return p.name.find(text) != std::string::npos; };
+    if (p.category == "canopy_tree") {
+        if (named("Pine")) return {1, 24u, 118u, 52u};
+        if (named("Cypress")) return {1, 30u, 92u, 70u};
+        if (named("Birch")) return {1, 122u, 168u, 58u};
+        if (named("Maple")) return {1, 196u, 104u, 38u};
+        return {1, 56u, 152u, 48u};
+    }
+    if (p.category == "understory_shrub") return {0, 128u, 198u, 62u};
+    if (p.category == "rock") return {0, 185u, 175u, 165u};
+    if (p.category == "dead_tree") return {0, 158u, 146u, 130u};
+    if (p.category == "stump" || p.category == "fallen_log") return {0, 118u, 84u, 54u};
+    if (p.category == "grass_tuft" || p.stratum >= 3u) return {};
+    return {0, 56u, 152u, 48u};
+}
+
 void overlay_points_rgba8(const GeometryContainer& geo,
                           uint32_t width,
                           uint32_t height,
@@ -288,15 +327,16 @@ void overlay_points_rgba8(const GeometryContainer& geo,
     // 1. Render multi-strata foliage instances (if present) or fallback to raw point cloud.
     if (geo.instances && !geo.instances->empty()) {
         const auto& inst = *geo.instances;
+        std::unordered_map<uint32_t, DotStyle> styles;
+        for (const auto& proto : inst.prototypes) styles.emplace(proto.id, preview_style(proto));
         for (std::size_t i = 0; i < inst.count(); ++i) {
+            const auto style = i < inst.prototype_ids.size() ? styles.find(inst.prototype_ids[i]) : styles.end();
+            if (style == styles.end() || style->second.radius < 0) continue;
+            const DotStyle& s = style->second;
             const auto& pt = inst.positions[i];
             const int32_t px = static_cast<int32_t>(pt.x * inv_wx * static_cast<float>(width - 1));
             const int32_t py = static_cast<int32_t>(pt.z * inv_wz * static_cast<float>(height - 1));
-            const uint32_t pid = inst.prototype_ids[i];
-            if (pid == 0u) draw_disk_rgba8(rgba, width, height, px, py, 1, 24u, 118u, 52u);       // AlpinePine
-            else if (pid == 1u) draw_disk_rgba8(rgba, width, height, px, py, 1, 56u, 152u, 48u);  // ValleyOak
-            else if (pid == 2u) draw_disk_rgba8(rgba, width, height, px, py, 0, 128u, 198u, 62u); // Shrub
-            else if (pid == 4u) draw_disk_rgba8(rgba, width, height, px, py, 0, 185u, 175u, 165u);// ScreeBoulder
+            draw_disk_rgba8(rgba, width, height, px, py, s.radius, s.r, s.g, s.b);
         }
     } else if (geo.points && geo.points->positions) {
         for (const auto& pt : *geo.points->positions) {
@@ -379,6 +419,50 @@ void overlay_points_rgba8(const GeometryContainer& geo,
                 draw_disk_rgba8(rgba, width, height, px, py, 0, 45u, 155u, 240u);
             }
         }
+    }
+}
+
+// Sets to 1 every cell whose centre lies within `radius` of the segment a-b, all in metres from the first cell.
+void stamp_segment(std::vector<float>& mask, uint32_t w, uint32_t h, float cell_x, float cell_z,
+                   const Vec2f& a, const Vec2f& b, float radius) {
+    const float length = std::hypot(b.x - a.x, b.y - a.y);
+    const float dir_x = length > 1e-6f ? (b.x - a.x) / length : 0.0f;
+    const float dir_z = length > 1e-6f ? (b.y - a.y) / length : 0.0f;
+    const float top = std::max(0.0f, std::ceil((std::min(a.y, b.y) - radius) / cell_z));
+    const float bottom = std::min(static_cast<float>(h - 1u), std::floor((std::max(a.y, b.y) + radius) / cell_z));
+    for (float row = top; row <= bottom; row += 1.0f) {
+        const float z = row * cell_z;
+        // The corridor is convex: it meets a row in one interval, the union of its two round ends...
+        float x0 = std::numeric_limits<float>::infinity(), x1 = -x0;
+        for (const Vec2f& c : {a, b}) {
+            const float half2 = radius * radius - (z - c.y) * (z - c.y);
+            if (half2 < 0.0f) continue;
+            x0 = std::min(x0, c.x - std::sqrt(half2));
+            x1 = std::max(x1, c.x + std::sqrt(half2));
+        }
+        // ... and of the rectangle between them: 0 <= along <= length, |across| <= radius.
+        float r0 = -std::numeric_limits<float>::infinity(), r1 = -r0;
+        const auto clip = [&](float slope, float offset, float low, float high) {
+            if (std::abs(slope) < 1e-6f) {
+                if (offset < low || offset > high) r1 = -std::numeric_limits<float>::infinity();
+                return;
+            }
+            const float p = (low - offset) / slope, q = (high - offset) / slope;
+            r0 = std::max(r0, std::min(p, q));
+            r1 = std::min(r1, std::max(p, q));
+        };
+        clip(dir_x, (z - a.y) * dir_z, 0.0f, length);
+        clip(dir_z, -(z - a.y) * dir_x, -radius, radius);
+        if (length > 1e-6f && r0 <= r1) {
+            x0 = std::min(x0, a.x + r0);
+            x1 = std::max(x1, a.x + r1);
+        }
+        const float first = std::max(0.0f, std::ceil(x0 / cell_x));
+        const float last = std::min(static_cast<float>(w - 1u), std::floor(x1 / cell_x));
+        if (first > last) continue;
+        const std::size_t offset = static_cast<std::size_t>(row) * w;
+        std::fill(mask.begin() + static_cast<std::ptrdiff_t>(offset + static_cast<std::size_t>(first)),
+                  mask.begin() + static_cast<std::ptrdiff_t>(offset + static_cast<std::size_t>(last) + 1u), 1.0f);
     }
 }
 
@@ -696,17 +780,21 @@ OperatorRegistry OperatorRegistry::create_default() {
             auto in_h = resolve_heightfield_cpu(in_hf, "height", ctx, &res.pcie_download_bytes, &res.error);
             if (!in_h) return res;
 
-            const float scale = static_cast<float>(param_f64(node, "scale", 1.0));
-            const float bias = static_cast<float>(param_f64(node, "bias", 0.0));
-            const float power = static_cast<float>(std::max(0.05, param_f64(node, "power", 1.0)));
+            // Bounded so that no product below leaves the range of a float.
+            const auto bounded = [&](const char* name, double fallback) {
+                return static_cast<float>(std::clamp(param_f64(node, name, fallback), -1e9, 1e9));
+            };
+            const float scale = bounded("scale", 1.0);
+            const float bias = bounded("bias", 0.0);
+            const float power = static_cast<float>(std::clamp(param_f64(node, "power", 1.0), 0.05, 1e6));
             const int64_t steps = std::clamp<int64_t>(param_i64(node, "terrace_steps", 0), 0, 1000000);
-            const float min_clamp = static_cast<float>(param_f64(node, "min_clamp", 0.0));
+            const float min_clamp = bounded("min_clamp", 0.0);
 
             // The shaping curve is applied on a normalized elevation. Normalizing by this heightfield's
             // own min/max makes the result depend on the tile it was cooked in (visible seams in tiled
             // worlds), so a fixed input range can be given instead.
-            const float in_min = static_cast<float>(param_f64(node, "input_min", 0.0));
-            const float in_max = static_cast<float>(param_f64(node, "input_max", 0.0));
+            const float in_min = bounded("input_min", 0.0);
+            const float in_max = bounded("input_max", 0.0);
             float range_min = 0.0f;
             float range_max = 0.0f;
             if (in_max > in_min) {
@@ -1021,7 +1109,9 @@ OperatorRegistry OperatorRegistry::create_default() {
             if (!col) return res;
 
             const std::string path = param_str(node, "path", "seedxel_height.exr");
-            const bool is_pfm = path.size() >= 4 && path.substr(path.size() - 4) == ".pfm";
+            std::string extension = path.size() >= 4 ? path.substr(path.size() - 4) : std::string{};
+            for (char& c : extension) c = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+            const bool is_pfm = extension == ".pfm";
             const bool ok = is_pfm
                                 ? write_pfm_f32(path, hf.width, hf.height, col->data(), &res.error)
                                 : io::write_exr_f32(path, hf.width, hf.height, col->data(), &res.error);
@@ -1302,11 +1392,19 @@ OperatorRegistry OperatorRegistry::create_default() {
 
             std::vector<float> out_h(in_h->size(), 0.0f);
             {
+                std::error_code size_error;
+                const auto bytes = std::filesystem::file_size(h_bin, size_error);
+                if (size_error || bytes != out_h.size() * sizeof(float)) {
+                    res.error = "python.wrangle: the script must leave width * height = " + std::to_string(out_h.size()) +
+                                " values in heights" +
+                                (size_error ? std::string{} : ", not " + std::to_string(bytes / sizeof(float)));
+                    return res;
+                }
                 std::ifstream hf_in(h_bin, std::ios::binary);
                 hf_in.read(reinterpret_cast<char*>(out_h.data()),
                            static_cast<std::streamsize>(out_h.size() * sizeof(float)));
                 if (!hf_in) {
-                    res.error = "python.wrangle output heightfield size mismatch";
+                    res.error = "python.wrangle: the heights written by the script cannot be read";
                     return res;
                 }
             }
@@ -1599,40 +1697,23 @@ OperatorRegistry OperatorRegistry::create_default() {
                 mask = copy_layer_or_zero(in_hf, stamp_layer, ctx, &res.pcie_download_bytes);
             }
 
-            // Stamp radius in cells on each axis (cells need not be square), tested as a disc in metres.
-            const float half_w = width_m * 0.5f;
+            // A corridor thinner than a cell still marks one cell on each side of its axis.
             const float cell_x = std::max(1e-4f, in_hf.cell_size_x());
             const float cell_z = std::max(1e-4f, in_hf.cell_size_z());
-            const int32_t rad_x = std::clamp(static_cast<int32_t>(std::ceil(half_w / cell_x)), 1, static_cast<int32_t>(W));
-            const int32_t rad_z = std::clamp(static_cast<int32_t>(std::ceil(half_w / cell_z)), 1, static_cast<int32_t>(H));
-            const float stamp_r = std::max(half_w, std::max(cell_x, cell_z));
+            const float stamp_r = std::max(width_m * 0.5f, std::max(cell_x, cell_z));
             for (std::size_t s = 0; s + 1 < ctrl.size(); ++s) {
+                if (!mask.empty()) {
+                    const auto metres = [&](const Vec2f& c) { return Vec2f{c.x * in_hf.world_size_x, c.y * in_hf.world_size_z}; };
+                    stamp_segment(mask, W, H, cell_x, cell_z, metres(ctrl[s]), metres(ctrl[s + 1]), stamp_r);
+                }
                 constexpr int kSub = 24;
                 // Interior control points are shared by two segments: emit them once.
                 for (int k = (s == 0 ? 0 : 1); k <= kSub; ++k) {
                     const float t = static_cast<float>(k) / static_cast<float>(kSub);
                     const float u = ctrl[s].x + (ctrl[s + 1].x - ctrl[s].x) * t;
                     const float v = ctrl[s].y + (ctrl[s + 1].y - ctrl[s].y) * t;
-                    const int32_t gx = std::clamp(static_cast<int32_t>(std::lround(u * static_cast<float>(W - 1u))), 0, static_cast<int32_t>(W) - 1);
-                    const int32_t gy = std::clamp(static_cast<int32_t>(std::lround(v * static_cast<float>(H - 1u))), 0, static_cast<int32_t>(H) - 1);
                     const float wy = sample_layer_bilinear(*hcol, W, H, u, v);
                     ce.samples.push_back({u * in_hf.world_size_x, wy, v * in_hf.world_size_z});
-
-                    if (!mask.empty()) {
-                        for (int32_t dy = -rad_z; dy <= rad_z; ++dy) {
-                            const int32_t ny = gy + dy;
-                            if (ny < 0 || ny >= static_cast<int32_t>(H)) continue;
-                            for (int32_t dx = -rad_x; dx <= rad_x; ++dx) {
-                                const int32_t nx = gx + dx;
-                                if (nx < 0 || nx >= static_cast<int32_t>(W)) continue;
-                                const float mx = static_cast<float>(dx) * cell_x;
-                                const float mz = static_cast<float>(dy) * cell_z;
-                                if (mx * mx + mz * mz <= stamp_r * stamp_r) {
-                                    mask[static_cast<std::size_t>(ny) * W + static_cast<std::size_t>(nx)] = 1.0f;
-                                }
-                            }
-                        }
-                    }
                 }
             }
             if (ce.samples.size() < 2) {
