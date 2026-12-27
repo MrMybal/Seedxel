@@ -130,7 +130,13 @@ fs::path find_in_path(const fs::path& name) {
 std::vector<fs::path> script_directories() {
     std::vector<fs::path> dirs;
     const fs::path relative = "scripts/genai_bridge";
+#ifdef SEEDXEL_DEV_SCRIPT_DIR
     dirs.push_back(runtime_file(relative, fs::path(SEEDXEL_DEV_SCRIPT_DIR)));
+#else
+    const auto& root = runtime_root();
+    if (root.empty()) return {};
+    dirs.push_back(root / relative);
+#endif
     for (fs::path& dir : directory_list("SEEDXEL_SCRIPT_DIRS")) dirs.push_back(std::move(dir));
     return dirs;
 }
@@ -191,6 +197,10 @@ bool resolve_python(const std::string& requested, fs::path& out, std::string& er
 
 bool resolve_script(const std::string& requested, const std::string& name, fs::path& out, std::string& error) {
     const std::vector<fs::path> allowed = script_directories();
+    if (allowed.empty()) {
+        error = "Cannot locate the Seedxel installation for Python workers";
+        return false;
+    }
     if (requested.empty() || requested == "scripts/genai_bridge/" + name) {
         out = allowed.front() / path_from_utf8(name);
         return true;

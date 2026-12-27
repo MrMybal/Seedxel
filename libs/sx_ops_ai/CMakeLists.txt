@@ -11,9 +11,11 @@ target_link_libraries(sx_ops_ai PUBLIC
     Seedxel::Graph
 )
 # Worker scripts of a development tree; an installed package uses the copies it ships.
-target_compile_definitions(sx_ops_ai PRIVATE
-    SEEDXEL_DEV_SCRIPT_DIR="${PROJECT_SOURCE_DIR}/scripts/genai_bridge"
-)
+if(NOT SEEDXEL_PACKAGE_BUILD)
+    target_compile_definitions(sx_ops_ai PRIVATE
+        SEEDXEL_DEV_SCRIPT_DIR="${PROJECT_SOURCE_DIR}/scripts/genai_bridge"
+    )
+endif()
 if(WIN32)
     target_link_libraries(sx_ops_ai PRIVATE advapi32)
 endif()
