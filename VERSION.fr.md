@@ -1,15 +1,23 @@
-# Seedxel 0.1.0
+# Seedxel 0.2.0
 
-[English](VERSION.md) · [Français](VERSION.fr.md) · [Instructions de compilation](README.fr.md#installation)
+[English](VERSION.md) · [Français](VERSION.fr.md) · [Installation](README.fr.md#installation)
 
-Cette version source comprend l’éditeur de bureau, l’application en ligne de commande et une extension Python facultative. Le descripteur Unreal du plugin indépendant SeedxelUE 0.1.0 indique le statut **Bêta**.
+[Télécharger pour Windows ou Linux x64](https://github.com/MrMybal/Seedxel/releases/tag/v0.2.0) · [Journal complet](CHANGELOG.md)
 
-## Fonctionnalités
+## Nouveautés
 
-- Modifiez et enregistrez les graphes de nœuds, comparez les masques de terrain et examinez les vues 3D avec éclairage, normales ou profondeur.
-- Simulez l’érosion et le drainage, placez des routes, assemblez des quartiers et générez de la végétation. Cinq préréglages dans [assets/presets](assets/presets) illustrent les sous-graphes réutilisables.
-- Exportez des cartes EXR en virgule flottante, des maillages GLB ou un dossier de monde Unreal. Utilisez une session MCP persistante ou Python pour exécuter un graphe plusieurs fois.
-- Consultez le [manuel hors ligne](Documentation/Documentation.html#/fr/overview) en anglais ou en français. Dans Studio, F1 ouvre le guide du graphe.
+- Explorez les immeubles en coupe, aménagez les carrefours et suivez la croissance d’une [forêt](Documentation/Documentation.html#/fr/city/forest). L’aperçu distingue les essences et affiche aussi les arbustes, les rochers et le bois mort.
+- [Programmez une explosion](Documentation/Documentation.html#/fr/destruction/blast) et examinez la chute des étages image par image. MCP et Python permettent aussi de parcourir les bâtiments et les étapes de destruction.
+- Le calcul du terrain et des aperçus sur CPU ainsi que la préparation des scènes Cyveyl utilisent plusieurs cœurs. Cyveyl peut reprendre le rendu après une réinitialisation du pilote.
+- Les sous-graphes `.sxa` se recalculent si un fichier d’entrée change ou si un export est supprimé. Les tuiles peuvent être enregistrées dans un chemin accentué.
+
+## Mise à jour depuis la version 0.1.0
+
+Sauvegardez vos graphes et vos exports. Dans Studio, choisissez **Help → Check for updates…**. Consultez le [guide de mise à jour et de récupération](Documentation/Documentation.html#/fr/studio/updates) pour une copie portable ou une installation hors ligne.
+
+[Recalculez une copie](Documentation/Documentation.html#/fr/troubleshooting/upgrade) dans un nouveau dossier. À graine identique, l’érosion, les cours d’eau et la position des objets peuvent changer. Pour les [terrains en tuiles](Documentation/Documentation.html#/fr/terrain/tiles), fixez la plage d’entrée de chaque nœud `terrain.remap`. Pour importer un modèle glTF, exportez-le au format binaire `.glb`.
+
+Le SDK fourni cible CPython 3.12 x64. Le [plugin SeedxelUE](https://github.com/MrMybal/Seedxel/tree/v0.2.0/integrations/unreal_plugin) reste indépendant et en bêta. Déplacez les ressources à conserver hors de `/Game/SeedxelLive/<actor>` avant la prochaine synchronisation Live Link.
 
 ## Limites
 

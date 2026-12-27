@@ -5,7 +5,7 @@ description: Lay out streets, furnish buildings and grow a forest around them.
 section: User guide
 parent: studio
 order: 3
-revision: 2
+revision: 3
 ---
 
 ## Lay out the streets {#streets}
@@ -35,5 +35,7 @@ Every building has rooms, doors, stairs and furniture. Large plans are split int
 ## Grow a forest {#forest}
 
 Add **foliage.forest** after the roads or the buildings. **Years** sets the age of the forest: pioneer birches and pines come first, oaks and maples later. The mix depends on altitude, slope and moisture. **Storms** and **Dead Wood** leave snags, fallen logs and stumps. **Walking Trails** draws paths from the roads.
+
+In the terrain preview, use the colours to tell species apart. Compare two values of **Years** with the same seed. Shrubs, rocks and dead wood also appear in the preview.
 
 For a lighter cover without this history, use **foliage.ecosystem**. On maps larger in area than a 1,024 m square, **Scale With Area** increases the number of candidate points. Turn it off to keep the same candidate budget as the map grows.

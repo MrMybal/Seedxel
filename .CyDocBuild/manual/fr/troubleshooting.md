@@ -4,7 +4,7 @@ title: Dépannage
 description: Identifiez les problèmes de GPU, de shaders, de graphe et d’export.
 section: Guide d’utilisation
 order: 7
-sourceRevision: 2
+sourceRevision: 3
 ---
 
 ## L’aperçu reste vide {#gpu}
@@ -20,6 +20,14 @@ Faites pointer `SEEDXEL_SHADER_DIR` vers le dossier des fichiers `.spv` compilé
 - **Opérateur inconnu** — Tapez `ops` dans la console de Studio. Vérifiez que cette compilation fournit les types d’opérateurs du graphe. Les [structures d’un préréglage et d’un graphe](doc:cli#cook) diffèrent.
 - **Champ de hauteur absent** — Sélectionnez un nœud qui fournit encore une couche d’altitude, choisissez **Set As Output** puis recalculez avant l’export EXR.
 - **PNG inattendu** — La commande d’export d’aperçu de Studio produit une image de couche. Enregistrez le graphe puis utilisez [render-3d](doc:cli#camera) pour une vue en perspective.
+
+## Vérifier un sous-graphe .sxa {#assets}
+
+Si un sous-graphe lit un fichier modifié ou si vous supprimez un export qu’il produit, relancez le calcul. Seedxel réévalue le sous-graphe et recrée l’export manquant. Vérifiez le dossier de destination avant de relancer le calcul.
+
+- **Invalid .sxa digital asset** — Restaurez le fichier depuis une copie valide. Un [graphe autonome](doc:cli#cook) et un préréglage n’ont pas la même structure.
+- **contains itself** — Recherchez une référence circulaire, y compris dans les sous-graphes imbriqués. Retirez la référence au préréglage parent.
+- **Paramètre sans cible** — Vérifiez l’identifiant du nœud interne et le nom du paramètre auquel le préréglage donne accès.
 
 ## Reprendre un ancien graphe {#upgrade}
 

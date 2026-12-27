@@ -12,7 +12,7 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Licence de l’application</sub><br><a href="LICENSE"><strong>GPL-3.0-or-later</strong></a></p>
-      <p><sub>Version publiée</sub><br><a href="VERSION.fr.md"><strong>0.1.0</strong></a><br><a href="https://github.com/MrMybal/Seedxel/releases/tag/v0.1.0">Télécharger</a></p>
+      <p><sub>Version publiée</sub><br><a href="VERSION.fr.md"><strong>0.2.0</strong></a><br><a href="https://github.com/MrMybal/Seedxel/releases/tag/v0.2.0">Télécharger</a></p>
       <sub>Windows · Linux</sub>
     </td>
   </tr>
@@ -22,11 +22,11 @@
 
 Seedxel est un éditeur et un moteur en ligne de commande écrits en C++20 pour les artistes et les développeurs de mondes procéduraux. Partez d’un champ de hauteur, tracez des routes sur les versants, puis peuplez le quartier de bâtiments et d’arbres. Enregistrez le graphe pour revenir sur un choix ou calculer une autre vue par script.
 
-> **Développement sur `main`** · Compilez les sources pour essayer les [nouveautés](CHANGELOG.md), dont les intérieurs visitables, la croissance des forêts et les destructions programmées. Les [installeurs et ZIP portables 0.1.0](https://github.com/MrMybal/Seedxel/releases/tag/v0.1.0) sont antérieurs à ces ajouts. Consultez les [notes de version et limites](VERSION.fr.md) et le [suivi des problèmes](https://github.com/MrMybal/Seedxel/issues).
+> **Seedxel 0.2.0** · Explorez les intérieurs, faites pousser une forêt et rejouez la destruction d’un bâtiment. Le calcul du relief et des aperçus sur CPU utilise désormais plusieurs cœurs. Consultez les [notes de version et limites](VERSION.fr.md) et le [journal des modifications](CHANGELOG.md).
 
 [![Rendu Seedxel d’un quartier avec des rues en pente, des arbres et un lac](Documentation/DocData/assets/unified.png)](Documentation/DocData/assets/unified.png)
 
-*Démo Unified World Showcase de la version 0.1.0. Sur `main`, la même graine peut produire un paysage différent.*
+*Démo Unified World Showcase de la version 0.1.0. Dans la version 0.2.0, la même graine peut produire un paysage différent.*
 
 ## Du terrain au quartier
 
@@ -48,9 +48,18 @@ Les mêmes outils permettent de créer un paysage hivernal. La démo d’hydrolo
 
 ## Installation
 
+| Système x64 | Installation hors ligne | Version portable |
+| --- | --- | --- |
+| Windows | [Setup.exe](https://github.com/MrMybal/Seedxel/releases/download/v0.2.0/Seedxel-0.2.0-win-x64-setup.exe) | [ZIP](https://github.com/MrMybal/Seedxel/releases/download/v0.2.0/Seedxel-0.2.0-win-x64-portable.zip) |
+| Linux | [Setup.run](https://github.com/MrMybal/Seedxel/releases/download/v0.2.0/Seedxel-0.2.0-linux-x64-setup.run) · [Debian](https://github.com/MrMybal/Seedxel/releases/download/v0.2.0/Seedxel-0.2.0-linux-x64.deb) | [ZIP](https://github.com/MrMybal/Seedxel/releases/download/v0.2.0/Seedxel-0.2.0-linux-x64-portable.zip) |
+
 Utilisez un pilote Vulkan 1.3, y compris pour le rendu hors écran. Studio nécessite une session graphique. Le [manuel](Documentation/Documentation.html#/fr/overview) se lit sans compilation. Ouvrez `Documentation/Documentation.html` depuis le disque en gardant `DocData` à côté. GitHub affiche le code source du fichier HTML.
 
 Avec un paquet CyInstaller, lancez le programme d’installation hors ligne (`-setup.exe` sous Windows ou `-setup.run` sous Linux), installez le paquet Debian ou extrayez tout le ZIP `-portable.zip` dans un dossier accessible en écriture. Lancez `bin/seedxel-studio` et gardez `_cyinstall` à côté de `bin`. Les copies portables conservent les réglages dans `UserData` et les projets dans `Projects`. Consultez [les mises à jour et la récupération](Documentation/Documentation.html#/fr/studio/updates) et [la création des paquets](.cyinstaller/README.fr.md).
+
+**Depuis la version 0.1.0**, sauvegardez les graphes et les exports, puis choisissez **Help → Check for updates…** dans Studio. Pour une copie portable, vous pouvez aussi lancer `CyInstallerUpdate`. [Recalculez une copie du graphe](Documentation/Documentation.html#/fr/troubleshooting/upgrade) avant de remplacer les fichiers d’origine. Le relief, les rivières et la végétation peuvent changer à graine identique.
+
+Sous Linux, rendez le fichier `.run` exécutable avant de le lancer. Si vous avez installé le paquet Debian, mettez-le à jour avec le nouveau `.deb`. L’extension Python fournie nécessite CPython 3.12 x64.
 
 ## Sources et compilation
 

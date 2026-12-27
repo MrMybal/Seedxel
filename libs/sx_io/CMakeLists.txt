@@ -19,6 +19,7 @@ add_library(sx_io STATIC
     src/file_watcher.cpp
 )
 add_library(Seedxel::Io ALIAS sx_io)
+target_compile_definitions(sx_io PRIVATE SEEDXEL_VERSION="${SEEDXEL_VERSION}")
 
 target_include_directories(sx_io PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"

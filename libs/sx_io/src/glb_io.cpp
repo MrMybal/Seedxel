@@ -250,7 +250,7 @@ bool write_mesh_glb(const std::string& path,
                     std::string* error_out) {
     if (!check_mesh(mesh, "GLB", error_out)) return false;
     GlbBuilder glb;
-    auto gltf = single_scene("Seedxel 0.1.0");
+    auto gltf = single_scene("Seedxel " SEEDXEL_VERSION);
     auto materials = nlohmann::json::array();
     gltf["meshes"] = nlohmann::json::array({add_mesh(glb, materials, mesh, "SeedxelMaterial")});
     gltf["materials"] = std::move(materials);
@@ -551,7 +551,7 @@ bool write_instanced_glb(const std::string& path,
         }
     }
 
-    auto gltf = single_scene("Seedxel 0.1.0");
+    auto gltf = single_scene("Seedxel " SEEDXEL_VERSION);
     std::vector<std::size_t> roots(parents);
     for (std::size_t i = 0; i < parents; ++i) roots[i] = i;
     gltf["scenes"][0]["nodes"] = std::move(roots);

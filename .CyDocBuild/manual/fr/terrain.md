@@ -5,7 +5,7 @@ description: Comparez altitude et pente avant de modifier un versant.
 section: Guide d’utilisation
 parent: studio
 order: 2
-sourceRevision: 2
+sourceRevision: 3
 ---
 
 ## Lire les couches {#layers}
@@ -44,6 +44,8 @@ Enregistrez le texte suivant dans `tiles.json` dans un dossier accessible en éc
 Dans ce même dossier, lancez `seedxel-cli invoke world.tiled_cook tiles.json`. La commande utilise le terrain de démonstration et écrit deux fichiers EXR et le manifeste `tiles/world_tiles.json`. Vérifiez `max_border_seam_error`. La valeur zéro indique que les altitudes coïncident sur le bord commun. Le calcul peut élargir la marge des tuiles pour l’érosion. `effective_halo_cells` donne sa largeur réelle en cellules.
 
 Pour votre propre terrain, appelez `world.tiled_cook` dans la [session qui contient le graphe](doc:automation#session). Il faut une source `terrain.generate_gpu`. Pour chaque nœud `terrain.remap`, fixez la même plage sur toutes les tuiles avec `input_max` supérieur à `input_min`.
+
+Pour essayer un chemin accentué, remplacez `tiles` par `relief/été` dans `output_dir`. Recherchez ensuite `relief/été/world_tiles.json`. En cas d’échec, vérifiez que vous pouvez créer un dossier à cet emplacement.
 
 ## Observer l’eau en hiver {#winter}
 

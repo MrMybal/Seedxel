@@ -4,7 +4,7 @@ title: Troubleshooting
 description: Identify GPU, shader, graph and export problems.
 section: User guide
 order: 7
-revision: 2
+revision: 3
 ---
 
 ## The preview is blank {#gpu}
@@ -20,6 +20,14 @@ Set `SEEDXEL_SHADER_DIR` to the directory containing the compiled `.spv` files, 
 - **Unknown operator** — Check `ops` in the Studio console. Confirm that the graph’s operator types are available in this build. A preset wrapper and a graph have [different layouts](doc:cli#cook).
 - **Missing heightfield** — Select a node that still provides a height layer, choose **Set As Output** and recook before exporting EXR.
 - **Unexpected PNG** — The Studio preview export writes a layer image. Save the graph, then run [render-3d](doc:cli#camera) for a perspective view.
+
+## Check an .sxa subgraph {#assets}
+
+If you change a file read by a subgraph or delete one of its exports, cook again. Seedxel reevaluates the subgraph and recreates the missing export. Check the destination directory before recooking.
+
+- **Invalid .sxa digital asset** — Restore a known good copy. A [standalone graph](doc:cli#cook) and a preset have different layouts.
+- **contains itself** — Look for a circular reference, including in nested subgraphs. Remove the reference back to the parent preset.
+- **Parameter without a target** — Check the internal node ID and the name of the parameter exposed by the preset.
 
 ## Reopen an older graph {#upgrade}
 

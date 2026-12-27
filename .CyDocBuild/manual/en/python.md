@@ -5,7 +5,7 @@ description: Write a terrain preview and train a small erosion model.
 section: User guide
 parent: automation
 order: 6
-revision: 4
+revision: 5
 ---
 
 ## Create a preview {#preview}
@@ -60,6 +60,18 @@ seedxel-cli infer model.sxnn.json --out prediction.png --seed 9999
 ```
 
 Check for `samples/training_patches.bin` before training. Read `training_metrics.jsonl` beside the model to compare training and validation errors by epoch. This small run demonstrates the workflow. Compare predictions with erosion on new terrain before relying on them.
+
+## Edit heights in Studio {#wrangle}
+
+In the **Wrangle Code Editor**, choose Python on a terrain. To raise every point below zero by two metres, run this script with **Apply & Cook**.
+
+```python
+for i, elevation in enumerate(heights):
+    if elevation < 0:
+        heights[i] = elevation + 2.0
+```
+
+The `python.wrangle` node expects exactly `width * height` values. If the cook fails this check, change the values in place and check for code that removes or appends samples.
 
 ## Use a local worker {#workers}
 

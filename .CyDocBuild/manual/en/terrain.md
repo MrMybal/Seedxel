@@ -5,7 +5,7 @@ description: Compare elevation and slope before editing a hillside.
 section: User guide
 parent: studio
 order: 2
-revision: 2
+revision: 3
 ---
 
 ## Read the layers {#layers}
@@ -44,6 +44,8 @@ Save the following as `tiles.json` in a writable directory.
 From that directory, run `seedxel-cli invoke world.tiled_cook tiles.json`. It uses the demo terrain and writes two EXR files and the manifest `tiles/world_tiles.json`. Check `max_border_seam_error`. A value of zero means the heights match along the shared edge. The solver can widen the margin around each tile for erosion. `effective_halo_cells` gives the actual width in cells.
 
 For your own terrain, call `world.tiled_cook` in the [session that holds your graph](doc:automation#session). The graph needs a `terrain.generate_gpu` source. For each `terrain.remap` node, use a fixed range across all tiles with `input_max` greater than `input_min`.
+
+To try a path with accents, change `output_dir` from `tiles` to `relief/été`. Look for `relief/été/world_tiles.json`. If the export fails, check whether you can create a directory there.
 
 ## Inspect winter water {#winter}
 

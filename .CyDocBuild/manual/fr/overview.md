@@ -4,10 +4,12 @@ title: Votre premier monde
 description: Effectuez le rendu d’un quartier, puis enregistrez un graphe de terrain modifiable.
 section: Guide d’utilisation
 order: 0
-sourceRevision: 2
+sourceRevision: 3
 ---
 
 Seedxel construit un paysage à partir d’un graphe d’opérations. Chaque nœud reçoit les données des étapes précédentes et produit un résultat, par exemple un champ de hauteur, des points ou un maillage. Dans l’interface, **Cook** désigne le calcul de ce graphe.
+
+Vous utilisez déjà Seedxel ? Consultez la [procédure de mise à jour](doc:studio#updates) avant de reprendre un projet de la version 0.1.0.
 
 ## Afficher un quartier {#start}
 

@@ -5,7 +5,7 @@ description: Écrivez un aperçu du terrain et entraînez un petit modèle d’�
 section: Guide d’utilisation
 parent: automation
 order: 6
-sourceRevision: 4
+sourceRevision: 5
 ---
 
 ## Créer un aperçu {#preview}
@@ -60,6 +60,18 @@ seedxel-cli infer model.sxnn.json --out prediction.png --seed 9999
 ```
 
 Vérifiez la présence de `samples/training_patches.bin` avant l’entraînement. Consultez `training_metrics.jsonl` à côté du modèle pour comparer les erreurs d’entraînement et de validation à chaque époque. Ce petit jeu de données sert à découvrir le parcours. Comparez les prédictions à l’érosion sur des terrains inédits avant de les exploiter.
+
+## Modifier les altitudes dans Studio {#wrangle}
+
+Dans le **Wrangle Code Editor**, choisissez Python sur un terrain. Pour relever de deux mètres chaque point sous le niveau zéro, appliquez ce script avec **Apply & Cook**.
+
+```python
+for i, elevation in enumerate(heights):
+    if elevation < 0:
+        heights[i] = elevation + 2.0
+```
+
+Le nœud `python.wrangle` attend exactement `width * height` valeurs. Si le calcul échoue sur ce contrôle, vérifiez que le script modifie les valeurs sur place et ne supprime ni n’ajoute de point.
 
 ## Utiliser un script local {#workers}
 

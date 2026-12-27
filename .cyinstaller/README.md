@@ -9,15 +9,15 @@ Build [Studio and the CLI](../README.md#source-and-build) on each target system.
 Use a separate build directory and an empty output folder for each release. The package build resolves tools and shaders relative to the installed application. Build third-party static libraries with source path remapping enabled, then run the commands for your platform.
 
 ```bat
-cmake --preset windows-release -B build/installer-windows -DCMAKE_BUILD_TYPE=Release -DSEEDXEL_PACKAGE_BUILD=ON -DSEEDXEL_BUILD_TESTS=OFF
+cmake --preset windows-release -B build/installer-windows -DSEEDXEL_VERSION=0.2.0 -DCMAKE_BUILD_TYPE=Release -DSEEDXEL_PACKAGE_BUILD=ON -DSEEDXEL_BUILD_TESTS=OFF
 cmake --build build/installer-windows
-python scripts\build_installer.py --engine build\cyinstaller\cyinstall.exe --build-dir build\installer-windows --out build\release-win
+python scripts\build_installer.py --engine build\cyinstaller\cyinstall.exe --build-dir build\installer-windows --out build\release-win --previous dist/v0.1.0/update.json
 ```
 
 ```sh
-cmake --preset linux-release -B build/installer-linux -DCMAKE_BUILD_TYPE=Release -DSEEDXEL_PACKAGE_BUILD=ON -DSEEDXEL_BUILD_TESTS=OFF
+cmake --preset linux-release -B build/installer-linux -DSEEDXEL_VERSION=0.2.0 -DCMAKE_BUILD_TYPE=Release -DSEEDXEL_PACKAGE_BUILD=ON -DSEEDXEL_BUILD_TESTS=OFF
 cmake --build build/installer-linux
-python3 scripts/build_installer.py --engine build/cyinstaller/cyinstall --build-dir build/installer-linux --out build/release-linux
+python3 scripts/build_installer.py --engine build/cyinstaller/cyinstall --build-dir build/installer-linux --out build/release-linux --previous dist/v0.1.0/update.json
 ```
 
 The script stages only the `SeedxelPayload` CMake component. This includes the Python extension when enabled. Use its matching CPython interpreter for the SDK and put Python on PATH for Python nodes. The Unreal plugin is packaged separately. CyInstaller generates the offline setup, portable ZIP, Linux Debian package and update assets. Keep the whole output.
@@ -29,8 +29,8 @@ Test the local archive with `python tests/test_installer.py build/release-win` o
 Bring both outputs to one machine. On Linux, run the following commands.
 
 ```sh
-python3 scripts/build_installer.py --engine build/cyinstaller/cyinstall --combine build/release-win build/release-linux --out dist/Seedxel-0.1.0
-cd dist/Seedxel-0.1.0
+python3 scripts/build_installer.py --engine build/cyinstaller/cyinstall --combine build/release-win build/release-linux --out dist/v0.2.0 --previous dist/v0.1.0/update.json
+cd dist/v0.2.0
 sha256sum --check SHA256SUMS.txt
 ```
 

@@ -4,10 +4,12 @@ title: Your first world
 description: Render a district, then save an editable terrain graph.
 section: User guide
 order: 0
-revision: 2
+revision: 3
 ---
 
 Seedxel builds a landscape from a graph of operations. Each node takes data from the previous steps and produces a result such as a heightfield, a set of points or a mesh. Evaluating that graph is called a **cook**.
+
+Already using Seedxel? See [how to update](doc:studio#updates) before reopening a project from 0.1.0.
 
 ## Render a district {#start}
 

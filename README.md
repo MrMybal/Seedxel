@@ -12,7 +12,7 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Application license</sub><br><a href="LICENSE"><strong>GPL-3.0-or-later</strong></a></p>
-      <p><sub>Release</sub><br><a href="VERSION.md"><strong>0.1.0</strong></a><br><a href="https://github.com/MrMybal/Seedxel/releases/tag/v0.1.0">Download</a></p>
+      <p><sub>Release</sub><br><a href="VERSION.md"><strong>0.2.0</strong></a><br><a href="https://github.com/MrMybal/Seedxel/releases/tag/v0.2.0">Download</a></p>
       <sub>Windows · Linux</sub>
     </td>
   </tr>
@@ -22,11 +22,11 @@
 
 Seedxel is a C++20 editor and command-line engine for artists and developers building procedural environments. Start with a heightfield, trace roads over the slopes, then populate the district with buildings and trees. Save the graph to revisit a decision or render another view from a script.
 
-> **Development on `main`** · Build from source to try the [latest changes](CHANGELOG.md), including walkable interiors, forest growth and timed destruction. The [0.1.0 installers and portable ZIPs](https://github.com/MrMybal/Seedxel/releases/tag/v0.1.0) predate these features. See [version notes and limitations](VERSION.md) and the [issue tracker](https://github.com/MrMybal/Seedxel/issues).
+> **Seedxel 0.2.0** · Explore interiors, grow a forest and replay a building collapse. CPU terrain generation and previews now use multiple cores. See the [version notes and limitations](VERSION.md) and [changelog](CHANGELOG.md).
 
 [![Seedxel render of a district with terraced streets, trees and a lake](Documentation/DocData/assets/unified.png)](Documentation/DocData/assets/unified.png)
 
-*Unified World Showcase from the 0.1.0 release. The same seed can produce a different landscape on `main`.*
+*Unified World Showcase from the 0.1.0 release. The same seed can produce a different landscape in 0.2.0.*
 
 ## From terrain to district
 
@@ -48,9 +48,18 @@ The same terrain tools can produce a winter landscape. The hydrology demo routes
 
 ## Installation
 
+| x64 platform | Offline installer | Portable edition |
+| --- | --- | --- |
+| Windows | [Setup.exe](https://github.com/MrMybal/Seedxel/releases/download/v0.2.0/Seedxel-0.2.0-win-x64-setup.exe) | [ZIP](https://github.com/MrMybal/Seedxel/releases/download/v0.2.0/Seedxel-0.2.0-win-x64-portable.zip) |
+| Linux | [Setup.run](https://github.com/MrMybal/Seedxel/releases/download/v0.2.0/Seedxel-0.2.0-linux-x64-setup.run) · [Debian](https://github.com/MrMybal/Seedxel/releases/download/v0.2.0/Seedxel-0.2.0-linux-x64.deb) | [ZIP](https://github.com/MrMybal/Seedxel/releases/download/v0.2.0/Seedxel-0.2.0-linux-x64-portable.zip) |
+
 Use a Vulkan 1.3 driver, including for offscreen rendering. Studio needs a desktop session. The [manual](Documentation/Documentation.html#/en/overview) is ready to read without compiling anything. Open `Documentation/Documentation.html` from disk and keep `DocData` alongside it. GitHub displays the HTML source.
 
 With a CyInstaller package, run the offline setup (`-setup.exe` on Windows or `-setup.run` on Linux), install the Debian package, or extract the entire `-portable.zip` into a writable folder. Start `bin/seedxel-studio` and keep `_cyinstall` beside `bin`. Portable copies keep settings in `UserData` and projects in `Projects`. See [updates and recovery](Documentation/Documentation.html#/en/studio/updates) and [building packages](.cyinstaller/README.md).
+
+**Upgrading from 0.1.0?** Back up your graphs and exports, then choose **Help → Check for updates…** in Studio. In a portable copy you can also run `CyInstallerUpdate`. [Cook a copy of the graph](Documentation/Documentation.html#/en/troubleshooting/upgrade) before replacing the originals. Terrain, rivers and vegetation can change for the same seed.
+
+On Linux, make the `.run` file executable before launching it. If you installed the Debian package, upgrade with the new `.deb`. The bundled Python extension requires CPython 3.12 x64.
 
 ## Source and build
 

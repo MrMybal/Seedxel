@@ -4,7 +4,7 @@ title: Work in Studio
 description: Edit a graph, select its output and move the camera.
 section: User guide
 order: 1
-revision: 3
+revision: 4
 ---
 
 ## Open a graph {#graph}
@@ -44,5 +44,7 @@ The **Wrangle Code Editor** can add Slang or Python nodes. **Apply & Cook** runs
 Run the offline setup for your platform, install the Debian package, or extract the entire portable ZIP into a writable directory. Launch `bin/seedxel-studio`. Keep `_cyinstall` beside `bin`. Move the whole directory when moving a portable copy. Its settings live in `UserData/config`, and the default working folder is `Projects`.
 
 Save your graph before updating. Choose **Help → Check for updates…** or run the bundled `CyInstallerUpdate` in a portable copy. Automatic checks are off by default. You can enable them in **Help** for a daily check. Online updates require publicly readable GitHub releases. If access is private, use a newer offline installer or extract the new portable ZIP separately and copy your `Projects` and `UserData` folders with Studio closed.
+
+**Moving from 0.1.0 to 0.2.0** — If you installed the Debian package, use your package manager to install the new `.deb`. For an offline setup, close Studio and run the installer for your platform. In all cases, keep your exports and [check older graphs](doc:troubleshooting#upgrade) before cooking them again.
 
 Studio confirms a successful startup after displaying its first frame. If an update fails to start, follow the recovery prompt on the next launch. When closing with unsaved edits, a managed copy writes a `Recovery-*.sxg` file in its projects folder. Look for an adjacent `.draft.txt` file if you were editing wrangle code.

@@ -4,7 +4,7 @@ title: Travailler dans Studio
 description: Modifiez un graphe, choisissez sa sortie et déplacez la caméra.
 section: Guide d’utilisation
 order: 1
-sourceRevision: 3
+sourceRevision: 4
 ---
 
 ## Ouvrir un graphe {#graph}
@@ -44,5 +44,7 @@ Le panneau **Wrangle Code Editor** permet d’ajouter des nœuds Slang ou Python
 Lancez l’installeur hors ligne de votre plateforme, installez le paquet Debian ou extrayez tout le ZIP portable dans un dossier accessible en écriture. Lancez `bin/seedxel-studio`. Gardez `_cyinstall` à côté de `bin`. Déplacez le dossier complet pour transporter une copie portable. Ses réglages se trouvent dans `UserData/config` et son dossier de travail par défaut est `Projects`.
 
 Enregistrez le graphe avant la mise à jour. Choisissez **Help → Check for updates…** ou lancez `CyInstallerUpdate` dans une copie portable. La recherche automatique est désactivée par défaut. Activez-la dans **Help** pour une vérification quotidienne. Les mises à jour en ligne exigent des versions GitHub accessibles publiquement. Si l’accès est privé, utilisez un installeur hors ligne plus récent ou extrayez le nouveau ZIP portable à part et copiez vos dossiers `Projects` et `UserData` une fois Studio fermé.
+
+**Passer de la version 0.1.0 à la 0.2.0** — Si vous utilisez le paquet Debian, installez le nouveau fichier `.deb` avec le gestionnaire de paquets. Pour une installation hors ligne, fermez Studio et utilisez le programme d’installation de votre plateforme. Dans tous les cas, conservez vos exports et [vérifiez les anciens graphes](doc:troubleshooting#upgrade) avant de les recalculer.
 
 Studio confirme son démarrage après avoir affiché sa première image. Si une mise à jour empêche le démarrage, suivez la procédure de récupération proposée au prochain lancement. À la fermeture, une copie gérée enregistre les modifications non sauvegardées dans un fichier `Recovery-*.sxg` du dossier des projets. Si vous modifiiez du code dans le panneau Wrangle, cherchez aussi le fichier `.draft.txt` associé.

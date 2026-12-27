@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-set(SEEDXEL_VERSION "0.1.0" CACHE STRING "Seedxel version")
+set(SEEDXEL_VERSION "0.2.0" CACHE STRING "Seedxel version")
 project(Seedxel VERSION "${SEEDXEL_VERSION}" LANGUAGES C CXX)
 
 if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")

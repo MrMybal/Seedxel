@@ -1,15 +1,23 @@
-# Seedxel 0.1.0
+# Seedxel 0.2.0
 
-[English](VERSION.md) · [Français](VERSION.fr.md) · [Build instructions](README.md#installation)
+[English](VERSION.md) · [Français](VERSION.fr.md) · [Installation](README.md#installation)
 
-This source version includes the desktop editor, the command-line application and optional Python bindings. The separate SeedxelUE 0.1.0 plugin is marked **Beta** in its Unreal descriptor.
+[Download for Windows or Linux x64](https://github.com/MrMybal/Seedxel/releases/tag/v0.2.0) · [Full changelog](CHANGELOG.md)
 
-## What you can do
+## What’s new
 
-- Edit and save node graphs, compare terrain masks and inspect 3D views with lighting, normals or depth.
-- Simulate erosion and drainage, place roads, assemble city blocks and generate vegetation. Five digital assets in [assets/presets](assets/presets) illustrate reusable subgraphs.
-- Export floating-point EXR maps, GLB geometry or an Unreal world folder. Use a persistent MCP session or Python to run a graph repeatedly.
-- Read the [offline manual](Documentation/Documentation.html#/en/overview) in English or French. Press F1 in Studio to open the graph guide.
+- Inspect buildings in section, lay out intersections and watch a [forest](Documentation/Documentation.html#/en/city/forest) grow. The preview distinguishes tree species and shows shrubs, rocks and dead wood.
+- [Schedule a blast](Documentation/Documentation.html#/en/destruction/blast) and replay the collapse one frame at a time. MCP and Python can also page through buildings and destruction frames.
+- CPU terrain generation, previews and Cyveyl scene preparation use multiple cores. Cyveyl can resume rendering after a driver reset.
+- Reusable `.sxa` subgraphs run again when an input file changes or an export is deleted. Tile output paths can contain accents.
+
+## Upgrade from 0.1.0
+
+Back up your graphs and exports. In Studio, choose **Help → Check for updates…**. See [updates and recovery](Documentation/Documentation.html#/en/studio/updates) for portable copies and offline installation.
+
+[Cook a copy](Documentation/Documentation.html#/en/troubleshooting/upgrade) in a new directory. Erosion, streams and object placement can change for the same seed. For [tiled terrain](Documentation/Documentation.html#/en/terrain/tiles), set a fixed input range on each `terrain.remap` node. To import a glTF model, export it as a binary `.glb` file.
+
+The bundled SDK targets CPython 3.12 x64. The [SeedxelUE plugin](https://github.com/MrMybal/Seedxel/tree/v0.2.0/integrations/unreal_plugin) remains a separate beta. Move assets you want to keep out of `/Game/SeedxelLive/<actor>` before the next Live Link sync.
 
 ## Limits
 

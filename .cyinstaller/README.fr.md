@@ -9,15 +9,15 @@ Compilez [Studio et la CLI](../README.fr.md#sources-et-compilation) sur chaque s
 Utilisez un dossier de compilation distinct et un dossier de sortie vide pour chaque version. Cette configuration recherche les outils et les shaders à partir du dossier de l’application installée. Compilez les bibliothèques statiques tierces en remplaçant les chemins absolus des sources, puis lancez les commandes correspondant à votre système.
 
 ```bat
-cmake --preset windows-release -B build/installer-windows -DCMAKE_BUILD_TYPE=Release -DSEEDXEL_PACKAGE_BUILD=ON -DSEEDXEL_BUILD_TESTS=OFF
+cmake --preset windows-release -B build/installer-windows -DSEEDXEL_VERSION=0.2.0 -DCMAKE_BUILD_TYPE=Release -DSEEDXEL_PACKAGE_BUILD=ON -DSEEDXEL_BUILD_TESTS=OFF
 cmake --build build/installer-windows
-python scripts\build_installer.py --engine build\cyinstaller\cyinstall.exe --build-dir build\installer-windows --out build\release-win
+python scripts\build_installer.py --engine build\cyinstaller\cyinstall.exe --build-dir build\installer-windows --out build\release-win --previous dist/v0.1.0/update.json
 ```
 
 ```sh
-cmake --preset linux-release -B build/installer-linux -DCMAKE_BUILD_TYPE=Release -DSEEDXEL_PACKAGE_BUILD=ON -DSEEDXEL_BUILD_TESTS=OFF
+cmake --preset linux-release -B build/installer-linux -DSEEDXEL_VERSION=0.2.0 -DCMAKE_BUILD_TYPE=Release -DSEEDXEL_PACKAGE_BUILD=ON -DSEEDXEL_BUILD_TESTS=OFF
 cmake --build build/installer-linux
-python3 scripts/build_installer.py --engine build/cyinstaller/cyinstall --build-dir build/installer-linux --out build/release-linux
+python3 scripts/build_installer.py --engine build/cyinstaller/cyinstall --build-dir build/installer-linux --out build/release-linux --previous dist/v0.1.0/update.json
 ```
 
 Le script prépare le composant CMake `SeedxelPayload` avec l’extension Python si elle est activée. Utilisez la version de CPython correspondante pour le SDK et ajoutez Python au PATH pour les nœuds Python. Le plugin Unreal se distribue séparément. CyInstaller génère les installeurs hors ligne, les ZIP portables, le paquet Debian sous Linux et les fichiers de mise à jour. Conservez toute la sortie.
@@ -29,8 +29,8 @@ Testez l’archive avec `python tests/test_installer.py build/release-win` ou `p
 Rassemblez les deux dossiers sur une machine. Sous Linux, exécutez les commandes suivantes.
 
 ```sh
-python3 scripts/build_installer.py --engine build/cyinstaller/cyinstall --combine build/release-win build/release-linux --out dist/Seedxel-0.1.0
-cd dist/Seedxel-0.1.0
+python3 scripts/build_installer.py --engine build/cyinstaller/cyinstall --combine build/release-win build/release-linux --out dist/v0.2.0 --previous dist/v0.1.0/update.json
+cd dist/v0.2.0
 sha256sum --check SHA256SUMS.txt
 ```
 
